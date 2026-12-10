@@ -71,8 +71,9 @@ PersonaTable* personas() {
 }
 
 // Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
-// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
+// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or,
+// on a kernel without pidfd (Linux 4.19), reopens it through /proc, which works for
+// regular files only — see fileport_makefd).
 struct Fileport { int32_t host_pid; int32_t fd; };
 struct FileportTable {
   shm::Lock lock;
@@ -101,6 +102,39 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
   return Sys::ok(0);
 }
 
+// pidfd availability, probed once: 0 unknown, 1 works, -1 absent. A kernel without
+// pidfd (Linux 4.19: pidfd_open is 5.3, pidfd_getfd 5.6) never gets the syscalls
+// retried — every cross-process fileport goes straight to the /proc fallback.
+std::atomic<int> g_pidfd_state{0};
+
+// Takes over descriptor `fd` of process `pid` with pidfd_getfd. Returns the new fd,
+// or -1 (errno set). Marks pidfd unavailable on ENOSYS so the caller stops trying.
+int pidfd_take(int pid, int fd) {
+  if (g_pidfd_state.load(std::memory_order_relaxed) < 0) {
+    errno = ENOSYS;
+    return -1;
+  }
+  int pfd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+  if (pfd < 0) {
+    int e = errno;
+    if (e == ENOSYS && g_pidfd_state.exchange(-1, std::memory_order_relaxed) == 0)
+      ILOG(kLoad, "pidfd_open unavailable (kernel < 5.3): fileports use /proc");
+    errno = e;
+    return -1;
+  }
+  int got = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fd, 0));
+  int e = errno;
+  close(pfd);
+  if (got < 0) {
+    if (e == ENOSYS && g_pidfd_state.exchange(-1, std::memory_order_relaxed) == 0)
+      ILOG(kLoad, "pidfd_getfd unavailable (kernel < 5.6): fileports use /proc");
+    errno = e;
+    return -1;
+  }
+  g_pidfd_state.store(1, std::memory_order_relaxed);
+  return got;
+}
+
 Sys fileport_makefd(uint32_t name) {
   uint64_t idx = 0;
   if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
@@ -114,11 +148,14 @@ Sys fileport_makefd(uint32_t name) {
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
   } else {
-    int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
-    if (pfd >= 0) {
-      fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
-      close(pfd);
-    }
+    // pidfd_getfd (Linux 5.6) retakes any descriptor with its rights. Without it
+    // (Linux 4.19) the fallback reopens through /proc, which works for regular
+    // files but not for memfd, pipes, sockets or eventfd: those cannot be reopened
+    // there (the same decision as memobj.cpp for memory entries, which live as
+    // files beside the root instead of memfd), so such a fileport fails cleanly
+    // here instead of killing the process. The failed kind is logged with the
+    // link's target, so a run's log measures how often each kind is asked for.
+    fd = pidfd_take(fp.host_pid, fp.fd);
     if (fd < 0) {
       char p[64];
       snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
@@ -127,8 +164,15 @@ Sys fileport_makefd(uint32_t name) {
     }
   }
   if (fd < 0) {
-    ILOG(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, strerror(errno));
-    return Sys::fail(d::err(errno));
+    int e = errno;
+    char target[128];
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
+    ssize_t n = readlink(p, target, sizeof target - 1);
+    if (n >= 0) target[n] = 0;
+    ILOG(kMissing, "fileport_makefd: pid %d fd %d (%s): %s", fp.host_pid, fp.fd,
+         n >= 0 ? target : "?", strerror(e));
+    return Sys::fail(d::err(e));
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
