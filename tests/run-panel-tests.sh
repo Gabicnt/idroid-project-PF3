@@ -14,6 +14,12 @@ javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" \
   app/src/dev/idroid/panel/PanelLink.java \
   app/src/dev/idroid/panel/DisplayLink.java \
   app/src/dev/idroid/panel/PanelShm.java \
+  app/src/dev/idroid/panel/PanelView.java \
+  app/src/dev/idroid/panel/Kernel.java \
+  app/src/dev/idroid/panel/Gpu.java \
+  app/src/dev/idroid/panel/BootAnimation.java \
+  app/src/dev/idroid/panel/HomeReady.java \
+  app/src/dev/idroid/panel/GuestFiles.java \
   tests/host/PanelLinkTest.java tests/host/PanelShmTest.java
 # The JVM's IPv6 dual-stack loopback is broken in this sandbox (a client
 # "connects" over IPv4-mapped IPv6 and the server never accepts); force IPv4,

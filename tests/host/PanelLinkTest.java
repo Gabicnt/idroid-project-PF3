@@ -69,7 +69,7 @@ public final class PanelLinkTest {
             refreshHz = hz;
         }
 
-        public void onConnection(boolean connected) {
+        public void onConnection(PanelLink source, boolean connected) {
             if (connected) connLatch.countDown();
         }
     }
