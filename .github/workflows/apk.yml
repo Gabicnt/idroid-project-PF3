@@ -120,7 +120,12 @@ jobs:
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          # PF3: the Turnip driver and its hook libraries are built on Linux
+          # (team GPU) and never exist on this runner, so their warnings are
+          # expected here and do not fail the build. Anything else missing
+          # still does: the GPU host and bundle, the speaker's driver, the
+          # installer and DNS daemons, and fwprep are all built above.
+          if grep '^build-apk.sh: no' build/apk.log | grep -vE 'build/gpu/(turnip|adrenotools)'; then exit 1; fi
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
