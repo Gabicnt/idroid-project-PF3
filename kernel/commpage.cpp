@@ -65,6 +65,14 @@ uint64_t capabilities(int ncpu) {
   if (hw2 & HWCAP2_DCPODP) c |= 0x20000000000000ull;
   if (hw & HWCAP_USCAT) c |= 0x40000000000000ull;  // LSE2
   if (hw & HWCAP_DIT) c |= 0x200000000000000ull;
+  // The translated guest (Kryo 585) lacks these even when the host has them,
+  // so the commpage must not contradict the sysctl table (FEAT_JSCVT /
+  // FEAT_FRINTTS / FEAT_SHA3 = 0 there): JSCVT is ARMv8.3, FRINTTS ARMv8.5,
+  // and the Cortex-A77 does not implement SHA3 (its Cryptographic Extension
+  // TRM lists ID_AA64ISAR0_EL1[43:32] as RES0).
+  c &= ~0x4000000000000ull;  // JSCVT
+  c &= ~0x400000000000ull;   // FRINTTS (HWCAP2_FRINT)
+  c &= ~0x100000000ull;      // SHA3
   // Never: SME/SME2 (Apple's ABI for them is not the host's), AMX, TPRO.
   return c;
 }

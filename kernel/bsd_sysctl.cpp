@@ -51,6 +51,64 @@ struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
 
+// hw.optional.arm.FEAT_* — what the translated guest runs on, not the iPhone 14
+// of reference: Kryo 585 (Cortex-A77, ARMv8.2-A). One table feeds both the
+// individual sysctls and the hw.optional.arm.caps blob, so the two surfaces
+// cannot disagree.
+//
+//   JSCVT    0 — ARMv8.3, absent on the A77. Inert for the JSC: on arm64e the
+//            gate is compile-time (HAVE_FJCVTZS_INSTRUCTION), so answering 0
+//            does not stop the JIT emitting fjcvtzs (that needs the
+//            patch-on-first-trap work); the value is explicit and observable.
+//   FRINTTS  0 — ARMv8.5, absent. Live gate: the JSC falls back to
+//            scvtf + compare when this reads 0.
+//   SHA3     0 — the A77 does not implement it: the Cortex-A77 Cryptographic
+//            Extension TRM (101113, §3.4) lists ID_AA64ISAR0_EL1[43:32] as
+//            RES0, and that range holds the SHA3 field [35:32]. Live gate
+//            with a safe fallback (0).
+//   FPAC     0 — ARMv8.3, absent; the JSC never reads it, so there is no
+//            individual sysctl for it — the bit lives here only so the caps
+//            blob states it explicitly.
+//   LSE      1 — p0probe: cas/ldadd pass on the Kryo 585.
+//   FP16     1 — p0probe: fadd h passes.
+//   DotProd  1 — p0probe: sdot passes; live gate, with a 5-instruction
+//            fallback in the JSC if it ever reads 0.
+//
+// CAP_BIT_* numbers are XNU's (osfmk/arm/cpu_capabilities_public.h) as recorded
+// by research; the header itself could not be re-fetched in this session (404),
+// so only these seven bits are populated — the remaining bits of the blob are 0.
+// Note the consequence: compiler-rt's FMV resolver (__init_cpu_features_resolver)
+// takes the caps blob as authoritative when it reads, so until the remaining
+// CAP_BIT numbers are obtained from the SDK/XNU header and the blob completed,
+// FMV consumers will see e.g. AdvSIMD as absent and pick baseline variants
+// (correct, just slower). Do not guess bit numbers to fill the rest in.
+struct ArmFeat {
+  const char* suffix;  // after "hw.optional.arm."
+  int cap_bit;         // bit in hw.optional.arm.caps
+  bool present;
+};
+// Indices into kArmFeats, for the kEntries[] getters below (FPAC has no
+// individual entry, so it has no index here).
+constexpr int kFeatJscvt = 0, kFeatFrintts = 1, kFeatSha3 = 2;
+constexpr int kFeatLse = 4, kFeatFp16 = 5, kFeatDotProd = 6;
+constexpr ArmFeat kArmFeats[] = {
+    {"FEAT_JSCVT", 18, false},   {"FEAT_FRINTTS", 14, false},
+    {"FEAT_SHA3", 4, false},     {"FEAT_FPAC", 21, false},
+    {"FEAT_LSE", 6, true},       {"FEAT_FP16", 34, true},
+    {"FEAT_DotProd", 3, true},
+};
+// hw.optional.arm.caps: CAP_BIT_NB = 80 -> 10 bytes, built from kArmFeats.
+constexpr uint8_t kArmCapsByte(int byte) {
+  uint8_t b = 0;
+  for (const ArmFeat& f : kArmFeats)
+    if (f.present && f.cap_bit / 8 == byte) b |= static_cast<uint8_t>(1u << (f.cap_bit % 8));
+  return b;
+}
+constexpr uint8_t kArmCaps[10] = {kArmCapsByte(0), kArmCapsByte(1), kArmCapsByte(2),
+                                  kArmCapsByte(3), kArmCapsByte(4), kArmCapsByte(5),
+                                  kArmCapsByte(6), kArmCapsByte(7), kArmCapsByte(8),
+                                  kArmCapsByte(9)};
+
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
@@ -144,11 +202,20 @@ const Entry kEntries[] = {
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
     {"hw.optional.armv8_crc32", {0}, [] { return i32(1); }},
-    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(1); }},
+    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(kArmFeats[kFeatLse].present); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(1); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
+    // Translated-guest features (Kryo 585): values from kArmFeats above, so
+    // these and hw.optional.arm.caps cannot disagree. FEAT_FPAC has no
+    // individual entry (the JSC never reads it).
+    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(kArmFeats[kFeatJscvt].present); }},
+    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(kArmFeats[kFeatFrintts].present); }},
+    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(kArmFeats[kFeatSha3].present); }},
+    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(kArmFeats[kFeatFp16].present); }},
+    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(kArmFeats[kFeatDotProd].present); }},
+    {"hw.optional.arm.caps", {0}, [] { return Value{T::kOpaque, nullptr, 0, kArmCaps, sizeof kArmCaps}; }},
     {"vm.memory_pressure", {0}, [] { return i32(0); }},
     {"vm.page_free_count", {0}, [] { return i32(100000); }},
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},

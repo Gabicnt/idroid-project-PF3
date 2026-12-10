@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Host test of the hw.optional.arm.FEAT_* sysctls and the hw.optional.arm.caps
+// blob (built for Android, run here under qemu-aarch64-static): the values the
+// translated guest (Kryo 585) reports, read back through the real sysctl /
+// sysctlbyname entry points. It proves the table and the blob agree; it says
+// nothing about the guest actually reading them — that only happens at boot.
+//   scripts/test-sysctl-local.sh
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "../../kernel/trap.h"
+
+namespace idroid::trap {
+// Declared the same way bsd.cpp declares them (no header owns them).
+Sys sysctl(Ctx& c, const uint64_t* a);
+Sys sysctlbyname(Ctx& c, const uint64_t* a);
+}  // namespace idroid::trap
+
+using namespace idroid::trap;
+
+namespace {
+
+int failures = 0;
+Ctx g_ctx{};  // sysctl/sysctlbyname never touch the context
+
+void check(const char* what, bool ok) {
+  printf("%-44s %s\n", what, ok ? "ok" : "FAIL");
+  failures += !ok;
+}
+
+int32_t get_i32(const char* name) {
+  int32_t v = -1;
+  uint64_t cap = 4;
+  uint64_t a[6] = {reinterpret_cast<uint64_t>(name), strlen(name),
+                   reinterpret_cast<uint64_t>(&v), reinterpret_cast<uint64_t>(&cap), 0, 0};
+  Sys r = sysctlbyname(g_ctx, a);
+  if (r.err) {
+    printf("%s: sysctlbyname err %d\n", name, r.err);
+    failures++;
+    return -1;
+  }
+  return v;
+}
+
+int get_err(const char* name) {
+  int32_t v = -1;
+  uint64_t cap = 4;
+  uint64_t a[6] = {reinterpret_cast<uint64_t>(name), strlen(name),
+                   reinterpret_cast<uint64_t>(&v), reinterpret_cast<uint64_t>(&cap), 0, 0};
+  return sysctlbyname(g_ctx, a).err;
+}
+
+}  // namespace
+
+int main() {
+  // 1. The individual gates: what the Kryo 585 has, and what it does not.
+  check("FEAT_JSCVT == 0", get_i32("hw.optional.arm.FEAT_JSCVT") == 0);
+  check("FEAT_FRINTTS == 0", get_i32("hw.optional.arm.FEAT_FRINTTS") == 0);
+  check("FEAT_SHA3 == 0", get_i32("hw.optional.arm.FEAT_SHA3") == 0);
+  check("FEAT_LSE == 1", get_i32("hw.optional.arm.FEAT_LSE") == 1);
+  check("FEAT_FP16 == 1", get_i32("hw.optional.arm.FEAT_FP16") == 1);
+  check("FEAT_DotProd == 1", get_i32("hw.optional.arm.FEAT_DotProd") == 1);
+
+  // 2. Untouched neighbours: FPAC is deliberately not answered, and the
+  // dyld-facing values are unchanged.
+  check("FEAT_FPAC -> ENOENT", get_err("hw.optional.arm.FEAT_FPAC") == 2);
+  check("hw.cpusubtype == 2", get_i32("hw.cpusubtype") == 2);
+  check("FEAT_PAuth == 1", get_i32("hw.optional.arm.FEAT_PAuth") == 1);
+  check("unknown key -> ENOENT", get_err("hw.optional.arm.FEAT_NOPE") == 2);
+
+  // 3. The caps blob: size query first, then the 10 bytes. Bits (XNU):
+  // DotProd 3, LSE 6, FP16 34 set; JSCVT 18, FRINTTS 14, SHA3 4, FPAC 21
+  // clear — so bytes 0 and 4 are 0x48 and 0x04, the rest 0.
+  uint64_t len = 0;
+  uint8_t caps[10] = {};
+  uint64_t cap = 0;
+  const char* caps_name = "hw.optional.arm.caps";
+  uint64_t a[6] = {reinterpret_cast<uint64_t>(caps_name), strlen(caps_name), 0,
+                   reinterpret_cast<uint64_t>(&len), 0, 0};
+  Sys r = sysctlbyname(g_ctx, a);
+  check("caps size query == 10", r.err == 0 && len == 10);
+  cap = sizeof caps;
+  a[2] = reinterpret_cast<uint64_t>(caps);
+  a[3] = reinterpret_cast<uint64_t>(&cap);
+  r = sysctlbyname(g_ctx, a);
+  const uint8_t want[10] = {0x48, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
+  check("caps bytes == 48 00 00 00 04 00 00 00 00 00",
+        r.err == 0 && memcmp(caps, want, sizeof want) == 0);
+  if (r.err == 0 && memcmp(caps, want, sizeof want) != 0) {
+    printf("  got:");
+    for (uint8_t b : caps) printf(" %02x", b);
+    printf("\n");
+  }
+
+  // 4. The MIB path: name2oid resolves the new key to a synthetic OID, and
+  // sysctl by that OID returns the same value as sysctlbyname.
+  int oid_in[2] = {0, 3};
+  int oid_out[2] = {-1, -1};
+  uint64_t oid_len = 0;
+  const char* jscvt = "hw.optional.arm.FEAT_JSCVT";
+  uint64_t b[6] = {reinterpret_cast<uint64_t>(oid_in), 2,
+                   reinterpret_cast<uint64_t>(oid_out), reinterpret_cast<uint64_t>(&oid_len),
+                   reinterpret_cast<uint64_t>(jscvt), strlen(jscvt)};
+  r = sysctl(g_ctx, b);
+  check("name2oid FEAT_JSCVT ok", r.err == 0 && oid_len == 4 && oid_out[0] >= 0x1000);
+  int32_t v = -1;
+  cap = 4;
+  uint64_t c[6] = {reinterpret_cast<uint64_t>(oid_out), 1,
+                   reinterpret_cast<uint64_t>(&v), reinterpret_cast<uint64_t>(&cap), 0, 0};
+  r = sysctl(g_ctx, c);
+  check("sysctl by OID == 0", r.err == 0 && v == 0);
+
+  printf(failures ? "FAILED\n" : "done\n");
+  return failures != 0;
+}
