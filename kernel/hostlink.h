@@ -105,7 +105,18 @@ struct Picture {
   const uint8_t* bgra;
   uint32_t width, height;
   uint64_t bytes_per_row;
+  uint64_t alloc_size;  // bytes of pixels behind bgra (#21)
 };
+// Whether the picture's pixels fit in its allocation (#21): the last byte
+// scan() / scan_tiles() read is (height-1)*bytes_per_row + width*4 - 1, so
+// the span (height-1)*bytes_per_row + width*4 must not exceed alloc_size.
+// Overflow-safe: a span that does not fit in a u64 does not fit.
+inline bool span_fits(uint32_t width, uint32_t height, uint64_t bytes_per_row, uint64_t alloc_size) {
+  uint64_t row = static_cast<uint64_t>(width) * 4;
+  if (height <= 1) return row <= alloc_size;  // one row (or none) — no stride step
+  if (bytes_per_row > (UINT64_MAX - row) / (height - 1)) return false;
+  return (static_cast<uint64_t>(height) - 1) * bytes_per_row + row <= alloc_size;
+}
 inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client

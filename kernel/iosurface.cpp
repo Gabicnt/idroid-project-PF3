@@ -117,51 +117,13 @@ bool local(uint32_t id, Local* out) {
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
-// Fills in what the creator left out, the way IOSurface derives it.
-bool layout(Props& p) {
-  if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
-  if (!p.element_width) p.element_width = 1;
-  if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
-    bool ten = (p.pixel_format >> 24) == 'x';
-    p.plane_count = 2;
-    p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
-    p.planes[1] = {(p.width + 1) / 2, (p.height + 1) / 2, 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
-  }
-  if (p.plane_count > 4) return false;
-  if (p.plane_count) {
-    uint64_t at = 0;
-    for (uint32_t i = 0; i < p.plane_count; ++i) {
-      Plane& pl = p.planes[i];
-      if (!pl.element_width) pl.element_width = 1;
-      if (!pl.element_height) pl.element_height = 1;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (!pl.bytes_per_row) pl.bytes_per_row = align(pl.width * pl.bytes_per_element, 64);
-      if (!pl.size) pl.size = pl.bytes_per_row * pl.height;
-      if (!pl.offset && i) pl.offset = align(at, 64);
-      if (pl.offset + pl.size > at) at = pl.offset + pl.size;
-    }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
-    if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
-  } else {
-    if (!p.bytes_per_element) {
-      switch (p.pixel_format) {
-        case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
-        case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L016 2C08
-        case 0x52476841: case 0x52476641: p.bytes_per_element = 8; break;  // RGhA RGfA (half)
-        default: p.bytes_per_element = 4;
-      }
-    }
-    if (!p.bytes_per_row) p.bytes_per_row = align(p.width * p.bytes_per_element, 64);
-    if (!p.alloc_size) p.alloc_size = p.bytes_per_row * p.height;
-  }
-  if (!p.alloc_size) p.alloc_size = vm::kPage;
-  p.alloc_size = vm::round_up(p.alloc_size);
-  return p.alloc_size <= (1ull << 31);
+// a * b, false when the product overflows a u64 (#21).
+bool mul_ok(uint64_t a, uint64_t b, uint64_t* out) {
+  if (a && b > UINT64_MAX / a) return false;
+  *out = a * b;
+  return true;
 }
+
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
@@ -313,6 +275,66 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 }
 
 }  // namespace
+
+// Fills in what the creator left out, the way IOSurface derives it.
+bool layout(Props& p) {
+  if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
+  if (!p.element_width) p.element_width = 1;
+  if (!p.element_height) p.element_height = 1;
+  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
+                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
+  if (biplanar && !p.plane_count) {
+    bool ten = (p.pixel_format >> 24) == 'x';
+    p.plane_count = 2;
+    p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
+    p.planes[1] = {(p.width + 1) / 2, (p.height + 1) / 2, 0, 0, 0, static_cast<uint16_t>(ten ? 4 : 2), 1, 1};
+  }
+  if (p.plane_count > 4) return false;
+  if (p.plane_count) {
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < p.plane_count; ++i) {
+      Plane& pl = p.planes[i];
+      if (!pl.element_width) pl.element_width = 1;
+      if (!pl.element_height) pl.element_height = 1;
+      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      // The row must hold a full row of pixels (#21): a guest stride below
+      // width * bytes_per_element is rejected, not silently fixed — the guest
+      // computes its offsets from the stride it sent. Zero still means
+      // "derive it" (aligned up, as before). Per plane: planar formats have
+      // planes with different widths and bytes per element.
+      uint64_t min_row = 0;
+      if (!mul_ok(pl.width, pl.bytes_per_element, &min_row)) return false;
+      if (!pl.bytes_per_row) pl.bytes_per_row = align(min_row, 64);
+      else if (pl.bytes_per_row < min_row) return false;
+      if (!pl.size && !mul_ok(pl.bytes_per_row, pl.height, &pl.size)) return false;
+      if (!pl.offset && i) pl.offset = align(at, 64);
+      if (pl.offset > UINT64_MAX - pl.size) return false;
+      if (pl.offset + pl.size > at) at = pl.offset + pl.size;
+      if (at > (1ull << 31)) return false;  // keeps align() above and the total within the cap
+    }
+    if (!p.alloc_size) p.alloc_size = at;
+    if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
+    if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
+  } else {
+    if (!p.bytes_per_element) {
+      switch (p.pixel_format) {
+        case 0x4c303038: case 0x41303038: p.bytes_per_element = 1; break;  // L008 A008
+        case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L016 2C08
+        case 0x52476841: case 0x52476641: p.bytes_per_element = 8; break;  // RGhA RGfA (half)
+        default: p.bytes_per_element = 4;
+      }
+    }
+    uint64_t min_row = 0;
+    if (!mul_ok(p.width, p.bytes_per_element, &min_row)) return false;
+    if (!p.bytes_per_row) p.bytes_per_row = align(min_row, 64);
+    else if (p.bytes_per_row < min_row) return false;
+    if (!p.alloc_size && !mul_ok(p.bytes_per_row, p.height, &p.alloc_size)) return false;
+  }
+  if (!p.alloc_size) p.alloc_size = vm::kPage;
+  if (p.alloc_size > (1ull << 31)) return false;  // before round_up, so the round cannot wrap it small
+  p.alloc_size = vm::round_up(p.alloc_size);
+  return p.alloc_size <= (1ull << 31);
+}
 
 void init() {
   if (!g) g = shm::make<Table>();
