@@ -128,6 +128,19 @@ bool copyout(uint64_t addr, const T& src) {
   return copyout(addr, static_cast<const void*>(&src), sizeof(T));
 }
 
+// Zeroes n guest bytes through copyout, in 4 KiB pieces. False (EFAULT)
+// when the range is outside the guest or unmapped.
+inline bool guest_zero(uint64_t addr, uint64_t n) {
+  static const uint8_t kZeros[4096] = {};
+  while (n > 0) {
+    uint64_t chunk = n < sizeof kZeros ? n : sizeof kZeros;
+    if (!copyout(addr, kZeros, static_cast<size_t>(chunk))) return false;
+    addr += chunk;
+    n -= chunk;
+  }
+  return true;
+}
+
 // Called from the SIGSEGV/SIGBUS handler: if the faulting address is a
 // guest address and this thread is inside a guarded copy, longjmps back to
 // that copy (which returns false). Otherwise returns and the caller handles
