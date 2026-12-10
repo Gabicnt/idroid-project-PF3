@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -37,6 +38,46 @@ import (
 //   - and makes the code patches below.
 //
 // The rebases are not idempotent: a file is prepared once, from the firmware's own.
+//
+// A prepared cache carries its format version beside it (cacheFormatMarkerName), so the
+// app can tell a cache an older fwprep made from this one: a cache without the marker,
+// or with an older version, was prepared by a fwprep whose bytes differ (the dry-merge's
+// fwprep rewrote libcorecrypto, which the FIPS self-test hashes; this one does not, and
+// its fjcvtzs stubs are larger), and must be prepared again from the firmware
+// (fwprep recache). Bump cacheFormatVersion whenever anything that changes the prepared
+// bytes changes: the rewrite rules, the code patches, the stub layout, the slide handling.
+// The marker's second line records the options that prepared this cache; only the first
+// line is read back (readCacheFormatVersion).
+const cacheFormatVersion = 1
+const cacheFormatMarkerName = ".idroid-cache-format"
+
+// writeCacheFormatMarker records that the cache files in dir are the prepared output of
+// this fwprep. detail is the second line, informational only (which options, or that this
+// was a patch-only run); only the first line is read back.
+func writeCacheFormatMarker(dir, detail string) error {
+	text := fmt.Sprintf("idroid-cache-format %d\n%s\n", cacheFormatVersion, detail)
+	return os.WriteFile(filepath.Join(dir, cacheFormatMarkerName), []byte(text), 0o644)
+}
+
+// readCacheFormatVersion is the format version the marker in dir claims, or 0 where
+// there is no marker, it cannot be read, or it is not this format: 0 is "prepared by a
+// fwprep from before the marker", which is always stale.
+func readCacheFormatVersion(dir string) int {
+	b, err := os.ReadFile(filepath.Join(dir, cacheFormatMarkerName))
+	if err != nil {
+		return 0
+	}
+	line, _, _ := strings.Cut(string(b), "\n")
+	rest, ok := strings.CutPrefix(line, "idroid-cache-format ")
+	if !ok {
+		return 0
+	}
+	v, err := strconv.Atoi(rest)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
 
 const (
 	pageAttrNoRebase = 0xFFFF
@@ -788,6 +829,9 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 	if opts.hostLRCPC {
 		codeOpts.Ldar = false
 	}
+	// A marker from an earlier prepare must not survive this one: only a
+	// prepare that runs to its end may claim the cache is this fwprep's.
+	os.Remove(filepath.Join(dir, cacheFormatMarkerName))
 	done := 0
 	report := func() {
 		done++
@@ -896,7 +940,19 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 		mf.close()
 		report()
 	}
-	return failure
+	if failure != nil {
+		return failure
+	}
+	if len(open) == 0 {
+		// No cache file in the dir: nothing to mark (and nothing to claim).
+		return nil
+	}
+	// The cache is fully prepared by this fwprep: mark it, with the options
+	// that prepared it (codeOpts: Ldar already overridden by hostLRCPC).
+	// A cache without the marker, or with an older version, is one an older
+	// fwprep made, and the app prepares it again (recache).
+	return writeCacheFormatMarker(dir,
+		fmt.Sprintf("lrcpc=%t ldar=%t nopauth=%t", opts.hostLRCPC, codeOpts.Ldar, codeOpts.NoPauth))
 }
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
@@ -924,11 +980,14 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
+// It also applies the ISA rewrite (fjcvtzs stubs and the like), which a patch may rely
+// on, and marks the cache afterwards: with the patch in, the bytes are this fwprep's.
 func patchCache(dir string, opts isaRewriteOptions) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
 	}
+	patched := 0
 	for _, p := range all {
 		if !cacheFileName.MatchString(filepath.Base(p)) {
 			continue
@@ -937,6 +996,7 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
+			patched++
 			if _, err := rewriteISA(b, opts); err != nil {
 				return err
 			}
@@ -946,7 +1006,10 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
-	return nil
+	if patched == 0 {
+		return nil // no cache file in the dir: nothing to mark
+	}
+	return writeCacheFormatMarker(dir, fmt.Sprintf("patch-only lrcpc=%t", opts.hostLRCPC))
 }
 
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file

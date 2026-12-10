@@ -248,6 +248,9 @@ func TestPrepareCacheTargetLRCPCKeepsLDAPR(t *testing.T) {
 		if err := prepareCache(dir, Options{Ldar: true}, isaRewriteOptions{hostLRCPC: lrcpc}, nil); err != nil {
 			t.Fatal(err)
 		}
+		if got := readCacheFormatVersion(dir); got != cacheFormatVersion {
+			t.Errorf("hostLRCPC %v: marker version %d, want %d", lrcpc, got, cacheFormatVersion)
+		}
 		got, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatal(err)
