@@ -57,8 +57,11 @@
     <string name="phantom_on">On: iOS would be stopped</string>
     <string name="phantom_not_needed">This Android version has no such limit.</string>
     <string name="phantom_how_settings">Turn on <b>Disable child process restrictions</b> in Developer options, then come back.</string>
+    <string name="phantom_how_settings_13">If this phone has <b>Disable child process restrictions</b> in Developer options, turn it on instead — then come back.</string>
     <string name="phantom_how_devoptions">Developer options are hidden. Open <b>About phone</b> and tap <b>Build number</b> (on some phones: the OS version) seven times, then come back.</string>
+    <string name="phantom_how_devoptions_xiaomi">Developer options are hidden. On Xiaomi, Redmi and POCO phones, open <b>About phone</b> and tap <b>OS version</b> (MIUI version on older phones) seven times, then open <b>Settings → Additional settings → Developer options</b>.</string>
     <string name="phantom_how_adb">On this Android version the limit can only be lifted from a computer, with ADB (USB debugging on). Run:</string>
+    <string name="phantom_how_adb_13">On Android 13 most phones have no switch for this: the limit is lifted from a computer with ADB. Turn on Developer options and USB debugging first, then run:</string>
     <string name="phantom_how_adb_fallback">If your phone has no such switch, lift the limit from a computer with ADB instead:</string>
     <string name="phantom_open_devoptions">Open Developer options</string>
     <string name="phantom_open_about">Open About phone</string>
