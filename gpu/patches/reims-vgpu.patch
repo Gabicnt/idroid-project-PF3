@@ -4763,3 +4763,28 @@ index 0000000000000000000000000000000000000000..c971162ee5138fdce9158c059f1edffa
 +        );
 +    }
 +}
+diff --git a/crates/reims-vgpu-c/tests/c/harness.c b/crates/reims-vgpu-c/tests/c/harness.c
+index 333e3a66324fe2a29ef918c176ee77a81342bbd6..fa33e0bba480d43b7a7483ea908f1b121a631c03 100644
+--- a/crates/reims-vgpu-c/tests/c/harness.c
++++ b/crates/reims-vgpu-c/tests/c/harness.c
+@@ -461,9 +461,18 @@ typedef int RamFile;
+ #define NO_FILE (-1)
+ 
+ /* `length` bytes of guest RAM as a host maps it, in `*file`: a shared mapping of a new file;
+- * NULL where the host refuses. */
++ * NULL where the host refuses. The file lives in $TMPDIR where set, else in
++ * /data/local/tmp (Android has no /tmp), else in /tmp. */
+ static void *ram_map(uint64_t length, RamFile *file) {
+-    char path[] = "/tmp/rvg-harness-ram.XXXXXX";
++    const char *tmpdir = getenv("TMPDIR");
++    if (tmpdir == NULL || tmpdir[0] == '\0') {
++        tmpdir = "/data/local/tmp";
++    }
++    char path[512];
++    int n = snprintf(path, sizeof path, "%s/rvg-harness-ram.XXXXXX", tmpdir);
++    if (n < 0 || (size_t)n >= sizeof path) {
++        return NULL;
++    }
+     *file = mkstemp(path);
+     if (*file < 0) {
+         return NULL;
