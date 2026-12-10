@@ -426,6 +426,98 @@ class Host {
   }
 
   // One connection, to its end.
+  // Um pedido (o switch do serve): preenche rp/struct_out/pass_fd. O serve o
+  // chama para um pedido só e para cada pedido de um lote (kBatch).
+  void handle_one(Client*& client, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
+                  gpulink::Reply& rp, std::vector<uint8_t>& struct_out, int& pass_fd) {
+    switch (rq.op) {
+      case gpulink::kHello: {
+        Record r = {};
+        r.magic = kRecordMagic;
+        r.wire_version = RGFX_VERSION;
+        r.region_size = size_;
+        r.features = features_;
+        r.taken = taken_;
+        r.features_ext = features_ext_;
+        r.device_info_size = sizeof(RgfxDeviceInfo);
+        r.video_caps_size = sizeof(RgfxVideoCaps);
+        struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
+        memcpy(struct_out.data(), &r, sizeof r);
+        memcpy(struct_out.data() + sizeof r, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
+               r.device_info_size + r.video_caps_size);
+        break;
+      }
+      case gpulink::kOpen:
+        if (client) {
+          rp.result = kIOReturnBadArgument;
+          break;
+        }
+        client = new_client(fd);
+        rp.client = client->id;
+        rp.key = client->key;
+        pass_fd = region_fd_;
+        break;
+      case gpulink::kAttach:
+        if (client || !(client = attach(rq.client, rq.key))) rp.result = kIOReturnNotOpen;
+        break;
+      case gpulink::kEventPort: {
+        std::lock_guard<std::mutex> hold(lock_);
+        if (!(taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES)) {
+          rp.result = kIOReturnUnsupported;
+          break;
+        }
+        rp.scalars_out = 1;
+        rp.out[0] = ++event_names_;
+        events_[rp.out[0]] = EventPort{};
+        break;
+      }
+      case gpulink::kEventUnname:
+        event_unname(rq.in[0]);
+        break;
+      case gpulink::kEventWait:
+        rp.scalars_out = 1;
+        rp.result = display_wait(fd, rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
+        break;
+      case gpulink::kEventSignal:
+        rp.result = display_signal(rq.in[0], rq.in[1]);
+        break;
+      case gpulink::kPresent:
+        rp.scalars_out = 1;
+        rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
+        break;
+      case gpulink::kSurfaceRam:
+        if (!surfaces_in_place_) {
+          rp.result = kIOReturnUnsupported;
+          break;
+        }
+        rp.scalars_out = 1;
+        rp.out[0] = ram_size_;
+        pass_fd = ram_fd_;
+        break;
+      case gpulink::kSurfaceLock:
+        rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
+        break;
+      case gpulink::kSurfaceGone:
+        rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
+        break;
+      case gpulink::kEventExport:
+      case gpulink::kEventImport:
+      case gpulink::kMethod:
+        if (!client) {
+          rp.result = kIOReturnNotOpen;
+          break;
+        }
+        rp.scalars_out = rq.scalars_out;
+        rp.result = call(*client, fd, rq, struct_in, rp, struct_out);
+        if (rp.result != kIOReturnSuccess)
+          VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
+                  rq.selector, rp.result);
+        break;
+      default:
+        rp.result = kIOReturnUnsupported;
+    }
+  }
+
   void serve(int fd) {
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
@@ -438,6 +530,58 @@ class Host {
       gpulink::Request rq;
       if (static_cast<size_t>(n) < sizeof rq) break;
       memcpy(&rq, packet.data(), sizeof rq);
+      if (rq.magic == gpulink::kMagic && rq.op == gpulink::kBatch) {
+        // Um lote (kBatch): o cabeçalho seguido de `count` pedidos, respondidos
+        // todos numa só mensagem, em ordem (ver gpu_link.h).
+        gpulink::BatchHeader bh;
+        memcpy(&bh, packet.data(), sizeof bh);
+        if (bh.count == 0 || bh.count > 4096 || static_cast<size_t>(n) > gpulink::kBatchMaxBytes) break;
+        size_t at = sizeof bh;
+        answer.clear();
+        answer.resize(sizeof bh);
+        memcpy(answer.data(), &bh, sizeof bh);
+        int pass_fd = -1;
+        bool fd_passed = false, ok = true;
+        for (uint32_t i = 0; i < bh.count && ok; ++i) {
+          if (at + sizeof(gpulink::Request) > static_cast<size_t>(n)) {
+            ok = false;
+            break;
+          }
+          gpulink::Request sub;
+          memcpy(&sub, packet.data() + at, sizeof sub);
+          at += sizeof sub;
+          if (sub.magic != gpulink::kMagic || sub.scalars_in > gpulink::kScalars ||
+              sub.scalars_out > gpulink::kScalars ||
+              at + sub.struct_in_size > static_cast<size_t>(n)) {
+            ok = false;
+            break;
+          }
+          gpulink::Reply rp = {};
+          std::vector<uint8_t> struct_out;
+          // Um só fd por mensagem: kOpen/kSurfaceRam não vão em lote com outro
+          // pedido que passe fd; o segundo falha sem ser executado.
+          if ((sub.op == gpulink::kOpen || sub.op == gpulink::kSurfaceRam) && fd_passed) {
+            rp.result = kIOReturnBadArgument;
+          } else {
+            int sub_fd = -1;
+            handle_one(client, fd, sub, packet.data() + at, rp, struct_out, sub_fd);
+            if (sub_fd >= 0) {
+              pass_fd = sub_fd;
+              fd_passed = true;
+            }
+          }
+          at += sub.struct_in_size;
+          rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
+          const size_t was = answer.size();
+          answer.resize(was + sizeof rp + struct_out.size());
+          memcpy(answer.data() + was, &rp, sizeof rp);
+          if (!struct_out.empty())
+            memcpy(answer.data() + was + sizeof rp, struct_out.data(), struct_out.size());
+        }
+        if (!ok) break;
+        if (!send_packet(fd, answer, pass_fd)) break;
+        continue;
+      }
       if (rq.magic != gpulink::kMagic || rq.scalars_in > gpulink::kScalars ||
           rq.scalars_out > gpulink::kScalars ||
           sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
@@ -445,92 +589,7 @@ class Host {
       gpulink::Reply rp = {};
       std::vector<uint8_t> struct_out;
       int pass_fd = -1;
-      switch (rq.op) {
-        case gpulink::kHello: {
-          Record r = {};
-          r.magic = kRecordMagic;
-          r.wire_version = RGFX_VERSION;
-          r.region_size = size_;
-          r.features = features_;
-          r.taken = taken_;
-          r.features_ext = features_ext_;
-          r.device_info_size = sizeof(RgfxDeviceInfo);
-          r.video_caps_size = sizeof(RgfxVideoCaps);
-          struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
-          memcpy(struct_out.data(), &r, sizeof r);
-          memcpy(struct_out.data() + sizeof r, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
-                 r.device_info_size + r.video_caps_size);
-          break;
-        }
-        case gpulink::kOpen:
-          if (client) {
-            rp.result = kIOReturnBadArgument;
-            break;
-          }
-          client = new_client(fd);
-          rp.client = client->id;
-          rp.key = client->key;
-          pass_fd = region_fd_;
-          break;
-        case gpulink::kAttach:
-          if (client || !(client = attach(rq.client, rq.key))) rp.result = kIOReturnNotOpen;
-          break;
-        case gpulink::kEventPort: {
-          std::lock_guard<std::mutex> hold(lock_);
-          if (!(taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES)) {
-            rp.result = kIOReturnUnsupported;
-            break;
-          }
-          rp.scalars_out = 1;
-          rp.out[0] = ++event_names_;
-          events_[rp.out[0]] = EventPort{};
-          break;
-        }
-        case gpulink::kEventUnname:
-          event_unname(rq.in[0]);
-          break;
-        case gpulink::kEventWait:
-          rp.scalars_out = 1;
-          rp.result = display_wait(fd, rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
-          break;
-        case gpulink::kEventSignal:
-          rp.result = display_signal(rq.in[0], rq.in[1]);
-          break;
-        case gpulink::kPresent:
-          rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
-          break;
-        case gpulink::kSurfaceRam:
-          if (!surfaces_in_place_) {
-            rp.result = kIOReturnUnsupported;
-            break;
-          }
-          rp.scalars_out = 1;
-          rp.out[0] = ram_size_;
-          pass_fd = ram_fd_;
-          break;
-        case gpulink::kSurfaceLock:
-          rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
-          break;
-        case gpulink::kSurfaceGone:
-          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
-          break;
-        case gpulink::kEventExport:
-        case gpulink::kEventImport:
-        case gpulink::kMethod:
-          if (!client) {
-            rp.result = kIOReturnNotOpen;
-            break;
-          }
-          rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
-          if (rp.result != kIOReturnSuccess)
-            VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
-                    rq.selector, rp.result);
-          break;
-        default:
-          rp.result = kIOReturnUnsupported;
-      }
+      handle_one(client, fd, rq, packet.data() + sizeof rq, rp, struct_out, pass_fd);
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
       answer.resize(sizeof rp + struct_out.size());
       memcpy(answer.data(), &rp, sizeof rp);
