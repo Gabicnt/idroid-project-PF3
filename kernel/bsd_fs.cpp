@@ -22,8 +22,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "darwin.h"
+#include "dircount.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -122,6 +124,51 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
   return path::resolve(g, follow, host_out, guest_out, base);
+}
+
+// ---- directory entry-count cache (#13) --------------------------------------------
+// The getattrlist count attribute used to readdir-scan the whole directory on
+// every call. The cache below holds the count per (st_dev, st_ino), validated
+// by the directory's mtime on read: a mutation the ikernel misses (a file
+// created by open, the host changing a directory) makes the mtime differ and
+// the next read rescans. Mutations the ikernel intercepts adjust the cached
+// count in O(1) (note) or invalidate it (rename, clonefile).
+dircount::Cache g_dircount;
+std::mutex g_dircount_mu;
+
+// The parent directory of a host path, into out (a path::kMax buffer).
+void parent_dir(const char* host_path, char* out) {
+  size_t len = strlen(host_path);
+  while (len > 1 && host_path[len - 1] == '/') --len;  // strip trailing slashes
+  size_t i = len;
+  while (i > 0 && host_path[i - 1] != '/') --i;  // i-1 is the last '/'
+  if (i <= 1) {  // parent is the root
+    strcpy(out, "/");
+    return;
+  }
+  size_t plen = i - 1;
+  if (plen >= path::kMax) plen = path::kMax - 1;
+  memcpy(out, host_path, plen);
+  out[plen] = 0;
+}
+
+// Notes that one entry was added to (+1) or removed from (-1) the directory
+// `parent_host_path`. Stats the parent for its new mtime and adjusts the
+// cached count (if present) in O(1). Called after a successful mutation.
+void dircount_note(const char* parent_host_path, int64_t delta) {
+  struct stat pst;
+  if (stat(parent_host_path, &pst) != 0) return;
+  std::lock_guard<std::mutex> lk(g_dircount_mu);
+  g_dircount.adjust(static_cast<uint64_t>(pst.st_dev), static_cast<uint64_t>(pst.st_ino), delta,
+                    pst.st_mtim.tv_sec, pst.st_mtim.tv_nsec);
+}
+
+// Invalidates the cached count for the directory `parent_host_path`.
+void dircount_invalidate_parent(const char* parent_host_path) {
+  struct stat pst;
+  if (stat(parent_host_path, &pst) != 0) return;
+  std::lock_guard<std::mutex> lk(g_dircount_mu);
+  g_dircount.invalidate(static_cast<uint64_t>(pst.st_dev), static_cast<uint64_t>(pst.st_ino));
 }
 
 // ---- getattrlist ------------------------------------------------------------------------
@@ -408,11 +455,27 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       switch (1u << b) {
         case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
         case 0x2: {
+          // Entry count (#13): O(1) from the cache while the directory's
+          // mtime is unchanged; one full scan the first time (or after a
+          // mutation the cache did not see), then cached. Never returns a
+          // stale count: a lookup returns -1 when the mtime differs.
           uint32_t n = 0;
-          if (DIR* dd = opendir(host_path)) {
-            while (dirent* e = readdir(dd))
-              if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
-            closedir(dd);
+          {
+            std::lock_guard<std::mutex> lk(g_dircount_mu);
+            int64_t cached = g_dircount.lookup(static_cast<uint64_t>(st.st_dev),
+                                               static_cast<uint64_t>(st.st_ino),
+                                               st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+            if (cached >= 0) {
+              n = static_cast<uint32_t>(cached);
+            } else {
+              if (DIR* dd = opendir(host_path)) {
+                while (dirent* e = readdir(dd))
+                  if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
+                closedir(dd);
+              }
+              g_dircount.store(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                               n, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+            }
           }
           o.put32(n);
           break;
@@ -512,6 +575,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, 1); }
       *out = Sys::ok();
       return true;
     }
@@ -533,20 +597,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Only root keeps the source's owners; anyone else owns the copy.
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      // A whole tree was copied: invalidate the destination parent's count
+      // (counting the tree is not O(1)); the next read rescans it once.
+      if (!e) { char parent[path::kMax]; parent_dir(hp2, parent); dircount_invalidate_parent(parent); }
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmdir(hp));
+      if (rmdir(hp) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, -1); }
+      *out = Sys::ok();
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmd ? rmdir(hp) : unlink(hp));
+      if ((rmd ? rmdir(hp) : unlink(hp)) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, -1); }
+      *out = Sys::ok();
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -557,21 +628,31 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
-      *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+      long rr = lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2);
+      if (rr != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      // A rename can replace the destination or swap entries: invalidate
+      // both parents' counts (the next read rescans each once).
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_invalidate_parent(parent); parent_dir(hp2, parent); dircount_invalidate_parent(parent); }
+      *out = Sys::ok();
       return true;
     }
     case B_symlink: case B_symlinkat: {
       uint64_t target = a[0], lp = n == B_symlink ? a[1] : a[2];
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
-      *out = host(symlink(gstr(target), hp));
+      if (symlink(gstr(target), hp) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, 1); }
+      *out = Sys::ok();
       return true;
     }
     case B_link: case B_linkat: {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      *out = host(link(hp, hp2));
+      if (link(hp, hp2) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      // The new entry is hp2, in hp2's parent.
+      { char parent[path::kMax]; parent_dir(hp2, parent); dircount_note(parent, 1); }
+      *out = Sys::ok();
       return true;
     }
     case B_chmod_extended: {
