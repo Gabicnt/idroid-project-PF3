@@ -84,4 +84,49 @@ O piso pode ser reconfigurado sem mexer no código: um arquivo
 
 ## O que o usuário vê no guia no POCO F3
 
-(Preenchido após os Passos 1–5.)
+Depois das mudanças, com o app instalado no POCO F3 (HyperOS, Android 13,
+kernel 4.19.157, 4,9 GB livres):
+
+**Passo "This device"** — cabeçalho: "PF3 port: PAC and JSCVT are emulated,
+Linux 4.19 is accepted with fallbacks, and the storage limit can be lowered.
+See each check below."
+
+- **Processor** — "!" âmbar: "64-bit ARM — jscvt, paca, pacg emulated by the
+  PF3 port". Passa (atomics e lrcpc estão presentes; o resto é emulado).
+- **Linux kernel** — "!" âmbar: "4.19.157, with the PF3 4.19 fallbacks (pidfd
+  via /proc; PAuth off)". Passa.
+- **Memory** — "✓" verde: "8 GB".
+- **Free storage** — "✕" vermelho: "4.9 GB free: at least 11.1 GB are needed
+  to start the download. Free some space, then check again." O botão Next
+  continua desativado e só aparece "Check again" — com 4,9 GB nem o piso
+  para começar é atingido. **O Mateus precisa liberar espaço**: ~6,2 GB para
+  o download começar, ~29,8 GB para a instalação terminar em-app.
+- Com espaço entre 11,1 GB e 50 GB: o item fica âmbar ("X free: 50.0 GB are
+  needed for the full install. At least 11.1 GB are needed to start; the
+  install itself needs 34.7 GB free at its peak, so free more room before it
+  runs.") e aparece o botão "Continue with X free anyway". Ao tocar, o guia
+  registra a aceitação e libera o Next — e o item passa a mostrar "(accepted:
+  below the 50.0 GB for the full install — the install may run out of room)".
+- Com 50 GB ou mais, ou com o firmware já instalado, ou com o arquivo
+  `setup-ignore-space`: verde, como antes.
+
+**Passo "Graphics"** — o probe arranca o gpu-host com o Turnip embutido
+(`VK_ICD_FILENAMES` apontando para `files/gpu/vulkan.turnip.json`). Se o
+host subir: "✓ The GPU can draw for iOS." mais a linha "The Turnip driver
+(Mesa) is bundled with the app: the GPU runs on the embedded driver, not the
+system's." Se recusar: âmbar, iOS desenha na CPU (o Turnip no HyperOS do
+POCO F3 ainda precisa ser validado no aparelho — ver TURNIP-PLANO.md).
+
+**Passo "Running in the background"** — como o POCO F3 está no Android 13,
+o guia mostra primeiro o caminho do ADB ("On Android 13 most phones have no
+switch for this..."), com os comandos para rodar no computador, e o aviso
+âmbar da Xiaomi ("On Xiaomi, Redmi and POCO phones first turn on USB
+debugging (Security settings)..."). Se o aparelho tiver o interruptor
+"Disable child process restrictions" nas Developer options, o guia mostra
+também essa opção. Para abrir as Developer options, o texto agora diz o
+caminho da Xiaomi: About phone → tocar em "OS version" sete vezes →
+Settings → Additional settings → Developer options.
+
+**Passos seguintes** (firmware, first boot) — sem mudança de comportamento,
+exceto que o passo do firmware também oferece o botão de confirmação de
+espaço baixo quando há room para começar, para não haver beco sem saída.
