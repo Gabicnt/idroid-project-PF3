@@ -8,6 +8,12 @@
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
 //     bytes of RGBA (sent when the picture is not the one sent last);
+//   tile damage (VNC-style): u32 'IDFT', u32 width, u32 height, u32 sequence, u32 ntiles,
+//     then per tile: u32 x, u32 y, u32 w, u32 h, then w * h * 4 bytes of RGBA. The
+//     frame is split into 128x128 tiles (right/bottom edges may be smaller) and only
+//     the tiles whose pixels changed since the last frame are sent. The client keeps
+//     the last full frame and paints each tile over it at (x, y). The first frame for
+//     a client, and any frame after a resize, is a whole 'IDFB', never 'IDFT'.
 //   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 0 (off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say).
