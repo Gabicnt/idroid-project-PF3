@@ -634,7 +634,11 @@ int main() {
       rq.body = msg.data() + 24;
       rq.kobj_data = conn;
       trap::Ctx c{};
-      return mig::serve(c, mig::Kobj::kIoConnect, rq, out, cap, n);
+      // serve() takes a request parse() already located (v0.4: the caller
+      // parses; the reply's notifier right comes back here).
+      if (!mig::parse(rq)) return 1;
+      uint64_t reply_notifier = 0;
+      return mig::serve(c, mig::Kobj::kIoConnect, rq, out, cap, n, &reply_notifier);
     };
     uint8_t out_small[4096];
     uint32_t n_small = 0;

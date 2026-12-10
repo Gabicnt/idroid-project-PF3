@@ -53,7 +53,7 @@ const char* routine_name(uint32_t id) {
 template <typename T>
 T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after NDR)
   T v{};
-  if (rq.data && static_cast<uint64_t>(off) + sizeof v <= rq.data_len) {
+  if (rq.data && static_cast<uint64_t>(off) + sizeof v <= rq.data_size) {
     memcpy(&v, rq.data + off, sizeof v);
   }
   return v;
@@ -289,7 +289,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
 
 bool parse(Request& rq) {
   rq.data = nullptr;
-  rq.data_len = 0;
+  rq.data_size = 0;
   rq.nports = 0;
   // The body starts after the 24-byte header; without a header there is no body.
   if (rq.size < 24) return false;
@@ -322,7 +322,7 @@ bool parse(Request& rq) {
   // no input arguments sends a bare 24-byte header with no NDR and no data
   // at all, and XNU answers those (task_restartable_ranges_synchronize,
   // task_suspend, ...). Tolerate a missing NDR, as upstream does: with fewer
-  // than 8 bytes left there is no inline data (data = end, data_len = 0),
+  // than 8 bytes left there is no inline data (data = end, data_size = 0),
   // so arg() reads zero and min_inline still rejects a short message for a
   // routine that reads arguments.
   if (end - p >= 8) {
@@ -331,7 +331,7 @@ bool parse(Request& rq) {
     p = end;
   }
   rq.data = p;
-  rq.data_len = static_cast<uint32_t>(end - rq.data);
+  rq.data_size = static_cast<uint32_t>(end - rq.data);
   return true;
 }
 
@@ -378,8 +378,8 @@ uint32_t min_inline(uint32_t id) {
   }
 }
 
-uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
-               uint32_t* out_size) {
+uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
+               uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
   // A malformed request (a descriptor past the end of the message) or one
@@ -387,7 +387,10 @@ uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
   // reading past the buffer. (A missing NDR is not malformed: a routine with
   // no input arguments sends a bare header, and parse() gives it empty
   // inline data.)
-  if (!parse(rq) || rq.data_len < min_inline(rq.id)) {
+  // parse() already ran in the caller (mach_msg); a message shorter than
+  // its routine's minimum is MIG_BAD_ARGUMENTS, not a handler reading past
+  // the buffer (see the serve() comment in mig.h).
+  if (rq.data_size < min_inline(rq.id)) {
     n = r.simple(MIG_BAD_ARGUMENTS);
     return 0;
   }
@@ -581,6 +584,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
   if (rq.id >= 2800 && rq.id < 2900) {
     ReplySpec sp;
     if (iokit::serve(kind, rq, sp)) {
+      *reply_notifier = sp.reply_notifier;
       n = r.spec(sp);
       return 0;
     }

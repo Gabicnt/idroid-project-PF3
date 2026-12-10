@@ -40,6 +40,7 @@ add_executable(ikernel
   kernel/isa_patch.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/battery.cpp
   kernel/hostlink.cpp
   kernel/threads.cpp
   kernel/kevent.cpp
