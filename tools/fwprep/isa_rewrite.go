@@ -84,6 +84,23 @@ func (c isaCounts) totalRewritten() int {
 	return c.pac + c.brAuth + c.ldraa + c.ldapr + c.ldapur + c.stlur
 }
 
+// add sums another counts into this one, field by field (the parallel
+// scan adds the counts of one chunk at a time; the sum must equal the
+// counts of the whole mapping scanned in one pass).
+func (c *isaCounts) add(o isaCounts) {
+	c.pac += o.pac
+	c.brAuth += o.brAuth
+	c.ldraa += o.ldraa
+	c.ldapr += o.ldapr
+	c.ldapur += o.ldapur
+	c.stlur += o.stlur
+	c.fjcvtzs += o.fjcvtzs
+	c.ldraaStub += o.ldraaStub
+	c.pacga += o.pacga
+	c.ldapurStub += o.ldapurStub
+	c.ldaprKept += o.ldaprKept
+}
+
 // rewriteISAWord rewrites one word, returning the replacement and its class.
 // A word that matches nothing returns itself with isaNone.
 func rewriteISAWord(w uint32, opts isaRewriteOptions) (uint32, isaClass) {
@@ -210,55 +227,70 @@ func inKeep(off uint64, keep [][2]uint64) bool {
 	return false
 }
 
+// rewriteISARange rewrites, in place, every pattern-rewritable instruction
+// in [start, end) of mapping m (file offsets), and counts what it found.
+// start and end are inside the mapping; a word is only touched when it
+// lies whole inside the range. This is the unit the parallel scan runs:
+// one chunk of one mapping. Chunks are independent — a rewrite reads and
+// writes exactly one word, and no rewrite looks at a neighbouring word —
+// so the counts of the chunks add up to the counts of the whole mapping
+// and the final bytes are identical to the single-thread scan.
+func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOptions, keep [][2]uint64) isaCounts {
+	var counts isaCounts
+	for off := start; off+4 <= end; off += 4 {
+		if inKeep(off, keep) {
+			continue
+			}
+		w := le.Uint32(b[off:])
+		rw, class := rewriteISAWord(w, opts)
+		switch class {
+		case isaNone:
+		case isaFJCvTZS:
+			counts.fjcvtzs++
+		case isaLDRAAStub:
+			counts.ldraaStub++
+		case isaPACGA:
+			counts.pacga++
+		case isaLDAPURStub:
+			counts.ldapurStub++
+		case isaLDAPRKept:
+			counts.ldaprKept++
+		case isaRewritten:
+			le.PutUint32(b[off:], rw)
+			switch {
+			case w&0xFFFF8000 == 0xDAC10000:
+				counts.pac++
+			case w&0xFE9FF800 == 0xD61F0800:
+				counts.brAuth++
+			case w&0xFF200400 == 0xF8200400:
+				counts.ldraa++
+			case w&0xFFFFFC00 == 0xF8BFC000 || w&0xFFFFFC00 == 0xB8BFC000:
+				counts.ldapr++
+			case w&0xBFFFFC00 == 0x99400000:
+				counts.ldapur++
+			case w&0xBFFFFC00 == 0x99000000:
+				counts.stlur++
+			}
+		}
+	}
+	return counts
+}
+
 // rewriteISA rewrites, in place, every pattern-rewritable instruction in the
 // executable mappings of the cache file b, and counts what it found. It
 // follows rewriteTpidrro's shape: one scan per mapping, word by word.
 // Images in codeKeep (corecrypto: its FIPS self-test hashes its own __TEXT)
 // are left alone — their PAuth instructions trap to the SIGILL emulator
 // instead (see keepRanges in cache.go).
+// (The parallel scan in cache.go runs rewriteISARange per chunk; this
+// function is the single-thread reference — the two must agree exactly.)
 func rewriteISA(b []byte, opts isaRewriteOptions) isaCounts {
 	var counts isaCounts
 	for _, m := range plainMappings(b) {
 		if m.initp&4 == 0 { // not VM_PROT_EXECUTE
 			continue
 		}
-		keep := keepRanges(b, m)
-		for off := m.foff; off+4 <= m.foff+m.size; off += 4 {
-			if inKeep(off, keep) {
-				continue
-			}
-			w := le.Uint32(b[off:])
-			rw, class := rewriteISAWord(w, opts)
-			switch class {
-			case isaNone:
-			case isaFJCvTZS:
-				counts.fjcvtzs++
-			case isaLDRAAStub:
-				counts.ldraaStub++
-			case isaPACGA:
-				counts.pacga++
-			case isaLDAPURStub:
-				counts.ldapurStub++
-			case isaLDAPRKept:
-				counts.ldaprKept++
-			case isaRewritten:
-				le.PutUint32(b[off:], rw)
-				switch {
-				case w&0xFFFF8000 == 0xDAC10000:
-					counts.pac++
-				case w&0xFE9FF800 == 0xD61F0800:
-					counts.brAuth++
-				case w&0xFF200400 == 0xF8200400:
-					counts.ldraa++
-				case w&0xFFFFFC00 == 0xF8BFC000 || w&0xFFFFFC00 == 0xB8BFC000:
-					counts.ldapr++
-				case w&0xBFFFFC00 == 0x99400000:
-					counts.ldapur++
-				case w&0xBFFFFC00 == 0x99000000:
-					counts.stlur++
-				}
-			}
-		}
+		counts.add(rewriteISARange(b, m, m.foff, m.foff+m.size, opts, keepRanges(b, m)))
 	}
 	return counts
 }

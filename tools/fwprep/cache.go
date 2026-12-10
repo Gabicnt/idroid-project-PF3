@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 )
 
@@ -132,15 +131,49 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 	return fixed, nil
 }
 
-func rewriteTpidrro(b []byte, m mapping) int {
+func rewriteTpidrroRange(b []byte, m mapping, start, end uint64) int {
 	n := 0
-	for off := m.foff; off+4 <= m.foff+m.size; off += 4 {
+	for off := start; off+4 <= end; off += 4 {
 		if w := le.Uint32(b[off:]); w&mrsTpidrroMask == mrsTpidrro {
 			le.PutUint32(b[off:], movFromX18|(w&0x1F))
 			n++
 		}
 	}
 	return n
+}
+
+func rewriteTpidrro(b []byte, m mapping) int {
+	return rewriteTpidrroRange(b, m, m.foff, m.foff+m.size)
+}
+
+// scanChunkSize is the scan chunk: 64 MiB. A multiple of 4, so every chunk
+// boundary falls on a word boundary relative to the mapping start and no
+// 4-byte word is split across chunks — the parallel scan reads exactly the
+// same words as the single-thread scan.
+const scanChunkSize = 64 << 20
+
+// scanChunks splits a mapping's file range into chunks of at most
+// chunkSize bytes. chunkSize is rounded down to a multiple of 4 (at least
+// 4), so every chunk starts on a word boundary relative to the mapping
+// start; the chunks tile the mapping exactly once, with no gaps and no
+// overlap, and the last chunk is clamped to the end of the mapping (a
+// trailing partial word, if the size is not a multiple of 4, is skipped
+// by the scan loop exactly as in the single-thread scan).
+func scanChunks(m mapping, chunkSize uint64) [][2]uint64 {
+	chunkSize &^= 3
+	if chunkSize == 0 {
+		chunkSize = 4
+	}
+	var out [][2]uint64
+	for start := m.foff; start < m.foff+m.size; {
+		end := start + chunkSize
+		if end > m.foff+m.size {
+			end = m.foff + m.size
+		}
+		out = append(out, [2]uint64{start, end})
+		start = end
+	}
+	return out
 }
 
 // With the address keys off (ikernel turns them off on a host that has them) an
@@ -388,6 +421,54 @@ func keepRanges(b []byte, m mapping) [][2]uint64 {
 	return out
 }
 
+// scanJob is one chunk of one executable mapping of one mapped cache file:
+// the unit the scan pool runs. res is the job's own result slot (one slot
+// per job, written only by the worker that runs it), so no lock is needed
+// to collect the results.
+type scanJob struct {
+	b          []byte
+	m          mapping
+	start, end uint64
+	opts       isaRewriteOptions
+	keep       [][2]uint64 // corecrypto ranges (keepRanges): never rewritten
+	res        *scanResult
+}
+
+type scanResult struct {
+	tpidrro int
+	counts  isaCounts
+}
+
+// runScanJobs runs the jobs on the one worker pool (`workers` goroutines,
+// the same pool that used to prepare one file each) and waits for them
+// all. The scan of a chunk is the tpidrro rewrite plus the ISA rewrite
+// over that chunk's range; chunks are independent (each word is read and
+// written by exactly one chunk), so the results add up to the
+// single-thread scan. There is no second pool: this is the pool, and the
+// slide and the code patches stay sequential in the caller.
+func runScanJobs(jobs []scanJob) {
+	if len(jobs) == 0 {
+		return
+	}
+	next := make(chan scanJob)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range next {
+				j.res.tpidrro = rewriteTpidrroRange(j.b, j.m, j.start, j.end)
+				j.res.counts = rewriteISARange(j.b, j.m, j.start, j.end, j.opts, j.keep)
+			}
+		}()
+	}
+	for _, j := range jobs {
+		next <- j
+	}
+	close(next)
+	wg.Wait()
+}
+
 func applyCodePatches(b []byte) (int, error) {
 	done := 0
 	for _, p := range codePatches {
@@ -456,8 +537,58 @@ func hostHWCap(bit uint64) bool {
 	return true
 }
 
+// mappedCacheFile is one cache file, mapped shared and writable, held open
+// across the phases of prepareCache: the slide runs first (sequential, per
+// file), then the parallel scan runs over all files' chunks, then the code
+// patches (sequential, per file).
+type mappedCacheFile struct {
+	path string
+	f    *os.File
+	b    []byte
+}
+
+func (m *mappedCacheFile) close() {
+	if m.b != nil {
+		syscall.Munmap(m.b)
+		m.b = nil
+	}
+	if m.f != nil {
+		m.f.Close()
+		m.f = nil
+	}
+}
+
+func mapCacheFile(path string) (*mappedCacheFile, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || info.Size() < 0x200 {
+		f.Close()
+		return nil, err
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &mappedCacheFile{path: path, f: f, b: b}, nil
+}
+
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
-// use for (the symbols, the atlas).
+// use for (the symbols, the atlas). Three phases, in the same order per file
+// as before (slide, then scan, then code patches):
+//
+//   - Phase 1, sequential: map each file and apply slide info v5.
+//   - Phase 2, the one worker pool: the scan (tpidrro + ISA rewrite) over
+//     every executable mapping, in 64 MiB chunks (runScanJobs).
+//   - Phase 3, sequential: the code patches, then unmap.
+//
+// The scan used to run single-thread, one file per worker; now the pool runs chunks of mappings instead, which keeps all
+// `workers` busy even on the one big file (the subcaches are small and
+// uneven). The first error is returned after every file has been visited,
+// as before; progress counts files, as before.
 func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(done, total int)) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
@@ -475,70 +606,103 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 			files = append(files, p)
 		}
 	}
-	// The files are independent of each other: `workers` at once.
-	var done atomic.Int64
 	var failure error
-	var mu sync.Mutex
-	next := make(chan string)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for p := range next {
-				err := prepareCacheFile(p, o, opts)
-				mu.Lock()
-				if err != nil && failure == nil {
-					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
-				}
-				n := int(done.Add(1))
-				if progress != nil {
-					progress(n, len(files))
-				}
-				mu.Unlock()
-			}
-		}()
-	}
-	for _, p := range files {
-		next <- p
-	}
-	close(next)
-	wg.Wait()
-	return failure
-}
-
-func prepareCacheFile(path string, o Options, opts isaRewriteOptions) error {
 	// The target's measured RCpc (isaRewriteOptions.hostLRCPC, from p0probe
 	// on the POCO F3) overrides the host's auto-detected Options.Ldar: the
 	// phone's kernel (4.19) does not report HWCAP_LRCPC, so auto-detection
 	// would rewrite LDAPR to LDAR even though the Kryo 585 runs LDAPR
 	// natively. Without this, rewriteCode would undo the LDAPR-kept
 	// optimization in every instruction section.
+	codeOpts := o
 	if opts.hostLRCPC {
-		o.Ldar = false
+		codeOpts.Ldar = false
 	}
-	return mapFile(path, func(b []byte) error {
-		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
-			return nil
+	done := 0
+	report := func() {
+		done++
+		if progress != nil {
+			progress(done, len(files))
 		}
-		for _, m := range slideMappings(b) {
+	}
+	// Phase 1: slide, sequential. A file that is not a cache file or whose
+	// slide fails is counted as done here and skipped from the scan.
+	var open []*mappedCacheFile
+	for _, p := range files {
+		mf, err := mapCacheFile(p)
+		if err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+			}
+			report()
+			continue
+		}
+		if !strings.HasPrefix(string(mf.b[:7]), "dyld_v1") {
+			mf.close()
+			report()
+			continue
+		}
+		slideFailed := false
+		for _, m := range slideMappings(mf.b) {
 			if m.sfsize == 0 {
 				continue
 			}
-			if _, err := applySlideV5(b, m); err != nil {
-				return err
+			if _, err := applySlideV5(mf.b, m); err != nil {
+				if failure == nil {
+					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+				}
+				slideFailed = true
+				break
 			}
 		}
-		for _, m := range plainMappings(b) {
+		// The upstream section rewrite (rewriteCode), once per mapping:
+		// running it per chunk would redo the section walk per chunk.
+		// It runs before the parallel scan, as in the old single-thread
+		// scan: rewriteCode's outputs match none of
+		// rewriteISA's patterns, so the order is irrelevant to the
+		// bytes, but the section pass must see the slid file.
+		for _, m := range plainMappings(mf.b) {
 			if m.initp&4 != 0 {
-				rewriteTpidrro(b, m)
-				rewriteCode(b, m, o)
+				rewriteCode(mf.b, m, codeOpts)
 			}
 		}
-		rewriteISA(b, opts)
-		_, err := applyCodePatches(b)
-		return err
-	})
+		if slideFailed {
+			mf.close()
+			report()
+			continue
+		}
+		open = append(open, mf)
+	}
+	// Phase 2: the scan, on the one pool. Every executable mapping of
+	// every open file, in 64 MiB chunks; each chunk writes only its own
+	// words, so the results add up to the single-thread scan. The result
+	// slots are allocated up front: taking &results[i] after an append
+	// would break if the append reallocated the slice.
+	var jobs []scanJob
+	for _, mf := range open {
+		for _, m := range plainMappings(mf.b) {
+			if m.initp&4 == 0 { // not VM_PROT_EXECUTE
+				continue
+			}
+			keep := keepRanges(mf.b, m)
+			for _, c := range scanChunks(m, scanChunkSize) {
+				jobs = append(jobs, scanJob{b: mf.b, m: m, start: c[0], end: c[1], opts: opts, keep: keep})
+			}
+		}
+	}
+	results := make([]scanResult, len(jobs))
+	for i := range jobs {
+		jobs[i].res = &results[i]
+	}
+	runScanJobs(jobs)
+	// Phase 3: code patches, sequential, then unmap.
+	for _, mf := range open {
+		if _, err := applyCodePatches(mf.b); err != nil && failure == nil {
+			failure = fmt.Errorf("%s: %w", filepath.Base(mf.path), err)
+		}
+		mf.close()
+		report()
+	}
+	return failure
 }
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.

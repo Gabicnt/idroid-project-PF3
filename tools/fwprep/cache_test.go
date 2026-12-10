@@ -220,12 +220,12 @@ func TestRewritePauthKeepsCorecrypto(t *testing.T) {
 	}
 }
 
-func TestPrepareCacheFileTargetLRCPCKeepsLDAPR(t *testing.T) {
+func TestPrepareCacheTargetLRCPCKeepsLDAPR(t *testing.T) {
 	// The target's measured RCpc (isaRewriteOptions.hostLRCPC, from p0probe
 	// on the POCO F3) governs LDAPR in both passes: rewriteCode's
 	// Options.Ldar is auto-detected from the host, and the phone's kernel
 	// (4.19) does not report HWCAP_LRCPC, so without the override in
-	// prepareCacheFile rewriteCode would rewrite LDAPR to LDAR even when
+	// prepareCache rewriteCode would rewrite LDAPR to LDAR even when
 	// the target runs it natively — undoing the LDAPR-kept optimization.
 	for _, lrcpc := range []bool{true, false} {
 		img, m := pauthImage("/usr/lib/libobjc.A.dylib")
@@ -240,11 +240,12 @@ func TestPrepareCacheFileTargetLRCPCKeepsLDAPR(t *testing.T) {
 		copy(b[m.foff:], img[m.foff:])
 		// LDAPR in __text (replacing the pacia).
 		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0,[x1]
-		p := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e")
+		dir := t.TempDir()
+		p := filepath.Join(dir, "dyld_shared_cache_arm64e")
 		if err := os.WriteFile(p, b, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := prepareCacheFile(p, Options{Ldar: true}, isaRewriteOptions{hostLRCPC: lrcpc}); err != nil {
+		if err := prepareCache(dir, Options{Ldar: true}, isaRewriteOptions{hostLRCPC: lrcpc}, nil); err != nil {
 			t.Fatal(err)
 		}
 		got, err := os.ReadFile(p)
