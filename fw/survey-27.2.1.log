@@ -1,0 +1,331 @@
+== dyld_shared_cache_arm64e  (0.8 MiB, branch pools off=0 count=0)
+  exec 0x180000000..0x1800c0000 (0.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 54588 bytes (13647 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 105
+== dyld_shared_cache_arm64e.01  (125.5 MiB, branch pools off=0 count=0)
+  exec 0x180400000..0x188134000 (125.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 3488 bytes (872 words); last mapping (addr order)
+    fjcvtzs 3 at +0x520e6c..+0x174efc8, farthest site to mapping end: 120.1 MiB; ldapur/stlur 3372
+== dyld_shared_cache_arm64e.02  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x188134000..0x188168000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 1872 bytes (468 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.03  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x188400000..0x1900c0000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 8224 bytes (2056 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 5155
+== dyld_shared_cache_arm64e.04  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x1900c0000..0x190104000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 12016 bytes (3004 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.05  (125.2 MiB, branch pools off=0 count=0)
+  exec 0x190400000..0x1980f4000 (125.0 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 816 bytes (204 words); last mapping (addr order)
+    fjcvtzs 2 at +0x4077678..+0x48615e8, farthest site to mapping end: 72.4 MiB; ldapur/stlur 2418
+== dyld_shared_cache_arm64e.06  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x1980f4000..0x198124000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 1200 bytes (300 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.07  (125.2 MiB, branch pools off=0 count=0)
+  exec 0x198400000..0x1a00f0000 (124.9 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 8240 bytes (2060 words); last mapping (addr order)
+    fjcvtzs 991 at +0x22447d4..+0x4534ef4, farthest site to mapping end: 90.7 MiB; ldapur/stlur 1531
+== dyld_shared_cache_arm64e.08  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x1a00f0000..0x1a012c000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 8016 bytes (2004 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.09  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x1a0400000..0x1a80c8000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7824 bytes (1956 words); last mapping (addr order)
+    fjcvtzs 139 at +0x41854c..+0x271a48c, farthest site to mapping end: 120.7 MiB; ldapur/stlur 1990
+== dyld_shared_cache_arm64e.10  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x1a80c8000..0x1a80f4000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 1568 bytes (392 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.11  (125.4 MiB, branch pools off=0 count=0)
+  exec 0x1a8400000..0x1b0124000 (125.1 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 2800 bytes (700 words); last mapping (addr order)
+    fjcvtzs 2 at +0x2880884..+0x289a6f8, farthest site to mapping end: 84.6 MiB; ldapur/stlur 2010
+== dyld_shared_cache_arm64e.12  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x1b0124000..0x1b0164000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 768 bytes (192 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.13  (125.4 MiB, branch pools off=0 count=0)
+  exec 0x1b0400000..0x1b8120000 (125.1 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7936 bytes (1984 words); last mapping (addr order)
+    fjcvtzs 2 at +0x5914498..+0x7bc6618, farthest site to mapping end: 123.8 MiB; ldapur/stlur 3142
+== dyld_shared_cache_arm64e.14  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x1b8120000..0x1b8154000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 5168 bytes (1292 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.15  (125.3 MiB, branch pools off=0 count=0)
+  exec 0x1b8400000..0x1c010c000 (125.0 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7744 bytes (1936 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 3178
+== dyld_shared_cache_arm64e.16  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x1c010c000..0x1c0144000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13344 bytes (3336 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.17  (125.3 MiB, branch pools off=0 count=0)
+  exec 0x1c0400000..0x1c8114000 (125.1 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 288 bytes (72 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 3161
+== dyld_shared_cache_arm64e.18  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x1c8114000..0x1c8158000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7632 bytes (1908 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.19  (125.4 MiB, branch pools off=0 count=0)
+  exec 0x1c8400000..0x1d011c000 (125.1 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 3008 bytes (752 words); last mapping (addr order)
+    fjcvtzs 8 at +0x241d530..+0x532a1b8, farthest site to mapping end: 89.0 MiB; ldapur/stlur 6707
+== dyld_shared_cache_arm64e.20  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x1d011c000..0x1d0170000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13264 bytes (3316 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.21  (124.9 MiB, branch pools off=0 count=0)
+  exec 0x1d0400000..0x1d80a4000 (124.6 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 10224 bytes (2556 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 2439
+== dyld_shared_cache_arm64e.22  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x1d80a4000..0x1d80e4000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 14256 bytes (3564 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.23  (124.9 MiB, branch pools off=0 count=0)
+  exec 0x1d8400000..0x1e00a8000 (124.7 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 560 bytes (140 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 2181
+== dyld_shared_cache_arm64e.24  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x1e00a8000..0x1e00f4000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 1744 bytes (436 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.25.dylddata  (218.8 MiB, branch pools off=0 count=0)
+  exec 0x1e00f4000..0x1e00f8000 (0.0 MiB) foff=0x0
+    trailing zero slack: 14920 bytes (3730 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.26.dyldreadonly  (188.2 MiB, branch pools off=0 count=0)
+  exec 0x1f1b50000..0x1f1b54000 (0.0 MiB) foff=0x0
+    trailing zero slack: 15592 bytes (3898 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.27  (0.0 MiB, branch pools off=0 count=0)
+  exec 0x1fd71c000..0x1fd720000 (0.0 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 15704 bytes (3926 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.28  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x200400000..0x2080bc000 (124.7 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7344 bytes (1836 words); last mapping (addr order)
+    fjcvtzs 1 at +0x31a9778..+0x31a9778, farthest site to mapping end: 75.1 MiB; ldapur/stlur 2422
+== dyld_shared_cache_arm64e.29  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2080bc000..0x208108000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 480 bytes (120 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.30  (124.8 MiB, branch pools off=0 count=0)
+  exec 0x208400000..0x210090000 (124.6 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 2432 bytes (608 words); last mapping (addr order)
+    fjcvtzs 1 at +0x4ca2a90..+0x4ca2a90, farthest site to mapping end: 76.6 MiB; ldapur/stlur 3109
+== dyld_shared_cache_arm64e.31  (0.4 MiB, branch pools off=0 count=0)
+  exec 0x210090000..0x2100ec000 (0.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 6944 bytes (1736 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.32  (124.8 MiB, branch pools off=0 count=0)
+  exec 0x210400000..0x21808c000 (124.5 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 4464 bytes (1116 words); last mapping (addr order)
+    fjcvtzs 2 at +0x296c788..+0x54a37b4, farthest site to mapping end: 84.6 MiB; ldapur/stlur 4055
+== dyld_shared_cache_arm64e.33  (0.4 MiB, branch pools off=0 count=0)
+  exec 0x21808c000..0x2180ec000 (0.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 11344 bytes (2836 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.34  (124.4 MiB, branch pools off=0 count=0)
+  exec 0x218400000..0x220030000 (124.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 3552 bytes (888 words); last mapping (addr order)
+    fjcvtzs 1 at +0x76ea328..+0x76ea328, farthest site to mapping end: 118.9 MiB; ldapur/stlur 1473
+== dyld_shared_cache_arm64e.35  (0.1 MiB, branch pools off=0 count=0)
+  exec 0x220030000..0x220050000 (0.1 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 11408 bytes (2852 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.36  (125.5 MiB, branch pools off=0 count=0)
+  exec 0x220400000..0x228134000 (125.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 6656 bytes (1664 words); last mapping (addr order)
+    fjcvtzs 2 at +0x32a23b0..+0x4c15be4, farthest site to mapping end: 76.1 MiB; ldapur/stlur 2722
+== dyld_shared_cache_arm64e.37  (0.4 MiB, branch pools off=0 count=0)
+  exec 0x228134000..0x228194000 (0.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 928 bytes (232 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.38  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x228400000..0x2300c0000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 5392 bytes (1348 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 2451
+== dyld_shared_cache_arm64e.39  (0.4 MiB, branch pools off=0 count=0)
+  exec 0x2300c0000..0x23012c000 (0.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 192 bytes (48 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.40  (125.1 MiB, branch pools off=0 count=0)
+  exec 0x230400000..0x2380d4000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 10688 bytes (2672 words); last mapping (addr order)
+    fjcvtzs 1 at +0xa0c1d8..+0xa0c1d8, farthest site to mapping end: 114.8 MiB; ldapur/stlur 1840
+== dyld_shared_cache_arm64e.41  (0.4 MiB, branch pools off=0 count=0)
+  exec 0x2380d4000..0x238130000 (0.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 6672 bytes (1668 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.42  (125.1 MiB, branch pools off=0 count=0)
+  exec 0x238400000..0x2400d8000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 8752 bytes (2188 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 2315
+== dyld_shared_cache_arm64e.43  (0.5 MiB, branch pools off=0 count=0)
+  exec 0x2400d8000..0x24015c000 (0.5 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7408 bytes (1852 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.44  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x240400000..0x2480bc000 (124.7 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 11680 bytes (2920 words); last mapping (addr order)
+    fjcvtzs 3 at +0x7899ee0..+0x78ebe30, farthest site to mapping end: 120.9 MiB; ldapur/stlur 3198
+== dyld_shared_cache_arm64e.45  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x2480bc000..0x2480f4000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 3264 bytes (816 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.46  (124.8 MiB, branch pools off=0 count=0)
+  exec 0x248400000..0x250080000 (124.5 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13904 bytes (3476 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 5307
+== dyld_shared_cache_arm64e.47  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x250080000..0x2500c4000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 11968 bytes (2992 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.48  (124.8 MiB, branch pools off=0 count=0)
+  exec 0x250400000..0x258084000 (124.5 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 9216 bytes (2304 words); last mapping (addr order)
+    fjcvtzs 2 at +0x3e7b6d0..+0x3e836e0, farthest site to mapping end: 62.5 MiB; ldapur/stlur 6707
+== dyld_shared_cache_arm64e.49  (0.4 MiB, branch pools off=0 count=0)
+  exec 0x258084000..0x2580e4000 (0.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 6944 bytes (1736 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.50  (125.2 MiB, branch pools off=0 count=0)
+  exec 0x258400000..0x2600ec000 (124.9 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 5920 bytes (1480 words); last mapping (addr order)
+    fjcvtzs 3 at +0x691e64c..+0x7493190, farthest site to mapping end: 116.6 MiB; ldapur/stlur 5068
+== dyld_shared_cache_arm64e.51  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2600ec000..0x260138000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13616 bytes (3404 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.52  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x260400000..0x2680cc000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 14912 bytes (3728 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 3432
+== dyld_shared_cache_arm64e.53  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2680cc000..0x26811c000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 4208 bytes (1052 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.54.dylddata  (210.8 MiB, branch pools off=0 count=0)
+  exec 0x26811c000..0x268120000 (0.0 MiB) foff=0x0
+    trailing zero slack: 14920 bytes (3730 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.55.dyldreadonly  (3.5 MiB, branch pools off=0 count=0)
+  exec 0x279374000..0x279378000 (0.0 MiB) foff=0x0
+    trailing zero slack: 15592 bytes (3898 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.56  (0.0 MiB, branch pools off=0 count=0)
+  exec 0x2796f4000..0x2796f8000 (0.0 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 15704 bytes (3926 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.57  (124.5 MiB, branch pools off=0 count=0)
+  exec 0x280400000..0x288038000 (124.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 10016 bytes (2504 words); last mapping (addr order)
+    fjcvtzs 1 at +0x49cde68..+0x49cde68, farthest site to mapping end: 73.8 MiB; ldapur/stlur 2990
+== dyld_shared_cache_arm64e.58  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x288038000..0x28807c000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 10224 bytes (2556 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.59  (125.1 MiB, branch pools off=0 count=0)
+  exec 0x288400000..0x2900d4000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 656 bytes (164 words); last mapping (addr order)
+    fjcvtzs 3 at +0x1d5cb08..+0x52ba438, farthest site to mapping end: 95.5 MiB; ldapur/stlur 4536
+== dyld_shared_cache_arm64e.60  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2900d4000..0x290124000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13648 bytes (3412 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.61  (124.7 MiB, branch pools off=0 count=0)
+  exec 0x290400000..0x29807c000 (124.5 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 9056 bytes (2264 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 1809
+== dyld_shared_cache_arm64e.62  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x29807c000..0x2980a8000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 16256 bytes (4064 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.63  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x298400000..0x2a00c0000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 912 bytes (228 words); last mapping (addr order)
+    fjcvtzs 1 at +0x615e1b8..+0x615e1b8, farthest site to mapping end: 97.4 MiB; ldapur/stlur 2345
+== dyld_shared_cache_arm64e.64  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2a00c0000..0x2a0104000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7760 bytes (1940 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.65  (124.6 MiB, branch pools off=0 count=0)
+  exec 0x2a0400000..0x2a805c000 (124.4 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 960 bytes (240 words); last mapping (addr order)
+    fjcvtzs 3 at +0x143756c..+0x537bb18, farthest site to mapping end: 104.1 MiB; ldapur/stlur 3561
+== dyld_shared_cache_arm64e.66  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x2a805c000..0x2a808c000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13024 bytes (3256 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.67  (124.8 MiB, branch pools off=0 count=0)
+  exec 0x2a8400000..0x2b0090000 (124.6 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 6048 bytes (1512 words); last mapping (addr order)
+    fjcvtzs 1 at +0x111e378..+0x111e378, farthest site to mapping end: 107.4 MiB; ldapur/stlur 3800
+== dyld_shared_cache_arm64e.68  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2b0090000..0x2b00d8000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 11760 bytes (2940 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.69  (125.0 MiB, branch pools off=0 count=0)
+  exec 0x2b0400000..0x2b80c0000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 16 bytes (4 words); last mapping (addr order)
+    fjcvtzs 2 at +0x40b2e94..+0x79edc90, farthest site to mapping end: 121.9 MiB; ldapur/stlur 6227
+== dyld_shared_cache_arm64e.70  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2b80c0000..0x2b810c000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 6272 bytes (1568 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.71  (124.8 MiB, branch pools off=0 count=0)
+  exec 0x2b8400000..0x2c0094000 (124.6 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 768 bytes (192 words); last mapping (addr order)
+    fjcvtzs 8 at +0x21c2b38..+0x778dc90, farthest site to mapping end: 119.6 MiB; ldapur/stlur 3647
+== dyld_shared_cache_arm64e.72  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x2c0094000..0x2c00d0000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 7760 bytes (1940 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.73  (125.1 MiB, branch pools off=0 count=0)
+  exec 0x2c0400000..0x2c80d0000 (124.8 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 5344 bytes (1336 words); last mapping (addr order)
+    fjcvtzs 3 at +0x96ce70..+0x5d0024c, farthest site to mapping end: 115.4 MiB; ldapur/stlur 4903
+== dyld_shared_cache_arm64e.74  (0.2 MiB, branch pools off=0 count=0)
+  exec 0x2c80d0000..0x2c8108000 (0.2 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 2384 bytes (596 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.75  (124.4 MiB, branch pools off=0 count=0)
+  exec 0x2c8400000..0x2d001c000 (124.1 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 2160 bytes (540 words); last mapping (addr order)
+    fjcvtzs 1 at +0x10a4210..+0x10a4210, farthest site to mapping end: 107.5 MiB; ldapur/stlur 2777
+== dyld_shared_cache_arm64e.76  (0.3 MiB, branch pools off=0 count=0)
+  exec 0x2d001c000..0x2d0064000 (0.3 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 4448 bytes (1112 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.77  (124.3 MiB, branch pools off=0 count=0)
+  exec 0x2d0400000..0x2d8004000 (124.0 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 12080 bytes (3020 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 5
+== dyld_shared_cache_arm64e.78  (0.0 MiB, branch pools off=0 count=0)
+  exec 0x2d8004000..0x2d800c000 (0.0 MiB) foff=0x0 LAST-IN-FILE
+    trailing zero slack: 13536 bytes (3384 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.79.dylddata  (163.4 MiB, branch pools off=0 count=0)
+  exec 0x2d800c000..0x2d8010000 (0.0 MiB) foff=0x0
+    trailing zero slack: 14920 bytes (3730 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.80.dyldreadonly  (0.1 MiB, branch pools off=0 count=0)
+  exec 0x2e6324000..0x2e6328000 (0.0 MiB) foff=0x0
+    trailing zero slack: 15592 bytes (3898 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+== dyld_shared_cache_arm64e.81.dyldlinkedit  (665.0 MiB, branch pools off=0 count=0)
+  exec 0x2e6330000..0x2e6334000 (0.0 MiB) foff=0x0
+    trailing zero slack: 15592 bytes (3898 words); last mapping (addr order)
+    fjcvtzs 0; ldapur/stlur 0
+
+total: fjcvtzs 1186, ldapur/stlur 118088
+stub space needed if one stub per site: 259.4 KiB (1186 sites x 224 bytes)
