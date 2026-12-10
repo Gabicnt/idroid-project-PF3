@@ -458,7 +458,7 @@ func hostHWCap(bit uint64) bool {
 
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
-func prepareCache(dir string, o Options, progress func(done, total int)) error {
+func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(done, total int)) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -486,7 +486,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o)
+				err := prepareCacheFile(p, o, opts)
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -507,7 +507,16 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	return failure
 }
 
-func prepareCacheFile(path string, o Options) error {
+func prepareCacheFile(path string, o Options, opts isaRewriteOptions) error {
+	// The target's measured RCpc (isaRewriteOptions.hostLRCPC, from p0probe
+	// on the POCO F3) overrides the host's auto-detected Options.Ldar: the
+	// phone's kernel (4.19) does not report HWCAP_LRCPC, so auto-detection
+	// would rewrite LDAPR to LDAR even though the Kryo 585 runs LDAPR
+	// natively. Without this, rewriteCode would undo the LDAPR-kept
+	// optimization in every instruction section.
+	if opts.hostLRCPC {
+		o.Ldar = false
+	}
 	return mapFile(path, func(b []byte) error {
 		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 			return nil
@@ -526,7 +535,7 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteCode(b, m, o)
 			}
 		}
-		rewriteISA(b)
+		rewriteISA(b, opts)
 		_, err := applyCodePatches(b)
 		return err
 	})
@@ -552,7 +561,7 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
-func patchCache(dir string) error {
+func patchCache(dir string, opts isaRewriteOptions) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -565,7 +574,7 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
-			rewriteISA(b)
+			rewriteISA(b, opts)
 			_, err := applyCodePatches(b)
 			return err
 		}); err != nil {
@@ -615,18 +624,24 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	// -target-lrcpc: the target host implements FEAT_LRCPC (the Kryo 585
+	// does — p0probe measures `ldapr` passing on the POCO F3), so LDAPR is
+	// left native instead of rewritten to the stronger LDAR. Default off:
+	// without the flag the rewrite is kept, which is always safe.
+	targetLRCPC := fl.Bool("target-lrcpc", false, "target host has RCpc: leave LDAPR native")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()
 	}
 	dir := fl.Arg(0)
+	opts := isaRewriteOptions{hostLRCPC: *targetLRCPC}
 	if *patchOnly {
-		return patchCache(dir)
+		return patchCache(dir, opts)
 	}
 	if *from != "" {
 		if err := cloneCache(*from, dir); err != nil {
 			return err
 		}
 	}
-	return prepareCache(dir, o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
+	return prepareCache(dir, o, opts, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
 }

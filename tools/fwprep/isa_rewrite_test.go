@@ -67,7 +67,7 @@ var rewriteVectors = []struct {
 
 func TestRewriteISAWord(t *testing.T) {
 	for _, v := range rewriteVectors {
-		got, class := rewriteISAWord(v.in)
+		got, class := rewriteISAWord(v.in, isaRewriteOptions{})
 		if got != v.want || class != v.class {
 			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want %#08x, class %d",
 				v.name, v.in, got, class, v.want, v.class)
@@ -98,7 +98,7 @@ func TestRewriteISAWordUnchanged(t *testing.T) {
 		{0xD67F0800, "br-auth opc 3 (eret-like)"},
 	}
 	for _, u := range unchanged {
-		got, class := rewriteISAWord(u.w)
+		got, class := rewriteISAWord(u.w, isaRewriteOptions{})
 		if got != u.w || class != isaNone {
 			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaNone",
 				u.name, u.w, got, class)
@@ -119,13 +119,13 @@ func TestRewriteISAWordStubAndFJCvTZS(t *testing.T) {
 		{0xF86FF5EE, "ldraa x14,[x15,#-2056]"},
 	}
 	for _, s := range stubs {
-		got, class := rewriteISAWord(s.w)
+		got, class := rewriteISAWord(s.w, isaRewriteOptions{})
 		if got != s.w || class != isaLDRAAStub {
 			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaLDRAAStub",
 				s.name, s.w, got, class)
 		}
 	}
-	got, class := rewriteISAWord(0x1E7E0009) // fjcvtzs w0, d1
+	got, class := rewriteISAWord(0x1E7E0009, isaRewriteOptions{}) // fjcvtzs w0, d1
 	if got != 0x1E7E0009 || class != isaFJCvTZS {
 		t.Errorf("fjcvtzs: rewriteISAWord = %#08x, class %d; want unchanged, isaFJCvTZS", got, class)
 	}
@@ -133,7 +133,7 @@ func TestRewriteISAWordStubAndFJCvTZS(t *testing.T) {
 
 func TestRewriteISAIdempotent(t *testing.T) {
 	for _, v := range rewriteVectors {
-		got, class := rewriteISAWord(v.want)
+		got, class := rewriteISAWord(v.want, isaRewriteOptions{})
 		if got != v.want || class != isaNone {
 			t.Errorf("%s: rewriting the rewritten word %#08x changed it to %#08x, class %d",
 				v.name, v.want, got, class)
@@ -141,6 +141,89 @@ func TestRewriteISAIdempotent(t *testing.T) {
 	}
 }
 
+func TestRewriteISAWordLRCPC(t *testing.T) {
+	// With hostLRCPC (the Kryo 585 — p0probe measures `ldapr` passing),
+	// LDAPR is left native with its exact RCpc semantics, in both sizes and
+	// for every base register; LDAPUR/STLUR still rewrite (the host lacks
+	// them), as does everything else.
+	opts := isaRewriteOptions{hostLRCPC: true}
+	kept := []struct {
+		w    uint32
+		name string
+	}{
+		{0xF8BFC020, "ldapr x0,[x1]"},
+		{0xB8BFC020, "ldapr w0,[x1]"},
+		{0xF8BFC000, "ldapr x0,[x0]"},
+		{0xF8BFC040, "ldapr x0,[x2]"},
+	}
+	for _, k := range kept {
+		got, class := rewriteISAWord(k.w, opts)
+		if got != k.w || class != isaLDAPRKept {
+			t.Errorf("%s: rewriteISAWord(%#08x, lrcpc) = %#08x, class %d; want unchanged, isaLDAPRKept",
+				k.name, k.w, got, class)
+		}
+	}
+	stillRewritten := []struct {
+		in, want uint32
+		name     string
+	}{
+		{0xD9400020, 0xC8DFFC20, "ldapur x0,[x1]"},
+		{0x99400020, 0x88DFFC20, "ldapur w0,[x1]"},
+		{0xD9000020, 0xC89FFC20, "stlur x0,[x1]"},
+		{0xDAC10020, 0xD503201F, "pacia x0,x1"},
+		{0x9AC23020, 0xCA020020, "pacga x0,x1,x2"},
+	}
+	for _, v := range stillRewritten {
+		got, class := rewriteISAWord(v.in, opts)
+		if got != v.want || class != isaRewritten {
+			t.Errorf("%s: rewriteISAWord(%#08x, lrcpc) = %#08x, class %d; want %#08x, isaRewritten",
+				v.name, v.in, got, class, v.want)
+		}
+	}
+}
+
+func TestRewriteISALRCPCBuffer(t *testing.T) {
+	// Same minimal dyld_v1 file as TestRewriteISABuffer, with LRCPC on:
+	// the two LDAPR words stay, everything else rewrites as before.
+	b := make([]byte, 0x1000)
+	copy(b, "dyld_v1 ")
+	le.PutUint32(b[0x10:], 0x200)
+	le.PutUint32(b[0x14:], 2)
+	le.PutUint64(b[0x200:], 0x1000)
+	le.PutUint64(b[0x208:], 0x40)
+	le.PutUint64(b[0x210:], 0x400)
+	le.PutUint32(b[0x21C:], 4)
+	le.PutUint64(b[0x220:], 0x2000)
+	le.PutUint64(b[0x228:], 0x40)
+	le.PutUint64(b[0x230:], 0x440)
+	le.PutUint32(b[0x23C:], 0)
+
+	words := []uint32{
+		0xDAC10020, // pacia -> nop
+		0xF8BFC020, // ldapr: kept (RCpc)
+		0xB8BFC020, // ldapr w: kept (RCpc)
+		0xD9400020, // ldapur -> ldar
+		0xD9000020, // stlur -> stlr
+		0x1E7E0009, // fjcvtzs: counted, unchanged
+	}
+	for i, w := range words {
+		le.PutUint32(b[0x400+i*4:], w)
+	}
+	counts := rewriteISA(b, isaRewriteOptions{hostLRCPC: true})
+	want := isaCounts{pac: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldaprKept: 2}
+	if counts != want {
+		t.Errorf("rewriteISA (lrcpc) counts = %+v; want %+v", counts, want)
+	}
+	if counts.totalRewritten() != 3 {
+		t.Errorf("totalRewritten (lrcpc) = %d; want 3", counts.totalRewritten())
+	}
+	wantWords := []uint32{0xD503201F, 0xF8BFC020, 0xB8BFC020, 0xC8DFFC20, 0xC89FFC20, 0x1E7E0009}
+	for i, w := range wantWords {
+		if got := le.Uint32(b[0x400+i*4:]); got != w {
+			t.Errorf("word %d = %#08x; want %#08x", i, got, w)
+		}
+	}
+}
 func TestRewriteISABuffer(t *testing.T) {
 	// A minimal dyld_v1 file: two mappings, one executable, one not.
 	b := make([]byte, 0x1000)
@@ -175,7 +258,7 @@ func TestRewriteISABuffer(t *testing.T) {
 		le.PutUint32(b[0x440+i*4:], w)
 	}
 
-	counts := rewriteISA(b)
+	counts := rewriteISA(b, isaRewriteOptions{})
 	want := isaCounts{pac: 1, pacga: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1}
 	if counts != want {
 		t.Errorf("rewriteISA counts = %+v; want %+v", counts, want)
@@ -199,7 +282,7 @@ func TestRewriteISABuffer(t *testing.T) {
 		}
 	}
 	// Second pass: idempotent over the whole buffer.
-	if counts2 := rewriteISA(b); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 {
+	if counts2 := rewriteISA(b, isaRewriteOptions{}); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 {
 		t.Errorf("second rewriteISA pass = %+v; want no rewrites, same counts", counts2)
 	}
 }
@@ -222,7 +305,7 @@ func TestRewriteISAKeepsCorecrypto(t *testing.T) {
 		le.PutUint32(b[0x21C:], m.initp)
 		copy(b[m.foff:], img[m.foff:])
 		before := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
-		counts := rewriteISA(b)
+		counts := rewriteISA(b, isaRewriteOptions{})
 		after := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
 		if name == "/usr/lib/system/libcorecrypto.dylib" {
 			if counts.totalRewritten() != 0 || !slices.Equal(before, after) {

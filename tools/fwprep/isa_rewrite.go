@@ -22,16 +22,33 @@ package main
 // there is no identity form; the rewrite to EOR is a deliberate
 // approximation — deterministic and consistent within a process, used as a
 // mix/hash and never verified — and the SIGILL emulator (kernel/isa_emulate.*)
-// must produce the same values as this file. LDAPR/LDAPUR/STLUR rewrite to the
-// stronger LDAR/STLR, which is always safe.
+// must produce the same values as this file. LDAPR rewrites to the stronger
+// LDAR only on hosts without RCpc (isaRewriteOptions.hostLRCPC leaves it
+// native); LDAPUR/STLUR rewrite to LDAR/STLR, which is always safe.
 //
 // The rewrite is idempotent: no rewritten word matches any pattern again, so
 // running it over a prepared cache changes nothing. Two classes are counted
 // but left unchanged here: fjcvtzs (needs a multi-instruction stub, Passo 3)
 // and ldraa/ldrab whose offset fits neither LDR nor LDUR (the SIGILL fallback
 // covers them until a stub exists).
+//
+// LDAPR is gated on the target host: the Kryo 585 has RCpc (p0probe measures
+// `ldapr` passing on the POCO F3), so on that host LDAPR executes natively
+// with its exact RCpc semantics and must NOT be rewritten to the stronger
+// LDAR (a needless pessimization of every RCpc load; see
+// research/tradutor-auditoria.md §3.5 and research/tradutor-fastpaths.md §4).
+// Hosts without LRCPC keep the LDAR rewrite, which is always safe. The gate
+// is an explicit fwprep flag (`-target-lrcpc`): fwprep runs at preparation
+// time, on a machine that is not the target, so the capability cannot be
+// probed here — it comes from the p0probe result for the target device.
 
 const nopWord = 0xD503201F
+
+type isaRewriteOptions struct {
+	// hostLRCPC: the target host implements FEAT_LRCPC (LDAPR executes
+	// natively); leave LDAPR words untouched instead of rewriting to LDAR.
+	hostLRCPC bool
+}
 
 type isaClass int
 
@@ -40,11 +57,15 @@ const (
 	isaRewritten          // word was rewritten 1:1
 	isaFJCvTZS            // fjcvtzs: counted, left for the Passo 3 stubs
 	isaLDRAAStub          // ldraa/ldrab offset fits no 1:1 form: left for SIGILL
+	isaLDAPRKept          // ldapr: left untouched, the target host has RCpc
 )
 
 type isaCounts struct {
 	pac, pacga, brAuth, ldraa, ldapr, ldapur, stlur int
 	fjcvtzs, ldraaStub                              int
+	// ldaprKept: LDAPR words left untouched because the target host has
+	// RCpc (isaRewriteOptions.hostLRCPC). Not a rewrite, just observed.
+	ldaprKept int
 }
 
 func (c isaCounts) totalRewritten() int {
@@ -53,7 +74,7 @@ func (c isaCounts) totalRewritten() int {
 
 // rewriteISAWord rewrites one word, returning the replacement and its class.
 // A word that matches nothing returns itself with isaNone.
-func rewriteISAWord(w uint32) (uint32, isaClass) {
+func rewriteISAWord(w uint32, opts isaRewriteOptions) (uint32, isaClass) {
 	// PAC/AUT/XPAC, data-processing 1 source: sub-op in bits 14:10.
 	// The mask leaves bit 14 free so XPACI/XPACD (sub-op 16-17) match too.
 	// Every form is NOP with the keys off: the pointer is Xd, and AddPAC/AUT
@@ -109,8 +130,13 @@ func rewriteISAWord(w uint32) (uint32, isaClass) {
 		}
 		return w, isaLDRAAStub
 	}
-	// LDAPR -> LDAR (stronger ordering, safe). 64- and 32-bit.
+	// LDAPR -> LDAR (stronger ordering, safe) — unless the target host has
+	// RCpc, where LDAPR runs natively with its exact semantics and the
+	// rewrite would only pessimize it. 64- and 32-bit.
 	if w&0xFFFFFC00 == 0xF8BFC000 || w&0xFFFFFC00 == 0xB8BFC000 {
+		if opts.hostLRCPC {
+			return w, isaLDAPRKept
+		}
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		if w&0x40000000 != 0 {
 			return 0xC8DFFC00 | (rn << 5) | rt, isaRewritten
@@ -157,7 +183,7 @@ func inKeep(off uint64, keep [][2]uint64) bool {
 // Images in codeKeep (corecrypto: its FIPS self-test hashes its own __TEXT)
 // are left alone — their PAuth instructions trap to the SIGILL emulator
 // instead (see keepRanges in cache.go).
-func rewriteISA(b []byte) isaCounts {
+func rewriteISA(b []byte, opts isaRewriteOptions) isaCounts {
 	var counts isaCounts
 	for _, m := range plainMappings(b) {
 		if m.initp&4 == 0 { // not VM_PROT_EXECUTE
@@ -169,13 +195,15 @@ func rewriteISA(b []byte) isaCounts {
 				continue
 			}
 			w := le.Uint32(b[off:])
-			rw, class := rewriteISAWord(w)
+			rw, class := rewriteISAWord(w, opts)
 			switch class {
 			case isaNone:
 			case isaFJCvTZS:
 				counts.fjcvtzs++
 			case isaLDRAAStub:
 				counts.ldraaStub++
+			case isaLDAPRKept:
+				counts.ldaprKept++
 			case isaRewritten:
 				le.PutUint32(b[off:], rw)
 				switch {

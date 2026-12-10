@@ -4,6 +4,8 @@ package main
 
 import (
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -215,5 +217,46 @@ func TestRewritePauthKeepsCorecrypto(t *testing.T) {
 	b, m := pauthImage("/usr/lib/system/libcorecrypto.dylib")
 	if n := rewriteCode(b, m, Options{Ldar: true}); n != 0 {
 		t.Errorf("rewrote %d in corecrypto, whose FIPS self-test hashes its code", n)
+	}
+}
+
+func TestPrepareCacheFileTargetLRCPCKeepsLDAPR(t *testing.T) {
+	// The target's measured RCpc (isaRewriteOptions.hostLRCPC, from p0probe
+	// on the POCO F3) governs LDAPR in both passes: rewriteCode's
+	// Options.Ldar is auto-detected from the host, and the phone's kernel
+	// (4.19) does not report HWCAP_LRCPC, so without the override in
+	// prepareCacheFile rewriteCode would rewrite LDAPR to LDAR even when
+	// the target runs it natively — undoing the LDAPR-kept optimization.
+	for _, lrcpc := range []bool{true, false} {
+		img, m := pauthImage("/usr/lib/libobjc.A.dylib")
+		b := make([]byte, m.foff+m.size)
+		copy(b, "dyld_v1 ")
+		binary.LittleEndian.PutUint32(b[0x10:], 0x200) // plain mappings offset
+		binary.LittleEndian.PutUint32(b[0x14:], 1)     // mapping count
+		binary.LittleEndian.PutUint64(b[0x200:], m.addr)
+		binary.LittleEndian.PutUint64(b[0x208:], m.size)
+		binary.LittleEndian.PutUint64(b[0x210:], m.foff)
+		binary.LittleEndian.PutUint32(b[0x21C:], m.initp)
+		copy(b[m.foff:], img[m.foff:])
+		// LDAPR in __text (replacing the pacia).
+		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0,[x1]
+		p := filepath.Join(t.TempDir(), "dyld_shared_cache_arm64e")
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareCacheFile(p, Options{Ldar: true}, isaRewriteOptions{hostLRCPC: lrcpc}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := uint32(0xC8DFFC20) // ldar x0,[x1]
+		if lrcpc {
+			want = 0xF8BFC020 // ldapr left native
+		}
+		if w := binary.LittleEndian.Uint32(got[m.foff+0x1004:]); w != want {
+			t.Errorf("hostLRCPC %v: LDAPR word = %#08x, want %#08x", lrcpc, w, want)
+		}
 	}
 }
