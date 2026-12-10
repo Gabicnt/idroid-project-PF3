@@ -108,25 +108,25 @@ func rewriteISAWord(w uint32) (uint32, isaClass) {
 	if w&0xFFFFFC00 == 0xF8BFC000 || w&0xFFFFFC00 == 0xB8BFC000 {
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		if w&0x40000000 != 0 {
-			return 0xC8DFFC20 | (rn << 5) | rt, isaRewritten
+			return 0xC8DFFC00 | (rn << 5) | rt, isaRewritten
 		}
-		return 0x88DFFC20 | (rn << 5) | rt, isaRewritten
+		return 0x88DFFC00 | (rn << 5) | rt, isaRewritten
 	}
 	// LDAPUR -> LDAR, STLUR -> STLR (v8.4, base register only, no offset).
 	// Bit 30 is the size (64/32); the mask leaves it free.
 	if w&0xBFFFFC00 == 0x99400000 {
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		if w&0x40000000 != 0 {
-			return 0xC8DFFC20 | (rn << 5) | rt, isaRewritten
+			return 0xC8DFFC00 | (rn << 5) | rt, isaRewritten
 		}
-		return 0x88DFFC20 | (rn << 5) | rt, isaRewritten
+		return 0x88DFFC00 | (rn << 5) | rt, isaRewritten
 	}
 	if w&0xBFFFFC00 == 0x99000000 {
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		if w&0x40000000 != 0 {
-			return 0xC89FFC20 | (rn << 5) | rt, isaRewritten
+			return 0xC89FFC00 | (rn << 5) | rt, isaRewritten
 		}
-		return 0x889FFC20 | (rn << 5) | rt, isaRewritten
+		return 0x889FFC00 | (rn << 5) | rt, isaRewritten
 	}
 	// FJCVTZS: counted here, rewritten by the Passo 3 stub pass.
 	if w&0xFFFFFC00 == 0x1E7E0000 {
