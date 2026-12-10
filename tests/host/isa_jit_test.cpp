@@ -34,12 +34,14 @@
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 #include <signal.h>
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 #include "isa_emulate.h"
+#include "isa_patch.h"
 #include "isa_ucontext.h"
 
 namespace {
@@ -60,12 +62,38 @@ bool jit_mem_store(uint64_t addr, unsigned size, uint64_t value) {
   return true;
 }
 
+void on_crash(int sig, siginfo_t* si, void* ctx) {
+  auto* uc = static_cast<ucontext_t*>(ctx);
+  uint64_t pc = uc->uc_mcontext.pc;
+  fprintf(stderr, "CRASH signal %d at pc %llx addr %llx\n", sig,
+          (unsigned long long)pc, (unsigned long long)si->si_addr);
+  fprintf(stderr, "  x0=%llx x1=%llx x2=%llx x3=%llx\n",
+          (unsigned long long)uc->uc_mcontext.regs[0],
+          (unsigned long long)uc->uc_mcontext.regs[1],
+          (unsigned long long)uc->uc_mcontext.regs[2],
+          (unsigned long long)uc->uc_mcontext.regs[3]);
+  fprintf(stderr, "  x4=%llx x5=%llx x16=%llx sp=%llx\n",
+          (unsigned long long)uc->uc_mcontext.regs[4],
+          (unsigned long long)uc->uc_mcontext.regs[5],
+          (unsigned long long)uc->uc_mcontext.regs[16],
+          (unsigned long long)uc->uc_mcontext.sp);
+  uint32_t words[8];
+  memcpy(words, reinterpret_cast<void*>(pc & ~0x1FULL), sizeof words);
+  for (int i = 0; i < 8; ++i)
+    fprintf(stderr, "  code[%d] %08x%s\n", i, words[i],
+            ((pc & ~0x1FULL) + (uint64_t)i * 4 == pc) ? "  <-- pc" : "");
+  signal(sig, SIG_DFL);
+  raise(sig);
+  _exit(1);
+}
+
 void on_sigill(int sig, siginfo_t* si, void* ctx) {
   (void)sig;
   (void)si;
   auto* uc = static_cast<ucontext_t*>(ctx);
+  uint64_t pc = uc->uc_mcontext.pc;
   uint32_t insn = 0;
-  memcpy(&insn, reinterpret_cast<void*>(uc->uc_mcontext.pc), 4);
+  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
   IsaRegs regs;
   idroid::isa_regs_from_ucontext(uc, &regs);
   static const IsaMem mem{jit_mem_load, jit_mem_store};
@@ -73,12 +101,17 @@ void on_sigill(int sig, siginfo_t* si, void* ctx) {
     fprintf(stderr, "SIGILL at %llx insn %08x (emulated=%ld)\n",
             (unsigned long long)uc->uc_mcontext.pc, insn, g_emulated);
   if (!idroid::isa_emulate_sigill(insn, &regs, &mem)) {
+    idroid::isa_patch_count(pc, insn, false);
     signal(SIGILL, SIG_DFL);
     raise(SIGILL);
     _exit(1);
   }
   ++g_emulated;
+  idroid::isa_patch_count(pc, insn, true);
   idroid::isa_regs_to_ucontext(&regs, uc);
+  // Patch-on-first-trap, as kernel/signals.cpp does: the next run takes
+  // the patch (1:1 rewrite or stub) instead of faulting again.
+  idroid::isa_patch_site(pc, insn);
 }
 
 int g_passed = 0;
@@ -102,6 +135,9 @@ uint32_t branch(uint64_t from, uint64_t to) {
 uint8_t* g_code = nullptr;
 
 void emit(uint32_t* words, size_t n, size_t off_words = 0) {
+  // The patcher leaves a patched page RX; a JIT flips its pages writable
+  // before writing new code, so do the same here.
+  mprotect(g_code, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
   memcpy(g_code + off_words * 4, words, n * 4);
   __builtin___clear_cache(reinterpret_cast<char*>(g_code),
                          reinterpret_cast<char*>(g_code) + 4096);
@@ -192,6 +228,70 @@ void test_ldraa_jit() {
   LdArgs a{cell, 0};
   reinterpret_cast<JitFn>(g_code)(&a);
   ok(a.out == 0xDEADBEEFCAFEBABEULL, "jit ldraa: loads the plain pointer");
+}
+
+void test_patch_jit() {
+  fprintf(stderr, "-- test_patch_jit (emulated=%ld)\n", g_emulated);
+  // Three faulting sites in one function, called 10 times. Each site must
+  // fault exactly once (patched on the first trap) and the results must be
+  // identical every time. This is the patch-on-first-trap contract from
+  // research/jit-sigill-plano.md, exercised under real execution.
+  struct PatchArgs {
+    uint64_t in_ptr;   // 0
+    uint64_t in_mod;   // 8
+    uint64_t base;     // 16
+    uint64_t out_ga;   // 24
+    uint64_t out_ld;   // 32
+    double in_d;       // 40
+    int32_t out_fj;    // 48
+    // alignas(8): the ldapur site loads 8 bytes from base+8 with LDAR,
+    // which faults on a misaligned address (like real ldapur). Without
+    // this, buf lands at 52 (uint8_t needs no padding) and base+8 is
+    // 4-byte aligned — the emulator's memcpy hides it, the stub faults.
+    alignas(8) uint8_t buf[16];  // 56
+  };
+  PatchArgs a{};
+  a.in_ptr = 0x1111111111111111ULL;
+  a.in_mod = 0x2222222222222222ULL;
+  a.base = reinterpret_cast<uint64_t>(&a.buf);
+  memcpy(&a.buf[8], "\x11\x00\xFF\xEE\xDD\xCC\xBB\xAA", 8);
+  a.in_d = 1.5;
+
+  uint32_t code[] = {
+      0xF9400001,  // ldr x1, [x0]
+      0xF9400402,  // ldr x2, [x0, #8]
+      0x9AC23021,  // pacga x1, x1, x2    (site 1)
+      0xF9000C01,  // str x1, [x0, #24]
+      0xF9400803,  // ldr x3, [x0, #16]
+      0xD9408064,  // ldapur x4, [x3, #8] (site 2)
+      0xF9001004,  // str x4, [x0, #32]
+      0xFD401405,  // ldr d5, [x0, #40]
+      0x1E7E00A6,  // fjcvtzs w6, d5      (site 3)
+      0xB9003006,  // str w6, [x0, #48]
+      0xD65F03C0,  // ret
+  };
+  emit(code, sizeof code / 4);
+
+  auto run = [](void* arg) { reinterpret_cast<JitFn>(g_code)(arg); };
+  long before = g_emulated;
+  for (int i = 0; i < 10; ++i) {
+    a.out_ga = 0;
+    a.out_ld = 0;
+    a.out_fj = 0;
+    run(reinterpret_cast<void*>(&a));
+    ok(a.out_ga == 0x3333333300000000ULL, "patch_jit: pacga exact");
+    ok(a.out_ld == 0xAABBCCDDEEFF0011ULL, "patch_jit: ldapur value");
+    ok(a.out_fj == 1, "patch_jit: fjcvtzs value");
+  }
+  // 3 sites, 10 runs: exactly 3 emulations (one per site, first run only).
+  ok(g_emulated - before == 3, "patch_jit: exactly 3 emulations in 10 runs");
+  // All three sites are now branches (stub form): pacga, ldapur-imm and
+  // fjcvtzs all patch to a B, never to a 1:1 rewrite.
+  auto* code_words = reinterpret_cast<uint32_t*>(g_code);
+  for (size_t w : {2, 5, 8}) {
+    uint32_t word = code_words[w];
+    ok((word & 0x7C000000) == 0x14000000, "patch_jit: site patched to B");
+  }
 }
 
 void test_branch_auth_jit() {
@@ -382,6 +482,14 @@ int main() {
     perror("sigaction");
     return 1;
   }
+  // Crash dump for a fault inside a patched stub: print the faulting pc
+  // and the words around it instead of dying silently.
+  struct sigaction crash{};
+  crash.sa_sigaction = on_crash;
+  crash.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&crash.sa_mask);
+  sigaction(SIGBUS, &crash, nullptr);
+  sigaction(SIGSEGV, &crash, nullptr);
   g_code = static_cast<uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (g_code == MAP_FAILED) {
@@ -394,6 +502,10 @@ int main() {
   test_branch_auth_jit();
   test_ldapur_jit();
   test_fjcv_stub_jit();
+  // The patch contract (1 trap per site) only exists where the sites
+  // fault; under -cpu max they run natively, so the test is meaningless
+  // there (it would fail on pacga's hardware key and on zero patches).
+  if (!getenv("ISA_JIT_NOFAULT")) test_patch_jit();
   printf("isa_jit_test: %d passed, %d failed (SIGILL emulations: %ld)\n", g_passed, g_failed,
          g_emulated);
   if (!getenv("ISA_JIT_NOFAULT") && g_emulated == 0) {
