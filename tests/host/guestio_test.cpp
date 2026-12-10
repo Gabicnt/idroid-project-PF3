@@ -213,6 +213,75 @@ int main() {
   check(!guest_path(bad, out), "guest_path bad address false");
   check(!guest_path(0, out), "guest_path null false");
 
+  // copy_strings: an argv array, then the bad cases.
+  const char* a0 = "/usr/bin/ls";
+  const char* a1 = "-la";
+  const char* a2 = "/private/var/mobile";
+  uint64_t s0 = guest_test::alloc(64), s1 = guest_test::alloc(64), s2 = guest_test::alloc(64);
+  guest_test::put(s0, a0, strlen(a0) + 1);
+  guest_test::put(s1, a1, strlen(a1) + 1);
+  guest_test::put(s2, a2, strlen(a2) + 1);
+  uint64_t ptrs[4] = {s0, s1, s2, 0};
+  uint64_t garr = guest_test::alloc(sizeof ptrs);
+  guest_test::put(garr, ptrs, sizeof ptrs);
+  char** argv = nullptr;
+  check(copy_strings(garr, &argv), "copy_strings valid");
+  check(argv && argv[0] && strcmp(argv[0], a0) == 0, "copy_strings argv[0]");
+  check(argv && argv[1] && strcmp(argv[1], a1) == 0, "copy_strings argv[1]");
+  check(argv && argv[2] && strcmp(argv[2], a2) == 0, "copy_strings argv[2]");
+  check(argv && argv[3] == nullptr, "copy_strings NULL-terminated");
+  if (argv) {
+    for (char** s = argv; *s; ++s) free(*s);
+    free(argv);
+  }
+  // With extra strings appended.
+  const char* extra[2] = {"FOO=bar", "BAZ=qux"};
+  argv = nullptr;
+  check(copy_strings(garr, &argv, extra, 2), "copy_strings with extra");
+  check(argv && argv[3] && strcmp(argv[3], "FOO=bar") == 0, "copy_strings extra[0]");
+  check(argv && argv[4] && strcmp(argv[4], "BAZ=qux") == 0, "copy_strings extra[1]");
+  check(argv && argv[5] == nullptr, "copy_strings extra NULL-terminated");
+  if (argv) {
+    for (char** s = argv; *s; ++s) free(*s);
+    free(argv);
+  }
+  // A NULL array copies only the extras.
+  argv = nullptr;
+  check(copy_strings(0, &argv, extra, 1), "copy_strings null array");
+  check(argv && argv[0] && strcmp(argv[0], "FOO=bar") == 0, "copy_strings null array extra");
+  check(argv && argv[1] == nullptr, "copy_strings null array NULL-terminated");
+  if (argv) {
+    for (char** s = argv; *s; ++s) free(*s);
+    free(argv);
+  }
+  // A bad array address, and a bad string pointer inside the array.
+  argv = nullptr;
+  check(!copy_strings(bad, &argv), "copy_strings bad array false");
+  check(argv == nullptr, "copy_strings bad array no output");
+  uint64_t badptrs[2] = {s0, bad};
+  uint64_t garr_bad = guest_test::alloc(sizeof badptrs);
+  guest_test::put(garr_bad, badptrs, sizeof badptrs);
+  argv = nullptr;
+  check(!copy_strings(garr_bad, &argv), "copy_strings bad string false");
+  check(argv == nullptr, "copy_strings bad string no output");
+  // A long string (past the 4 KiB first try) still copies.
+  char* longstr = new char[9000];
+  memset(longstr, 'x', 8999);
+  longstr[8999] = 0;
+  uint64_t slong = guest_test::alloc(9000);
+  guest_test::put(slong, longstr, 9000);
+  uint64_t longptrs[2] = {slong, 0};
+  uint64_t garr_long = guest_test::alloc(sizeof longptrs);
+  guest_test::put(garr_long, longptrs, sizeof longptrs);
+  argv = nullptr;
+  check(copy_strings(garr_long, &argv), "copy_strings long string");
+  check(argv && argv[0] && strlen(argv[0]) == 8999, "copy_strings long string length");
+  if (argv) {
+    for (char** s = argv; *s; ++s) free(*s);
+    free(argv);
+  }
+  delete[] longstr;
+
   close(fd);
   close(fd2);
   unlink(tmpl);
