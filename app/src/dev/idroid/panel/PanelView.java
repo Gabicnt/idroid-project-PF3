@@ -103,9 +103,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setLink(PanelLink link) {
         this.link = link;
         if (shm == null && PanelShm.LOADED) {
-            // The kernel's shared-memory socket lives in the app's home, the same
-            // directory Kernel.home() returns (PROTOCOL.md).
-            java.io.File sock = new java.io.File(getContext().getFilesDir(), "panel-shm.sock");
+            // The kernel's shared-memory socket lives beside the guest's root,
+            // <filesDir>/.ikernel-shm/panel.sock (ikernel runs with --root
+            // <filesDir>/root and no --scratch: PROTOCOL.md).
+            java.io.File sock = new java.io.File(
+                    new java.io.File(Kernel.home(getContext()), ".ikernel-shm"), "panel.sock");
             shm = new PanelShm(this, link, sock.getPath());
             shm.start();
         }
@@ -113,7 +115,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public void onTorn() {
-        // A generation was skipped or tore: stop reading the memfd and let the
+        // The shared-memory socket broke: stop reading the memfd and let the
         // TCP tiles carry the frames; the next TCP connection starts with a
         // full frame, which repairs any torn tile.
         if (shm != null) shm.stop();
