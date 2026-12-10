@@ -15,6 +15,7 @@
 #include <mutex>
 
 #include "log.h"
+#include "bitmap_alloc.h"
 #include "memobj.h"
 #include "shm.h"
 
@@ -22,10 +23,15 @@ namespace idroid::vm {
 namespace {
 
 constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
-std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
-uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
-uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
+std::atomic<uint64_t> g_bits[kPages / 64];  // 1 = used; claimed by CAS, never by a plain store
+// Two locks, one per range (brecha #7, passo 1): the heap range and everything
+// else. A slow path holds exactly one lock at a time, never both, so there is
+// no lock order to get wrong. The fast path takes no lock at all: the CAS in
+// bitmap_alloc::try_claim is what reserves a range.
+std::atomic_flag g_lock = ATOMIC_FLAG_INIT;       // the general range
+std::atomic_flag g_heap_lock = ATOMIC_FLAG_INIT;  // [kHeapRangeLo, kHeapRangeHi)
+std::atomic<uint64_t> g_alloc_cur{0};  // next-fit page cursor for kAllocHint
+std::atomic<uint64_t> g_heap_cur{0};   // next-fit page cursor for kHeapRangeLo
 
 constexpr int kMaxRoRanges = 256;
 Range g_ro_ranges[kMaxRoRanges];
@@ -51,79 +57,23 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
   if (hi_addr <= lo_addr) return false;
   uint64_t p = (lo_addr - kGuestLo) / kPage;
   uint64_t end = (hi_addr - kGuestLo) / kPage;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
-  }
-  if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
-    ++w;
-  }
-  for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
-  if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
-  }
-  return false;
+  return bitmap_alloc::any_used(g_bits, p, end - p);
 }
 
 struct Guard {
-  Guard() { while (g_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~Guard() { g_lock.clear(std::memory_order_release); }
+  explicit Guard(std::atomic_flag& lock) : lock_(lock) {
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+  }
+  ~Guard() { lock_.clear(std::memory_order_release); }
+  std::atomic_flag& lock_;
 };
 
 // Returns the first used page index in [p, p + n), or UINT64_MAX if all n pages are free.
 uint64_t first_used_in_range(uint64_t p, uint64_t n) {
-  uint64_t end = p + n;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << n) - 1) << (p & 63);
-    uint64_t v = g_bits[w] & mask;
-    return v ? (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v)) : UINT64_MAX;
-  }
-  if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    uint64_t v = g_bits[w] & mask;
-    if (v) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
-    ++w;
-  }
-  for (; w < w_end; ++w) {
-    if (g_bits[w]) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(g_bits[w]));
-  }
-  if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    uint64_t v = g_bits[w_end] & mask;
-    if (v) return (w_end << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
-  }
-  return UINT64_MAX;
+  return bitmap_alloc::first_used(g_bits, p, n);
 }
 
-void set_range_bits(uint64_t p, uint64_t n, bool v) {
-  if (!n) return;
-  uint64_t end = p + n;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    return;
-  }
-  if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    ++w;
-  }
-  const uint64_t fill = v ? ~0ull : 0ull;
-  for (; w < w_end; ++w)
-    if (g_bits[w] != fill) g_bits[w] = fill;
-  if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    if (v) { if ((g_bits[w_end] & mask) != mask) g_bits[w_end] |= mask; }
-    else { if (g_bits[w_end] & mask) g_bits[w_end] &= ~mask; }
-  }
-}
+void set_range_bits(uint64_t p, uint64_t n, bool v) { bitmap_alloc::set_range(g_bits, p, n, v); }
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
@@ -159,9 +109,10 @@ void reset() {
   // (Not memset: untouched pages of the map stay shared with the parent.)
   clear_outside_nesting(kGuestLo, kGuestHi);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
-  g_alloc_cur = 0;
-  g_heap_cur = 0;
+  g_alloc_cur.store(0, std::memory_order_relaxed);
+  g_heap_cur.store(0, std::memory_order_relaxed);
   g_lock.clear();
+  g_heap_lock.clear();
 }
 
 void reset_keeping(const Range* kept, int nkept) {
@@ -184,9 +135,10 @@ void reset_keeping(const Range* kept, int nkept) {
     }
     clear_outside_nesting(cur, kGuestHi);
   }
-  g_alloc_cur = 0;
-  g_heap_cur = 0;
+  g_alloc_cur.store(0, std::memory_order_relaxed);
+  g_heap_cur.store(0, std::memory_order_relaxed);
   g_lock.clear();
+  g_heap_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
@@ -208,18 +160,26 @@ bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
 void clear_ro_cache_dirty() { g_ro_dirty.store(false, std::memory_order_relaxed); }
 
 void mark(uint64_t addr, uint64_t len, bool v) {
-  Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
-  set_range(p, n, v);
-  if (!v) {
-    if (g_alloc_cur == p + n) g_alloc_cur = p;
-    if (g_heap_cur == p + n) g_heap_cur = p;
+  // No lock: setting is idempotent (fetch_or) and clearing only touches this
+  // range's bits (fetch_and), so a concurrent allocator either sees the range
+  // as used and skips it, or claims it after it is freed. Both are correct.
+  if (v) {
+    bitmap_alloc::mark_used(g_bits, p, n);
+    return;
   }
+  bitmap_alloc::mark_free(g_bits, p, n);
+  // Rewind a cursor that points just past the freed range, so the next
+  // allocation reuses it instead of marching on. Best-effort: if another
+  // thread advanced the cursor meanwhile, the CAS fails and the cursor stays.
+  uint64_t want = p + n;
+  g_alloc_cur.compare_exchange_strong(want, p, std::memory_order_relaxed);
+  want = p + n;
+  g_heap_cur.compare_exchange_strong(want, p, std::memory_order_relaxed);
 }
 
 bool is_free(uint64_t addr, uint64_t len) {
   if (!range_in_guest(addr, len)) return false;
-  Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
@@ -228,57 +188,52 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   uint64_t n = round_up(len) / kPage;
   if (n == 0) return 0;
   uint64_t step = align / kPage;
-  Guard g;
-  auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
-    uint64_t p = step == 1 ? from : (from + step - 1) / step * step;
-    while (p + n <= to) {
-      uint64_t w = p >> 6;
-      uint64_t bit = p & 63;
-      uint64_t rem = g_bits[w] >> bit;
-      if (rem == (~0ull >> bit)) {
-        uint64_t next_p = (w + 1) << 6;
-        while (next_p + n <= to && g_bits[next_p >> 6] == ~0ull) next_p += 64;
-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
-        continue;
-      }
-      if (rem & 1) {
-        uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
-        continue;
-      }
-      uint64_t hit = first_used_in_range(p, n);
-      if (hit == UINT64_MAX) {
-        set_range(p, n, true);
-        return kGuestLo + p * kPage;
-      }
-      uint64_t next_p = hit + 1;
-      p = step == 1 ? next_p : (next_p + step - 1) / step * step;
-    }
-    return UINT64_MAX;
-  };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
   uint64_t top = kPages;
-  uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
+  bool heap = hint == kHeapRangeLo;
+  std::atomic<uint64_t>* cur =
+      hint == kAllocHint ? &g_alloc_cur : (heap ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
   // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
   uint64_t pref_hi = hint == kAllocHint ? (kDefaultRangeEnd - kGuestLo) / kPage
-                   : (hint == kHeapRangeLo ? (kHeapRangeHi - kGuestLo) / kPage : top);
+                   : (heap ? (kHeapRangeHi - kGuestLo) / kPage : top);
+  auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
+    uint64_t p = bitmap_alloc::search_and_claim(g_bits, from, to, n, step);
+    return p == bitmap_alloc::kNotFound ? UINT64_MAX : kGuestLo + p * kPage;
+  };
+  // Fast path (no lock): claim a run from the cursor in the preferred range.
+  // The CAS in search_and_claim is what reserves it; a thread that loses the
+  // race just claims the next free run.
+  uint64_t cur_v = cur ? cur->load(std::memory_order_relaxed) : h;
   uint64_t r = UINT64_MAX;
-  if (cur && *cur >= h && *cur < pref_hi) {
-    r = search(*cur, pref_hi);
-    if (r == UINT64_MAX && *cur > h) {
-      uint64_t wrap_hi = *cur + n < pref_hi ? *cur + n : pref_hi;
-      r = search(h, wrap_hi);
-    }
+  if (!cur || (cur_v >= h && cur_v < pref_hi)) {
+    r = search(cur ? cur_v : h, pref_hi);
   } else {
     r = search(h, pref_hi);
+  }
+  if (r != UINT64_MAX) {
+    if (cur) {
+      uint64_t end_p = (r - kGuestLo) / kPage + n;
+      if (end_p >= h && end_p <= pref_hi) cur->store(end_p, std::memory_order_relaxed);
+    }
+    return r;
+  }
+  // Slow path: the preferred range is full from the cursor on. Serialize the
+  // wider search (wrap, spill, from zero) under the range's lock; the
+  // reservation still goes through the CAS, so a concurrent fast path can
+  // never be handed the same pages. A slow path holds exactly one lock.
+  Guard g(heap ? g_heap_lock : g_lock);
+  if (cur) cur_v = cur->load(std::memory_order_relaxed);
+  if (cur && cur_v > h) {
+    uint64_t wrap_hi = cur_v + n < pref_hi ? cur_v + n : pref_hi;
+    r = search(h, wrap_hi);
   }
   if (r == UINT64_MAX && pref_hi < top) r = search(pref_hi, top);
   if (r == UINT64_MAX && h) r = search(0, h + n < top ? h + n : top);
   if (r == UINT64_MAX) return 0;
   if (cur) {
     uint64_t end_p = (r - kGuestLo) / kPage + n;
-    if (end_p >= h && end_p <= pref_hi) *cur = end_p;
+    if (end_p >= h && end_p <= pref_hi) cur->store(end_p, std::memory_order_relaxed);
   }
   return r;
 }
