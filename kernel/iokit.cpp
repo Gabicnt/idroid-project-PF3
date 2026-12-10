@@ -818,9 +818,13 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4) {
-      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
-           lay.bytes_per_element);
+    // The stride must hold a full row of pixels (#21): a surface whose
+    // creation let an impossible stride through is barred here, before the
+    // panel link ever reads it. layout() is the first net; this is the second.
+    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4 ||
+        lay.bytes_per_row < static_cast<uint64_t>(w) * 4) {
+      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element, stride %llu", swap_id,
+           surface_id, w, h, lay.bytes_per_element, (unsigned long long)lay.bytes_per_row);
       iosurface::unhold(surface_id);
       return;
     }
@@ -829,7 +833,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, lay.alloc_size};
     }
     if (old) iosurface::unhold(old);
   }

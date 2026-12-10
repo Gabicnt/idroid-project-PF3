@@ -143,6 +143,15 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height,
   auto unlock = g_scanout_unlock.load();
   Picture p;
   if (!lock || !unlock || !lock(&p)) return 0;
+  // The picture must fit in its allocation (#21): a stride the creation path
+  // let through (or a surface made another way) must not make this read past
+  // the end of the mapping. Skip the frame instead.
+  if (!span_fits(p.width, p.height, p.bytes_per_row, p.alloc_size)) {
+    logf("hostlink: front picture %ux%u stride %llu does not fit in %llu bytes, skipping frame",
+         p.width, p.height, (unsigned long long)p.bytes_per_row, (unsigned long long)p.alloc_size);
+    unlock();
+    return 0;
+  }
   out->resize(static_cast<size_t>(p.width) * p.height * 4);
   uint8_t* d = out->data();
   constexpr uint64_t kPrime = 0x100000001b3ull;
@@ -203,6 +212,14 @@ int scan_tiles(std::vector<uint8_t>* out, std::vector<tile::Tile>* tiles, uint32
   auto unlock = g_scanout_unlock.load();
   Picture p;
   if (!lock || !unlock || !lock(&p)) return -2;
+  // Same span check as scan(): tile::damage reads the picture the same way
+  // (#21), so a stride that does not fit must skip the frame here too.
+  if (!span_fits(p.width, p.height, p.bytes_per_row, p.alloc_size)) {
+    logf("hostlink: front picture %ux%u stride %llu does not fit in %llu bytes, skipping frame",
+         p.width, p.height, (unsigned long long)p.bytes_per_row, (unsigned long long)p.alloc_size);
+    unlock();
+    return -2;
+  }
   int n = tile::damage(p.bgra, p.width, p.height, p.bytes_per_row, out, tiles, prev);
   unlock();
   *width = p.width;
