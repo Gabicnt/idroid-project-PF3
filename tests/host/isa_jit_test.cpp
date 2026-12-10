@@ -147,7 +147,7 @@ void test_pac_jit() {
   emit(code_ga, sizeof code_ga / 4);
   PacArgs b{0x1111111111111111ULL, 0x2222222222222222ULL, 0};
   reinterpret_cast<JitFn>(g_code)(&b);
-  ok(b.out == 0x3333333333333333ULL, "jit pacga: eor of the two inputs");
+  ok(b.out == 0x3333333300000000ULL, "jit pacga: exact form (low32 eor) << 32");
 }
 
 struct FjcvArgs {
