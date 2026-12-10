@@ -3,7 +3,7 @@
 """Survey a dyld shared cache for fjcvtzs stub placement (Passo 3) and for
 the ldapur/stlur count (Passo 5).
 
-The fjcvtzs stub (tools/fwprep/fjcv_stub.go, 38 words) lives out of line and
+The fjcvtzs stub (tools/fwprep/fjcv_stub.go, 56 words) lives out of line and
 the site is patched with `b stub`, so each stub must sit within +-128 MiB of
 its site and in executable memory. This survey measures, per cache file and
 per executable mapping:
@@ -97,8 +97,8 @@ def main(cache_dir: str) -> None:
             print(f"    trailing zero slack: {slack * 4} bytes ({slack} words); {gap}")
             print(f"    {fjc_range or 'fjcvtzs 0'}; ldapur/stlur {ldapur_stlur}")
     print(f"\ntotal: fjcvtzs {total_fjc}, ldapur/stlur {total_ldapur_stlur}")
-    print(f"stub space needed if one stub per site: {total_fjc * 38 * 4 / 1024:.1f} KiB "
-          f"({total_fjc} sites x 152 bytes)")
+    print(f"stub space needed if one stub per site: {total_fjc * 56 * 4 / 1024:.1f} KiB "
+          f"({total_fjc} sites x 224 bytes)")
     return 0
 
 
