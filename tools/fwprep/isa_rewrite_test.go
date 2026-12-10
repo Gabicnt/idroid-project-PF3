@@ -260,7 +260,10 @@ func TestRewriteISALRCPCBuffer(t *testing.T) {
 	for i, w := range words {
 		le.PutUint32(b[0x400+i*4:], w)
 	}
-	counts := rewriteISA(b, isaRewriteOptions{hostLRCPC: true})
+	counts, err := rewriteISA(b, isaRewriteOptions{hostLRCPC: true})
+	if err != nil {
+		t.Fatalf("rewriteISA (lrcpc): %v", err)
+	}
 	want := isaCounts{pac: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldaprKept: 2}
 	if counts != want {
 		t.Errorf("rewriteISA (lrcpc) counts = %+v; want %+v", counts, want)
@@ -310,7 +313,10 @@ func TestRewriteISABuffer(t *testing.T) {
 		le.PutUint32(b[0x440+i*4:], w)
 	}
 
-	counts := rewriteISA(b, isaRewriteOptions{})
+	counts, err := rewriteISA(b, isaRewriteOptions{})
+	if err != nil {
+		t.Fatalf("rewriteISA: %v", err)
+	}
 	want := isaCounts{pac: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1, pacga: 1, ldapurStub: 1}
 	if counts != want {
 		t.Errorf("rewriteISA counts = %+v; want %+v", counts, want)
@@ -334,7 +340,11 @@ func TestRewriteISABuffer(t *testing.T) {
 		}
 	}
 	// Second pass: idempotent over the whole buffer.
-	if counts2 := rewriteISA(b, isaRewriteOptions{}); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 || counts2.pacga != 1 || counts2.ldapurStub != 1 {
+	counts2, err := rewriteISA(b, isaRewriteOptions{})
+	if err != nil {
+		t.Fatalf("second rewriteISA pass: %v", err)
+	}
+	if counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 || counts2.pacga != 1 || counts2.ldapurStub != 1 {
 		t.Errorf("second rewriteISA pass = %+v; want no rewrites, same counts", counts2)
 	}
 }

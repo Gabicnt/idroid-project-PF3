@@ -5,8 +5,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,40 +69,152 @@ var codePatches = []codePatch{
 
 var le = binary.LittleEndian
 
+// fileBytes is the bytes of one cache file, with bounds-checked reads.
+// Every access that indexes the file goes through it: a truncated or
+// corrupted cache is an error, never a panic. The file's own header
+// values (offsets, counts, sizes) are suggestions from the file, not
+// facts — they are checked against len(b) before any indexing.
+type fileBytes struct {
+	b []byte
+}
+
+// need fails when [off, off+n) runs past the end of the file. The
+// arithmetic is overflow-safe: the check is done by subtraction, never
+// by adding off+n.
+func (f fileBytes) need(off, n uint64) error {
+	if off > uint64(len(f.b)) || n > uint64(len(f.b))-off {
+		return fmt.Errorf("offset %#x + %#x beyond end of file (%#x bytes)", off, n, len(f.b))
+	}
+	return nil
+}
+
+func (f fileBytes) u32(off uint64) (uint32, error) {
+	if err := f.need(off, 4); err != nil {
+		return 0, err
+	}
+	return le.Uint32(f.b[off:]), nil
+}
+
+func (f fileBytes) u64(off uint64) (uint64, error) {
+	if err := f.need(off, 8); err != nil {
+		return 0, err
+	}
+	return le.Uint64(f.b[off:]), nil
+}
+
+// table checks a table of count entries of stride bytes at off against
+// the bytes that actually exist, by division so the check itself cannot
+// overflow (binio's Table): count > (len-off)/stride means the table
+// overruns the file.
+func (f fileBytes) table(off uint64, count uint32, stride uint64) error {
+	if off > uint64(len(f.b)) {
+		return fmt.Errorf("table at %#x beyond end of file (%#x bytes)", off, len(f.b))
+	}
+	if uint64(count) > (uint64(len(f.b))-off)/stride {
+		return fmt.Errorf("table at %#x with %d entries of %#x bytes overruns end of file (%#x bytes)", off, count, stride, len(f.b))
+	}
+	return nil
+}
+
+// add64 returns a+b and whether the sum overflowed.
+func add64(a, b uint64) (uint64, bool) {
+	s := a + b
+	return s, s < a
+}
+
+// errNotCache marks a file that maps fine but is not a dyld shared
+// cache (wrong magic): the caller skips it silently, as the loader
+// does, instead of failing the run.
+var errNotCache = errors.New("not a dyld shared cache")
+
 type mapping struct {
 	addr, size, foff, sfoff, sfsize uint64
 	initp                           uint32
 }
 
-func slideMappings(b []byte) []mapping {
-	off, count := le.Uint32(b[0x138:]), le.Uint32(b[0x13c:])
-	var out []mapping
+func slideMappings(b []byte) ([]mapping, error) {
+	f := fileBytes{b}
+	off, err := f.u32(0x138)
+	if err != nil {
+		return nil, err
+	}
+	count, err := f.u32(0x13c)
+	if err != nil {
+		return nil, err
+	}
 	if off == 0 {
-		return nil
+		return nil, nil
 	}
+	if err := f.table(uint64(off), count, 56); err != nil {
+		return nil, err
+	}
+	var out []mapping
 	for i := uint32(0); i < count; i++ {
-		p := b[off+i*56:]
-		out = append(out, mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]),
-			sfoff: le.Uint64(p[24:]), sfsize: le.Uint64(p[32:]), initp: le.Uint32(p[52:])})
+		p := b[uint64(off)+uint64(i)*56:]
+		m := mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]),
+			sfoff: le.Uint64(p[24:]), sfsize: le.Uint64(p[32:]), initp: le.Uint32(p[52:])}
+		// The mapping's bytes and its slide info must be inside the
+		// file: a header that claims more than the file holds is a
+		// truncated or corrupted cache, not a mapping to scan.
+		if err := f.need(m.foff, m.size); err != nil {
+			return nil, fmt.Errorf("slide mapping at %#x: %w", m.addr, err)
+		}
+		if err := f.need(m.sfoff, m.sfsize); err != nil {
+			return nil, fmt.Errorf("slide mapping at %#x: slide info: %w", m.addr, err)
+		}
+		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
-func plainMappings(b []byte) []mapping {
-	off, count := le.Uint32(b[0x10:]), le.Uint32(b[0x14:])
+func plainMappings(b []byte) ([]mapping, error) {
+	f := fileBytes{b}
+	off, err := f.u32(0x10)
+	if err != nil {
+		return nil, err
+	}
+	count, err := f.u32(0x14)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.table(uint64(off), count, 32); err != nil {
+		return nil, err
+	}
 	var out []mapping
 	for i := uint32(0); i < count; i++ {
-		p := b[off+i*32:]
-		out = append(out, mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]), initp: le.Uint32(p[28:])})
+		p := b[uint64(off)+uint64(i)*32:]
+		m := mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]), initp: le.Uint32(p[28:])}
+		if err := f.need(m.foff, m.size); err != nil {
+			return nil, fmt.Errorf("mapping at %#x: %w", m.addr, err)
+		}
+		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
 func applySlideV5(b []byte, m mapping) (int, error) {
-	s := b[m.sfoff:]
+	f := fileBytes{b}
+	// The slide info lives at [m.sfoff, m.sfoff+m.sfsize): it must be
+	// inside the file before any of it is read.
+	if err := f.need(m.sfoff, m.sfsize); err != nil {
+		return 0, fmt.Errorf("mapping at %#x: slide info: %w", m.addr, err)
+	}
+	s := b[m.sfoff : m.sfoff+m.sfsize]
+	if len(s) < 24 {
+		return 0, fmt.Errorf("mapping at %#x: slide info too short (%d bytes)", m.addr, len(s))
+	}
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
 	if version != 5 {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
+	}
+	if pageSize == 0 {
+		return 0, fmt.Errorf("mapping at %#x: slide info has page size 0", m.addr)
+	}
+	// The page-start table (24 + count*2 bytes) must fit in the slide
+	// info; the count comes from the file, so the check is done in
+	// uint64 and never multiplies the untrusted count.
+	if 24+uint64(count)*2 > uint64(len(s)) {
+		return 0, fmt.Errorf("mapping at %#x: slide info page table (%d pages) overruns %d bytes of slide info", m.addr, count, len(s))
 	}
 	valueAdd := le.Uint64(s[16:])
 	fixed := 0
@@ -109,8 +223,28 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		if start == pageAttrNoRebase {
 			continue
 		}
-		loc := m.foff + uint64(page)*uint64(pageSize) + uint64(start)
+		// loc is computed with overflow-checked arithmetic: the page
+		// offset and the start both come from the file, and a wrapped
+		// sum would land on the wrong bytes.
+		hi, lo := bits.Mul64(uint64(page), uint64(pageSize))
+		if hi != 0 {
+			return fixed, fmt.Errorf("mapping at %#x: page %d offset overflows", m.addr, page)
+		}
+		loc, overflow := add64(m.foff, lo)
+		if overflow {
+			return fixed, fmt.Errorf("mapping at %#x: page %d offset overflows", m.addr, page)
+		}
+		loc, overflow = add64(loc, uint64(start))
+		if overflow {
+			return fixed, fmt.Errorf("mapping at %#x: page %d start offset overflows", m.addr, page)
+		}
 		for {
+			// Every chained fixup is checked before it is read or
+			// written: the chain comes from the file, and a corrupt
+			// chain would otherwise walk past the end of the file.
+			if err := f.need(loc, 8); err != nil {
+				return fixed, fmt.Errorf("mapping at %#x: chained fixup: %w", m.addr, err)
+			}
 			raw := le.Uint64(b[loc:])
 			offset := raw & (1<<34 - 1)
 			next := (raw >> 52) & 0x7FF
@@ -133,6 +267,14 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 
 func rewriteTpidrroRange(b []byte, m mapping, start, end uint64) int {
 	n := 0
+	// Clamp the range to the file: a mapping whose range runs past the
+	// end of a truncated file scans only the bytes that exist.
+	if start > uint64(len(b)) {
+		return 0
+	}
+	if end > uint64(len(b)) {
+		end = uint64(len(b))
+	}
 	for off := start; off+4 <= end; off += 4 {
 		if w := le.Uint32(b[off:]); w&mrsTpidrroMask == mrsTpidrro {
 			le.PutUint32(b[off:], movFromX18|(w&0x1F))
@@ -471,12 +613,29 @@ func runScanJobs(jobs []scanJob) {
 
 func applyCodePatches(b []byte) (int, error) {
 	done := 0
+	mappings, err := plainMappings(b)
+	if err != nil {
+		return done, err
+	}
 	for _, p := range codePatches {
-		for _, m := range plainMappings(b) {
-			if p.addr < m.addr || p.addr >= m.addr+m.size {
+		for _, m := range mappings {
+			// Overflow-safe range check: p.addr must be inside the
+			// mapping, computed by subtraction so m.addr+m.size can
+			// never wrap.
+			if p.addr < m.addr || p.addr-m.addr >= m.size {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
+			// The patch words must be inside the file: a patch at the
+			// very end of a truncated mapping would otherwise read
+			// and write past the end.
+			f := fileBytes{b}
+			if err := f.need(off, 4*uint64(len(p.words))); err != nil {
+				return done, fmt.Errorf("patch at %#x: %w", p.addr, err)
+			}
+			if err := f.need(off, 4*uint64(len(p.expect))); err != nil {
+				return done, fmt.Errorf("patch at %#x: %w", p.addr, err)
+			}
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
@@ -564,14 +723,25 @@ func mapCacheFile(path string) (*mappedCacheFile, error) {
 		return nil, err
 	}
 	info, err := f.Stat()
-	if err != nil || info.Size() < 0x200 {
+	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if info.Size() < 0x200 {
+		f.Close()
+		return nil, fmt.Errorf("%s: file too small (%d bytes), not a shared cache", filepath.Base(path), info.Size())
 	}
 	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	// Validate the magic on open, like the loader does: a file that
+	// is not a cache is skipped by the caller, not prepared.
+	if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+		syscall.Munmap(b)
+		f.Close()
+		return nil, errNotCache
 	}
 	return &mappedCacheFile{path: path, f: f, b: b}, nil
 }
@@ -630,28 +800,35 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 	for _, p := range files {
 		mf, err := mapCacheFile(p)
 		if err != nil {
+			if errors.Is(err, errNotCache) {
+				report()
+				continue
+			}
 			if failure == nil {
 				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
 			}
 			report()
 			continue
 		}
-		if !strings.HasPrefix(string(mf.b[:7]), "dyld_v1") {
-			mf.close()
-			report()
-			continue
-		}
 		slideFailed := false
-		for _, m := range slideMappings(mf.b) {
-			if m.sfsize == 0 {
-				continue
+		slide, err := slideMappings(mf.b)
+		if err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
 			}
-			if _, err := applySlideV5(mf.b, m); err != nil {
-				if failure == nil {
-					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+			slideFailed = true
+		} else {
+			for _, m := range slide {
+				if m.sfsize == 0 {
+					continue
 				}
-				slideFailed = true
-				break
+				if _, err := applySlideV5(mf.b, m); err != nil {
+					if failure == nil {
+						failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+					}
+					slideFailed = true
+					break
+				}
 			}
 		}
 		// The upstream section rewrite (rewriteCode), once per mapping:
@@ -679,7 +856,14 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 	// would break if the append reallocated the slice.
 	var jobs []scanJob
 	for _, mf := range open {
-		for _, m := range plainMappings(mf.b) {
+		mappings, err := plainMappings(mf.b)
+		if err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(mf.path), err)
+			}
+			continue
+		}
+		for _, m := range mappings {
 			if m.initp&4 == 0 { // not VM_PROT_EXECUTE
 				continue
 			}
@@ -706,6 +890,8 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 }
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
+// A file too small to hold the 0x200-byte header is an error, not a
+// silent skip: a truncated cache must fail loudly.
 func mapFile(path string, fn func(b []byte) error) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -713,8 +899,11 @@ func mapFile(path string, fn func(b []byte) error) error {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() < 0x200 {
+	if err != nil {
 		return err
+	}
+	if info.Size() < 0x200 {
+		return fmt.Errorf("%s: file too small (%d bytes), not a shared cache", filepath.Base(path), info.Size())
 	}
 	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
@@ -738,7 +927,9 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
-			rewriteISA(b, opts)
+			if _, err := rewriteISA(b, opts); err != nil {
+				return err
+			}
 			_, err := applyCodePatches(b)
 			return err
 		}); err != nil {

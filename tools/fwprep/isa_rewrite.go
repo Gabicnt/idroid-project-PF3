@@ -237,6 +237,14 @@ func inKeep(off uint64, keep [][2]uint64) bool {
 // and the final bytes are identical to the single-thread scan.
 func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOptions, keep [][2]uint64) isaCounts {
 	var counts isaCounts
+	// Clamp the range to the file: a mapping whose range runs past the
+	// end of a truncated file scans only the bytes that exist.
+	if start > uint64(len(b)) {
+		return counts
+	}
+	if end > uint64(len(b)) {
+		end = uint64(len(b))
+	}
 	for off := start; off+4 <= end; off += 4 {
 		if inKeep(off, keep) {
 			continue
@@ -284,13 +292,18 @@ func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOpti
 // instead (see keepRanges in cache.go).
 // (The parallel scan in cache.go runs rewriteISARange per chunk; this
 // function is the single-thread reference — the two must agree exactly.)
-func rewriteISA(b []byte, opts isaRewriteOptions) isaCounts {
+// A truncated or corrupted mapping table is an error, not a partial scan.
+func rewriteISA(b []byte, opts isaRewriteOptions) (isaCounts, error) {
 	var counts isaCounts
-	for _, m := range plainMappings(b) {
+	mappings, err := plainMappings(b)
+	if err != nil {
+		return counts, err
+	}
+	for _, m := range mappings {
 		if m.initp&4 == 0 { // not VM_PROT_EXECUTE
 			continue
 		}
 		counts.add(rewriteISARange(b, m, m.foff, m.foff+m.size, opts, keepRanges(b, m)))
 	}
-	return counts
+	return counts, nil
 }
