@@ -32,6 +32,35 @@
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
+// Shared-memory display (step 2 of the tile work, same drawing as the GPU's ring):
+// instead of the whole frame over TCP, a client can take the frames from a memfd and
+// only be told about them over a Unix socket. The socket is at <shm_dir>/panel.sock
+// (path::shm_dir(); the app knows it: it is <scratch>/.ikernel-shm, the same directory
+// the app passes with --scratch). Input still goes over the TCP link above; this
+// socket is display-only. The server listens on it whenever the TCP panel link is up.
+//   On connect the server sends a hello and the memfd, in one sendmsg:
+//     u32 'IDPH', u32 tile size (128), u32 slot bytes, u32 memfd bytes,
+//     plus the memfd fd attached with SCM_RIGHTS.
+//   The memfd holds two slots of slot bytes each (16 MiB per slot, 32 MiB total):
+//   slot 0 at offset 0, slot 1 at offset slot bytes. Each slot starts with a u64
+//   generation, then the frame's pixels at offset 8. The client maps the whole
+//   memfd read-only and never writes it.
+//   Per frame the server writes the changed tiles (or the whole frame) into slot
+//   sequence % 2, bumps that slot's generation, then sends a notification:
+//     u32 'IDFM', u32 width, u32 height, u32 sequence, u64 generation, u32 ntiles
+//     (28 bytes), then per tile: u32 x, u32 y, u32 w, u32 h, u32 offset (20 bytes;
+//     offset of the tile's RGBA pixels inside the slot, counting the 8-byte
+//     generation header).
+//   ntiles 0 means the whole frame is in the slot at offset 8 (w * h * 4 bytes).
+//   The client reads the tiles from the slot and checks the slot's generation
+//   against the notification's: a mismatch means the server lapped it (it was
+//   more than two frames behind), and it must resync.
+//   To resync the client sends u32 'IDFR' (4 bytes); the server answers with a
+//   whole frame in the memfd (ntiles 0) and re-seeds its tile hashes.
+//   The power message 'IDPW' (same 16-byte shape as on TCP) is sent here too.
+//   A frame bigger than a slot (w * h * 4 > slot bytes - 8) is sent inline as a
+//   plain 'IDFB' over this socket instead, header + pixels, like on TCP.
+//
 // The speaker ends at a second socket, on the port after the panel's. The audio driver in
 // the guest (guest/audio) writes what the audio server mixes for the built-in speaker to
 // /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32 sample rate,

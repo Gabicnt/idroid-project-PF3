@@ -9,11 +9,17 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -22,6 +28,7 @@
 #include <vector>
 
 #include "log.h"
+#include "path.h"
 #include "tile.h"
 
 namespace idroid::hostlink {
@@ -313,6 +320,255 @@ void* listen_main(void*) {
   return nullptr;
 }
 
+// ---- the shared-memory display ----
+
+constexpr uint32_t kTileHelloMagic = 0x48504449;  // 'IDPH'
+constexpr uint32_t kTileFrameMagic = 0x4d464449;  // 'IDFM'
+constexpr uint32_t kResyncMagic = 0x52464449;    // 'IDFR'
+constexpr size_t kSlotBytes = 16u << 20;         // one full frame, with room (1170x2532x4 ~ 11.3 MiB)
+constexpr int kShmSlots = 2;
+
+// Sends `p` on the stream socket, attaching `sendfd` with SCM_RIGHTS on the
+// first byte (plain send() for any remainder after a partial sendmsg).
+bool send_with_fd(int fd, const void* p, size_t n, int sendfd) {
+  const uint8_t* b = static_cast<const uint8_t*>(p);
+  msghdr msg{};
+  iovec iov{const_cast<void*>(p), n};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  char cbuf[CMSG_SPACE(sizeof(int))];
+  if (sendfd >= 0) {
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof cbuf;
+    cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &sendfd, sizeof sendfd);
+  }
+  while (n) {
+    ssize_t w = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) return false;
+    b += w;
+    n -= static_cast<size_t>(w);
+    // The fd went with the first byte; the rest is a plain send.
+    msg.msg_control = nullptr;
+    msg.msg_controllen = 0;
+    iov.iov_base = const_cast<uint8_t*>(b);
+    iov.iov_len = n;
+  }
+  return true;
+}
+
+// A client of the shared-memory display: display-only, input stays on TCP.
+struct ShmClient {
+  int fd;
+  std::atomic<bool> gone{false};
+  std::atomic<bool> resync{false};
+  std::atomic<bool> host_shown{true};  // takes the pictures the GPU's host shows itself too
+};
+
+// Reads the client's requests (20-byte packets, same shape as the TCP link's
+// input) until it closes the connection. Only 'IDFR' (resync) and 'IDNP' (which
+// pictures it takes) mean anything here; the rest is ignored.
+void* shm_reader_main(void* arg) {
+  ShmClient* client = static_cast<ShmClient*>(arg);
+  const int fd = client->fd;
+  uint8_t pkt[20];
+  size_t have = 0;
+  while (true) {
+    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    have += static_cast<size_t>(r);
+    if (have < sizeof pkt) continue;
+    have = 0;
+    uint32_t magic, w0;
+    memcpy(&magic, pkt, 4);
+    memcpy(&w0, pkt + 4, 4);
+    if (magic == kResyncMagic) {
+      client->resync.store(true);
+    } else if (magic == kNoPicturesMagic) {
+      client->host_shown.store(w0 == 0);
+    } else {
+      continue;
+    }
+    pthread_mutex_lock(&g_lock);
+    pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+  }
+  client->gone.store(true);
+  pthread_mutex_lock(&g_lock);
+  pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+  return nullptr;
+}
+
+// One client, on a thread of its own: it gets the picture as it is now, then every
+// change of it, from the memfd. Same change detection as serve_client; only the
+// transport differs (tiles written into the memfd, notification on the socket).
+void* serve_panel_shm(void* arg) {
+  ShmClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
+  const int fd = client.fd;
+  const int memfd = static_cast<int>(syscall(SYS_memfd_create, "idroid-panel", 1 /*MFD_CLOEXEC*/));
+  if (memfd < 0 || ftruncate(memfd, static_cast<off_t>(kSlotBytes) * kShmSlots) != 0) {
+    logf("ikernel: panel shm: cannot make the memfd: errno %d", errno);
+    if (memfd >= 0) close(memfd);
+    close(fd);
+    return nullptr;
+  }
+  uint32_t hello[4] = {kTileHelloMagic, tile::kSize, static_cast<uint32_t>(kSlotBytes),
+                       static_cast<uint32_t>(kSlotBytes) * kShmSlots};
+  if (!send_with_fd(fd, hello, sizeof hello, memfd)) {
+    close(memfd);
+    close(fd);
+    return nullptr;
+  }
+  uint8_t* shm = static_cast<uint8_t*>(mmap(nullptr, kSlotBytes * kShmSlots, PROT_READ | PROT_WRITE,
+                                             MAP_SHARED, memfd, 0));
+  if (shm == MAP_FAILED) {
+    logf("ikernel: panel shm: cannot map the memfd: errno %d", errno);
+    close(memfd);
+    close(fd);
+    return nullptr;
+  }
+  uint64_t generation[kShmSlots] = {};
+  pthread_t reader;
+  create_host_thread(&reader, nullptr, shm_reader_main, &client);
+  pthread_mutex_lock(&g_lock);
+  uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
+  uint32_t seen_host = g_host_changes;
+  pthread_mutex_unlock(&g_lock);
+  std::vector<uint8_t> out;
+  std::vector<tile::Tile> tiles;
+  std::vector<uint64_t> tile_prev;
+  uint64_t sent_hash = 0, scanned_at = 0;
+  int sent_power = -1;
+  while (true) {
+    uint32_t hdr[4] = {};
+    pthread_mutex_lock(&g_lock);
+    while (!client.gone.load() && !client.resync.load() && g_changes == seen && sent_power == g_power)
+      pthread_cond_wait(&g_cond, &g_lock);
+    bool gone = client.gone.load();
+    bool resync = client.resync.exchange(false);
+    bool power_changed = !gone && sent_power != g_power;
+    if (power_changed) {
+      sent_power = g_power;
+      hdr[0] = kPowerMagic;
+      hdr[1] = g_power;
+      hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (gone) break;
+    if (power_changed) {
+      if (!write_all(fd, hdr, sizeof hdr)) break;
+      continue;
+    }
+    // The picture changed. Not more often than the client can use.
+    uint64_t now = now_ms(), gap = 1000 / kMaxFps;
+    if (now - scanned_at < gap) usleep(static_cast<useconds_t>((gap - (now - scanned_at)) * 1000));
+    pthread_mutex_lock(&g_lock);
+    // Nothing to read for a client that takes none of the host's pictures, where every change
+    // since was one of those.
+    const bool skip = !client.host_shown.load() && g_changes - seen == g_host_changes - seen_host;
+    seen = g_changes;  // changes from here on are another picture
+    seen_host = g_host_changes;
+    pthread_mutex_unlock(&g_lock);
+    if (skip) continue;
+    scanned_at = now_ms();
+    uint32_t w = 0, h = 0;
+    int ntiles = resync ? -1 : scan_tiles(&out, &tiles, &w, &h, &tile_prev);
+    if (ntiles == -2) continue;  // no picture yet
+    if (ntiles == -1) {
+      // Resized, the first frame, or a resync: a whole frame, and the tile
+      // hashes are seeded from it. A resync always gets its frame, even when
+      // the picture is the one sent last: the client asked because it lost
+      // track of what it has.
+      uint64_t hash = scan(&out, &w, &h, &tile_prev);
+      if (!hash || (!resync && hash == sent_hash)) continue;
+      sent_hash = hash;
+      if (static_cast<size_t>(w) * h * 4 + 8 > kSlotBytes) {
+        // Bigger than a slot: inline over the socket, like on TCP.
+        uint32_t fhdr[4] = {kFrameMagic, w, h, seen};
+        if (!write_all(fd, fhdr, sizeof fhdr) || !write_all(fd, out.data(), out.size())) break;
+        continue;
+      }
+      uint64_t gen = ++generation[seen % kShmSlots];
+      uint8_t* slot = shm + static_cast<size_t>(seen % kShmSlots) * kSlotBytes;
+      memcpy(slot + 8, out.data(), out.size());
+      __atomic_store_n(reinterpret_cast<uint64_t*>(slot), gen, __ATOMIC_RELEASE);
+      // A plain u32 array, not a struct: a struct with a u64 gets trailing
+      // padding (sizeof 32, not 28), which would desync the client's reads.
+      uint32_t nhdr[7] = {kTileFrameMagic, w, h, seen, static_cast<uint32_t>(gen),
+                          static_cast<uint32_t>(gen >> 32), 0};
+      if (!write_all(fd, nhdr, sizeof nhdr)) break;
+      continue;
+    }
+    if (ntiles == 0) continue;  // nothing changed
+    uint64_t gen = ++generation[seen % kShmSlots];
+    uint8_t* slot = shm + static_cast<size_t>(seen % kShmSlots) * kSlotBytes;
+    for (const tile::Tile& t : tiles)
+      memcpy(slot + 8 + t.off, out.data() + t.off, static_cast<size_t>(t.w) * t.h * 4);
+    __atomic_store_n(reinterpret_cast<uint64_t*>(slot), gen, __ATOMIC_RELEASE);
+    uint32_t nhdr[7] = {kTileFrameMagic, w, h, seen, static_cast<uint32_t>(gen),
+                        static_cast<uint32_t>(gen >> 32), static_cast<uint32_t>(ntiles)};
+    if (!write_all(fd, nhdr, sizeof nhdr)) break;
+    bool ok = true;
+    for (const tile::Tile& t : tiles) {
+      uint32_t rhdr[5] = {t.x, t.y, t.w, t.h, static_cast<uint32_t>(8 + t.off)};
+      if (!write_all(fd, rhdr, sizeof rhdr)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
+  }
+  munmap(shm, kSlotBytes * kShmSlots);
+  close(memfd);
+  shutdown(fd, SHUT_RDWR);
+  pthread_join(reader, nullptr);
+  close(fd);
+  return nullptr;
+}
+
+void* shm_listen_main(void*) {
+  char pathbuf[path::kMax + 32];
+  snprintf(pathbuf, sizeof pathbuf, "%s/panel.sock", path::shm_dir());
+  mkdir(path::shm_dir(), 0755);  // the shm dir is normally there already
+  unlink(pathbuf);               // a stale socket from an earlier run
+  int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_un sa{};
+  sa.sun_family = AF_UNIX;
+  if (strlen(pathbuf) >= sizeof sa.sun_path) {
+    logf("ikernel: panel shm: socket path too long: %s", pathbuf);
+    if (ls >= 0) close(ls);
+    return nullptr;
+  }
+  snprintf(sa.sun_path, sizeof sa.sun_path, "%s", pathbuf);
+  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
+    logf("ikernel: panel shm: cannot listen on %s: errno %d", pathbuf, errno);
+    if (ls >= 0) close(ls);
+    return nullptr;
+  }
+  logf("ikernel: panel shm on %s", pathbuf);
+  while (true) {
+    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    pthread_t thread;
+    if (create_host_thread(&thread, nullptr, serve_panel_shm, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
+      close(fd);
+      continue;
+    }
+    pthread_detach(thread);
+  }
+  close(ls);
+  return nullptr;
+}
+
 // ---- the speaker ----
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
@@ -447,6 +703,7 @@ void start() {
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   create_host_thread(&t, &attr, listen_main, nullptr);
+  create_host_thread(&t, &attr, shm_listen_main, nullptr);
   pthread_attr_destroy(&attr);
 }
 
