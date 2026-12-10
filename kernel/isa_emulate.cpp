@@ -129,21 +129,42 @@ bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
     r->pc += 4;
     return true;
   }
-  // LDAPUR -> LDAR, STLUR -> STLR (v8.4, base register only, no offset).
-  // Bit 30 is the size (64/32); the mask leaves it free.
-  if ((insn & 0xBFFFFC00) == 0x99400000) {
+  // LDAPUR/STLUR: the whole family (bits 29:24=011001, bits 11:10=00).
+  // size is bits 31:30 (0=B, 1=H, 2=W, 3=X), opc is bits 23:22
+  // (00 store, 01 load, 10 load SW, 11 load SB/SH), imm9 is bits 20:12,
+  // signed, unscaled (-256..255); the address is Rn + imm9, Rn=31 reads
+  // SP. Loads: opc 01 zero-extends, opc 10/11 sign-extend; a W load
+  // zero-extends to 64 bits. Stores write the low size bytes of Rt.
+  // Unallocated opc/size combinations fault on real hardware too:
+  // not emulated.
+  if ((insn & 0x3F200C00) == 0x19000000) {
     unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
-    unsigned size = (insn & 0x40000000) ? 8 : 4;
-    uint64_t value = 0;
-    if (!mem || !mem->load || !mem->load(reg_sp(r, rn), size, &value)) return false;
-    if (rt != 31) r->x[rt] = size == 8 ? value : value & 0xFFFFFFFFULL;
-    r->pc += 4;
-    return true;
-  }
-  if ((insn & 0xBFFFFC00) == 0x99000000) {
-    unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
-    unsigned size = (insn & 0x40000000) ? 8 : 4;
-    if (!mem || !mem->store || !mem->store(reg_sp(r, rn), size, reg_zr(r, rt))) return false;
+    unsigned size = (insn >> 30) & 0x3, opc = (insn >> 22) & 0x3;
+    if (opc == 2 && size != 2) return false;
+    if (opc == 3 && size >= 2) return false;
+    int64_t imm9 = (insn >> 12) & 0x1FF;
+    if (imm9 & 0x100) imm9 -= 0x200;
+    uint64_t addr = reg_sp(r, rn) + imm9;
+    static const unsigned kBytes[4] = {1, 2, 4, 8};
+    unsigned bytes = kBytes[size];
+    if (opc == 0) {  // store
+      if (!mem || !mem->store || !mem->store(addr, bytes, reg_zr(r, rt))) return false;
+    } else {
+      uint64_t value = 0;
+      if (!mem || !mem->load || !mem->load(addr, bytes, &value)) return false;
+      if (rt != 31) {
+        if (opc == 2) {  // load SW: sign-extend 32 bits
+          r->x[rt] = (uint64_t)(int64_t)(int32_t)value;
+        } else if (opc == 3) {  // load SB/SH: sign-extend 8/16 bits
+          r->x[rt] = size == 0 ? (uint64_t)(int64_t)(int8_t)(uint8_t)value
+                               : (uint64_t)(int64_t)(int16_t)(uint16_t)value;
+        } else if (size == 2) {  // load W: zero-extend 32 bits
+          r->x[rt] = value & 0xFFFFFFFFULL;
+        } else {
+          r->x[rt] = value;
+        }
+      }
+    }
     r->pc += 4;
     return true;
   }

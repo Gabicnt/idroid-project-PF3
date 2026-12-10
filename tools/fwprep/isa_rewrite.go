@@ -31,8 +31,9 @@ package main
 // PACGA result are zero, and `pacga x0, x1, sp` reads SP — Rm=31 is SP,
 // Rn=31 is XZR; the assembler rejects `sp` as Rn.) LDAPR rewrites to the
 // stronger LDAR only on hosts without RCpc (isaRewriteOptions.hostLRCPC
-// leaves it native); LDAPUR/STLUR rewrite to LDAR/STLR, which is always
-// safe.
+// leaves it native); LDAPUR/STLUR rewrite to LDAR/STLR only in their
+// imm=0 plain W/X forms, which is always safe; every other real form is
+// a stub class (see below), because it needs 2-3 instructions.
 //
 // The rewrite is idempotent: no rewritten word matches any pattern again,
 // so running it over a prepared cache changes nothing. Three classes are
@@ -68,11 +69,12 @@ const (
 	isaLDRAAStub          // ldraa/ldrab offset fits no 1:1 form: left for SIGILL
 	isaLDAPRKept          // ldapr: left untouched, the target host has RCpc
 	isaPACGA              // pacga: exact form needs 2 instructions: left for SIGILL
+	isaLDAPURStub         // ldapur/stlur form with no 1:1 form: left for SIGILL
 )
 
 type isaCounts struct {
 	pac, brAuth, ldraa, ldapr, ldapur, stlur int
-	fjcvtzs, ldraaStub, pacga               int
+	fjcvtzs, ldraaStub, pacga, ldapurStub    int
 	// ldaprKept: LDAPR words left untouched because the target host has
 	// RCpc (isaRewriteOptions.hostLRCPC). Not a rewrite, just observed.
 	ldaprKept int
@@ -154,21 +156,41 @@ func rewriteISAWord(w uint32, opts isaRewriteOptions) (uint32, isaClass) {
 		}
 		return 0x88DFFC00 | (rn << 5) | rt, isaRewritten
 	}
-	// LDAPUR -> LDAR, STLUR -> STLR (v8.4, base register only, no offset).
-	// Bit 30 is the size (64/32); the mask leaves it free.
-	if w&0xBFFFFC00 == 0x99400000 {
-		rn, rt := (w>>5)&0x1F, w&0x1F
-		if w&0x40000000 != 0 {
-			return 0xC8DFFC00 | (rn << 5) | rt, isaRewritten
+	// LDAPUR/STLUR: the whole family (bits 29:24=011001, bits 11:10=00;
+	// mask 0x3F200C00, the same the census uses). size is bits 31:30
+	// (0=B, 1=H, 2=W, 3=X), opc is bits 23:22 (00 store, 01 load, 10
+	// load SW, 11 load SB/SH), imm9 is bits 20:12, signed, unscaled
+	// (-256..255). Only the imm=0 plain W/X forms rewrite 1:1 to
+	// LDAR/STLR; every other real form is counted and left for the
+	// SIGILL fallback / patch-on-first-trap stub, which needs 2-3
+	// instructions (ADD + LDAR/STLR, plus an extension for the narrow
+	// loads). Unallocated opc/size combinations (opc 10 with size != W,
+	// opc 11 with size W/X) are data, not instructions: left alone.
+	// In the 27.2.1 cache only 362 of 105,640 real forms are imm=0
+	// plain W/X; the rest are stub class (see the census breakdown).
+	if w&0x3F200C00 == 0x19000000 {
+		size, opc := (w>>30)&0x3, (w>>22)&0x3
+		if opc == 2 && size != 2 || opc == 3 && size >= 2 {
+			return w, isaNone // unallocated form
 		}
-		return 0x88DFFC00 | (rn << 5) | rt, isaRewritten
-	}
-	if w&0xBFFFFC00 == 0x99000000 {
-		rn, rt := (w>>5)&0x1F, w&0x1F
-		if w&0x40000000 != 0 {
-			return 0xC89FFC00 | (rn << 5) | rt, isaRewritten
+		imm9 := int32((w >> 12) & 0x1FF)
+		if imm9&0x100 != 0 {
+			imm9 -= 0x200
 		}
-		return 0x889FFC00 | (rn << 5) | rt, isaRewritten
+		if imm9 == 0 && opc <= 1 && size >= 2 {
+			rn, rt := (w>>5)&0x1F, w&0x1F
+			if opc == 1 { // load
+				if size == 3 {
+					return 0xC8DFFC00 | (rn << 5) | rt, isaRewritten
+				}
+				return 0x88DFFC00 | (rn << 5) | rt, isaRewritten
+			}
+			if size == 3 {
+				return 0xC89FFC00 | (rn << 5) | rt, isaRewritten
+			}
+			return 0x889FFC00 | (rn << 5) | rt, isaRewritten
+		}
+		return w, isaLDAPURStub
 	}
 	// FJCVTZS: counted here, rewritten by the Passo 3 stub pass.
 	if w&0xFFFFFC00 == 0x1E7E0000 {
@@ -215,6 +237,8 @@ func rewriteISA(b []byte, opts isaRewriteOptions) isaCounts {
 				counts.ldraaStub++
 			case isaPACGA:
 				counts.pacga++
+			case isaLDAPURStub:
+				counts.ldapurStub++
 			case isaLDAPRKept:
 				counts.ldaprKept++
 			case isaRewritten:

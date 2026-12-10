@@ -40,8 +40,9 @@ struct IsaRegs {
 // Memory access for the load/store instructions (LDRAA/LDRAB, LDAPR,
 // LDAPUR/STLUR). Return false when the address cannot be accessed; the
 // emulator then declines and the caller takes the default SIGILL path.
+// size is 1, 2, 4 or 8 bytes; the value is the low size bytes.
 struct IsaMem {
-  bool (*load)(uint64_t addr, unsigned size, uint64_t* out);  // size 4 or 8
+  bool (*load)(uint64_t addr, unsigned size, uint64_t* out);  // size 1, 2, 4 or 8
   bool (*store)(uint64_t addr, unsigned size, uint64_t value);
 };
 
