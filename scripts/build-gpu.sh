@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
+# Builds the GPU path's four parts into build/gpu (the sources: scripts/gpu-sources.sh).
+#   scripts/build-gpu.sh [lib] [bundle] [host] [record] [adrenotools]   (default: lib bundle host)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -18,6 +18,11 @@
 #           ../lib, and beside the host, where an app's package has it).
 #   record  record-device (gpu/record), which writes the record of a device's answers that
 #           ikernel --gpu-record reads: build/gpu/host/bin/record-device.
+#   adrenotools
+#           libadrenotools and its hook libraries (libadrenotools.so, libhook_impl.so,
+#           libmain_hook.so) for Android arm64, into build/gpu/adrenotools: what loads a
+#           bundled Turnip driver into the host (gpu/README.md). Needs the NDK's CMake
+#           toolchain. Not in the default: only where a Turnip driver is staged.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist
@@ -119,6 +124,23 @@ build_record() {
     echo "built $H/bin/record-device"
 }
 
+build_adrenotools() {
+    local A=$GPU_SRC/adrenotools OUT=$GPU_OUT/adrenotools
+    [ -d "$A" ] || { echo "build-gpu.sh: no $A: scripts/gpu-sources.sh first" >&2; exit 1; }
+    mkdir -p "$OUT"
+    # API 29 is the floor the hook build needs (memfd, which the driver load uses from 29);
+    # the phone is on 33. Shared libraries: the host's library loads them by name.
+    cmake -S "$A" -B "$OUT/build" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+        -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release >/dev/null
+    cmake --build "$OUT/build" >/dev/null
+    for lib in libadrenotools.so libhook_impl.so libmain_hook.so; do
+        cp "$OUT/build/$lib" "$OUT/" 2>/dev/null || cp "$OUT/build/src/hook/$lib" "$OUT/"
+    done
+    echo "built $OUT (libadrenotools.so, libhook_impl.so, libmain_hook.so)"
+}
+
 [ $# -gt 0 ] || set -- lib bundle host
 for part in "$@"; do
     case "$part" in
@@ -126,6 +148,7 @@ for part in "$@"; do
         bundle) build_bundle ;;
         host) build_host ;;
         record) build_record ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record)" >&2; exit 2 ;;
+        adrenotools) build_adrenotools ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, adrenotools)" >&2; exit 2 ;;
     esac
 done

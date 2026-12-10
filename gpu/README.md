@@ -267,6 +267,58 @@ one per line, which replaces the host's `-v` for that boot.
 - The library's own tests on the Adreno 840: 2850 of 2871 passed when the port was made
   (`gpu/tests/lib-tests.sh`).
 
+## The Vulkan driver on the phone (Turnip)
+
+The phone's own Adreno driver stops at Vulkan 1.1.128, and metal2vulkan's floor is
+1.3, so the app ships Mesa's Turnip with it and loads it in the host's process, with
+no root and no change to the system. The driver is Turnip-Z A650-patched for the
+Adreno 650 (Tranquility6789, `Turnip-Z-0.5.0-A650-Patched-Fix1`, 5 December 2026;
+Mesa 27.0.0-devel, Vulkan 1.3.367), staged by hand as `build/gpu/turnip/*.so`
+beside its `meta.json` (the `.adpkg`'s layout); a reserve Turnip 26.3.1
+(`vulkan.adreno.so`, Mesa 26.3.1) sits in `~/workspace/idroid-audit/turnip/reserve/`.
+
+The chain, and what each link does:
+
+- The app (Painel team's wiring, `Gpu.java`: `turnipDriver()` finds a
+  `libvulkan_*.so` among the package's native libraries; `turnipIcd()` writes the
+  ICD manifest `files/gpu/vulkan.turnip.json`, api_version 1.3) sets
+  `VK_ICD_FILENAMES` and `VK_DRIVER_FILES` to that manifest on the host's launch,
+  in `start()` and `probe()` alike.
+- The host's library (`reims-vgpu-vulkan`, `os/android/rt_driver.rs`, in
+  `gpu/patches/reims-vgpu.patch`) loads the driver beside the host's executable —
+  the app's native library directory, where the package puts it — with
+  libadrenotools (`adrenotools_open_libvulkan()`), and makes rt's instance over the
+  hooked loader's `vkGetInstanceProcAddr` (rt's `Instance::from_entry`, in
+  `gpu/patches/metal2vulkan.patch`). A developer may point it at a driver elsewhere
+  with `IDROID_TURNIP_DIR` and `IDROID_TURNIP_DRIVER` (a development boot's
+  `HOST_ENV` sets them). Where the driver or the hook is absent, or does not load,
+  it falls back to rt's own instance over the system's driver, and logs one line
+  naming the driver taken and why.
+- `scripts/build-apk.sh` packs the Turnip `.so` as a native library of the package
+  (the Painel team's block) and the three hook libraries (`libadrenotools.so`,
+  `libhook_impl.so`, `libmain_hook.so`, built by `scripts/build-gpu.sh adrenotools`
+  from `bylaws/libadrenotools` at `8fae8ce`) the same way, extracted beside the
+  host at install. `scripts/boot-gpu.sh` pushes the same files beside the host on
+  a development boot.
+
+**The system's loader reads no ICD manifest.** Android's loader
+(`frameworks/native/vulkan/libvulkan/driver.cpp`) loads only its HAL driver, from
+the graphics APEX or the built-in `vulkan.<hardware>.so`; it never reads
+`VK_ICD_FILENAMES`, `VK_DRIVER_FILES` or any manifest, and the Turnip `.so` is a HAL
+module (it exports `HMI`, not the Khronos loader's `vk_icdGetInstanceProcAddr`), so
+no manifest could name it to a loader anyway. The precedents that load Turnip per
+app (Winlator, Termux-native-desktop) run their own Khronos loader in a container,
+not Android's; Skyline and Eden use libadrenotools, as this does. The manifest and
+the variables stay because they cost nothing and any loader that does read them
+would find the driver that way.
+
+What is still to prove, on the phone: the host starts on Turnip, and `Gpu.probe()`
+answers `YES` (`scripts/test-gpu.sh`, and the app's log `files/gpu-host.log` naming
+Turnip). A known risk is KGSL's "invalid param 13" on Xiaomi's kernel, which the
+A650 patch mitigates. The host is not yet built with this path (`scripts/build-gpu.sh`
+needs the NDK, whose archive on this machine is corrupt; and `cargo check` of the
+library for `aarch64-linux-android` is still to run).
+
 ## The library on a Mac
 
 Not needed for the phone. The library and the bundle also build for the Mac itself

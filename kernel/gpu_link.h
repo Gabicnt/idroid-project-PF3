@@ -79,7 +79,36 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+
+  // A batch of calls in one packet (gargalo #3: o socket custa ~21 us por ida e volta,
+  // medido no aparelho — 10x o modelo de 1-2 us — então cada chamada paga a latência
+  // de acordar o host; um lote paga uma só). A mensagem é um BatchHeader seguido de
+  // `count` pedidos (Request + struct_in cada), em ordem; a resposta é um BatchHeader
+  // seguido de `count` respostas (Reply + struct_out cada), na mesma ordem. O host
+  // executa os pedidos em ordem, como se cada um tivesse sua própria ida e volta:
+  // um pedido vê o estado deixado pelos anteriores, e cada resposta carrega o seu
+  // resultado (um pedido que falha não para os demais). Regras:
+  // - Um lote tem no máximo 32 KiB no total (o host lê pacotes de até
+  //   sizeof(Request) + kStructMax); quem acumula descarrega ao chegar perto.
+  // - kOpen e kSurfaceRam passam um fd (SCM_RIGHTS, um só por mensagem): não
+  //   vão em lote com outro pedido que passe fd; se um lote trouxer dois, só
+  //   o primeiro recebe o fd e os demais são respondidos kIOReturnBadArgument.
+  // - Um lote nunca atravessa uma dependência de dados: se o pedido seguinte
+  //   precisa da resposta de um anterior para ser montado, ele vai no próximo
+  //   lote (ou sozinho). O lote é para rajadas que o chamador já montou.
+  kBatch = 15,
 };
+
+// A kBatch message: this header, then `count` (Request + struct_in) pairs; the reply is
+// this header, then `count` (Reply + struct_out) pairs. `magic` is kMagic, `op` is kBatch.
+// A batch message is at most 32 KiB in all (see kBatch).
+struct BatchHeader {
+  uint32_t magic;
+  uint32_t op;
+  uint32_t count;
+  uint32_t reserved;
+};
+inline constexpr uint32_t kBatchMaxBytes = 32 * 1024;
 
 struct Request {
   uint32_t magic;
