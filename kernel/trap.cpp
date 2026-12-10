@@ -3,6 +3,7 @@
 #include "trap.h"
 
 #include <atomic>
+#include <ctime>
 #include <signal.h>
 #include <unistd.h>
 
@@ -37,6 +38,120 @@ void log_frames(int tid, const ucontext_t* uc) {
 
 }  // namespace
 
+// SIGSYS trap counters (gargalo #2): per-number counts of the traps that
+// still arrive via seccomp, plus the fast-svc calls that bypassed the trap.
+// dispatch() runs both in the SIGSYS handler and on the fast-svc path, so
+// the counters take the arrival kind with them. Only relaxed atomics and
+// clock_gettime (async-signal-safe); no allocation, no locking.
+namespace {
+constexpr size_t kNumBsd = sizeof(gen::kBsd) / sizeof(gen::kBsd[0]);
+constexpr size_t kNumMach = sizeof(gen::kMach) / sizeof(gen::kMach[0]);
+std::atomic<uint64_t> g_trap_bsd[kNumBsd]{};
+std::atomic<uint64_t> g_trap_mach[kNumMach]{};
+std::atomic<uint64_t> g_trap_bsd_other{0};
+std::atomic<uint64_t> g_trap_mach_other{0};
+std::atomic<uint64_t> g_trap_platform{0};
+std::atomic<uint64_t> g_trap_total{0};
+std::atomic<uint64_t> g_fast_total{0};
+std::atomic<uint64_t> g_trap_start_ns{0};    // CLOCK_MONOTONIC at the first trap
+std::atomic<uint64_t> g_last_summary_ns{0};  // CLOCK_MONOTONIC at the last summary
+
+uint64_t now_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void count_dispatch(const uint64_t* x, bool via_signal) {
+  if (!via_signal) {
+    g_fast_total.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  uint64_t total = g_trap_total.fetch_add(1, std::memory_order_relaxed) + 1;
+  uint64_t start = g_trap_start_ns.load(std::memory_order_relaxed);
+  if (start == 0) {
+    uint64_t now = now_ns();
+    // First trap claims t=0; a lost race only shifts it by one trap.
+    g_trap_start_ns.compare_exchange_strong(start, now, std::memory_order_relaxed);
+    g_last_summary_ns.store(now, std::memory_order_relaxed);
+  }
+  uint64_t num = x[16];
+  if (num == 0x80000000ull) {
+    g_trap_platform.fetch_add(1, std::memory_order_relaxed);
+  } else if (static_cast<int64_t>(num) < 0) {
+    int n = static_cast<int>(-static_cast<int64_t>(num));
+    if (n >= 0 && static_cast<size_t>(n) < kNumMach)
+      g_trap_mach[n].fetch_add(1, std::memory_order_relaxed);
+    else
+      g_trap_mach_other.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    int n = static_cast<int>(num);
+    if (n == 0) n = static_cast<int>(x[0]);  // indirect BSD: number in x0
+    if (n >= 0 && static_cast<size_t>(n) < kNumBsd)
+      g_trap_bsd[n].fetch_add(1, std::memory_order_relaxed);
+    else
+      g_trap_bsd_other.fetch_add(1, std::memory_order_relaxed);
+  }
+  // One-line rate summary every 1024 traps, at most every 5 s, so the boot
+  // log shows the residual rate without a line per trap.
+  if ((total & 1023) == 0) {
+    uint64_t now = now_ns();
+    uint64_t last = g_last_summary_ns.load(std::memory_order_relaxed);
+    if (now - last >= 5ull * 1000000000ull &&
+        g_last_summary_ns.compare_exchange_strong(last, now, std::memory_order_relaxed))
+      log_syscall_counts();
+  }
+}
+}  // namespace
+
+void log_syscall_counts() {
+  uint64_t total = g_trap_total.load(std::memory_order_relaxed);
+  uint64_t fast = g_fast_total.load(std::memory_order_relaxed);
+  uint64_t start = g_trap_start_ns.load(std::memory_order_relaxed);
+  double elapsed = start ? static_cast<double>(now_ns() - start) / 1e9 : 0.0;
+  double rate = elapsed > 0 ? static_cast<double>(total) / elapsed : 0.0;
+  logf("ikernel: syscalls: %llu SIGSYS traps + %llu fast-svc in %.1fs (%.0f traps/s)",
+       (unsigned long long)total, (unsigned long long)fast, elapsed, rate);
+  // Top 10 trap numbers, single pass with a 10-entry insertion table.
+  struct Entry { uint64_t count; const char* name; };
+  Entry top[10]{};
+  auto consider = [&top](uint64_t count, const char* name) {
+    if (!count) return;
+    for (int i = 0; i < 10; ++i) {
+      if (count > top[i].count) {
+        for (int j = 9; j > i; --j) top[j] = top[j - 1];
+        top[i] = {count, name};
+        return;
+      }
+    }
+  };
+  for (size_t n = 0; n < kNumBsd; ++n)
+    consider(g_trap_bsd[n].load(std::memory_order_relaxed), bsd_name(static_cast<int>(n)));
+  for (size_t n = 0; n < kNumMach; ++n)
+    consider(g_trap_mach[n].load(std::memory_order_relaxed), mach_name(static_cast<int>(n)));
+  consider(g_trap_platform.load(std::memory_order_relaxed), "platform");
+  consider(g_trap_bsd_other.load(std::memory_order_relaxed), "bsd-other");
+  consider(g_trap_mach_other.load(std::memory_order_relaxed), "mach-other");
+  for (int i = 0; i < 10 && top[i].count; ++i)
+    logf("ikernel: syscalls: #%d %s %llu", i + 1, top[i].name, (unsigned long long)top[i].count);
+}
+
+uint64_t trap_total() { return g_trap_total.load(std::memory_order_relaxed); }
+uint64_t fast_total() { return g_fast_total.load(std::memory_order_relaxed); }
+uint64_t trap_count_bsd(int n) {
+  if (n < 0 || static_cast<size_t>(n) >= kNumBsd) return 0;
+  return g_trap_bsd[n].load(std::memory_order_relaxed);
+}
+uint64_t trap_count_mach(int n) {
+  if (n < 0 || static_cast<size_t>(n) >= kNumMach) return 0;
+  return g_trap_mach[n].load(std::memory_order_relaxed);
+}
+uint64_t trap_count_platform() { return g_trap_platform.load(std::memory_order_relaxed); }
+uint64_t trap_count_other() {
+  return g_trap_bsd_other.load(std::memory_order_relaxed) +
+         g_trap_mach_other.load(std::memory_order_relaxed);
+}
+
 const char* bsd_name(int n) {
   if (n >= 0 && n < static_cast<int>(sizeof gen::kBsd / sizeof gen::kBsd[0]) && gen::kBsd[n].name)
     return gen::kBsd[n].name;
@@ -48,10 +163,13 @@ const char* mach_name(int n) {
   return "?";
 }
 
-void dispatch(ucontext_t* uc) {
+void dispatch(ucontext_t* uc, bool via_signal) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
-  probe_tick();
+  // probe_tick() is only called with probes armed: with them off it would run on
+  // every dispatch for nothing (gargalo #2, Passo 3).
+  if (g_probes_on) probe_tick();
   Ctx c{uc, current_thread()};
+  count_dispatch(c.x(), via_signal);
   uint64_t* x = c.x();
   uint64_t num = x[16];
   if (num == 0x80000000ull) {  // platform call

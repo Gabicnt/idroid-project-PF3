@@ -42,11 +42,13 @@ static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 592);
+#ifdef __aarch64__  // the arm64 ucontext layout; other hosts have their own
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
 static_assert(__builtin_offsetof(mcontext_t, pc) == 264);
 static_assert(__builtin_offsetof(mcontext_t, pstate) == 272);
+#endif
 static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 
 // Sets up the calling host thread to run guest code: alternate stack with its
@@ -96,6 +98,7 @@ void probes_arm();
 void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
 extern uint32_t g_probe_after;
+extern bool g_probes_on;  // set by probes_enable(); trap.cpp checks it before probe_tick()
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();
 

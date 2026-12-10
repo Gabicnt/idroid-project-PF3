@@ -322,6 +322,16 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
 // Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
 // guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
 // userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
+//
+// Census of the real 27.2.1 cache (scripts/svc-census.py): 697 svc sites in
+// executable sections, 689 patchable (svc + safe next insn: ret/retab/retaa/
+// b.lo/b.hs). libsystem_kernel has 523 and dyld 164 — both already covered.
+// The other libsystem_* libs contain ZERO svc sites (they call through the
+// libsystem_kernel wrappers), so extending the trampoline to them, as the
+// gargalo #2 plan first suggested, would patch nothing. The only other
+// patchable sites are 1 in IOKit and 1 in DriverKit, covered here: 689/689.
+// libRosetta/liboah hold the last 8 sites but none is patchable (unsafe next
+// insn) and those libs never run on an arm64e guest.
 void patch_shared_cache_fast_svc() {
   const uint64_t base = g_cache.base;
   if (!base) return;
@@ -337,7 +347,9 @@ void patch_shared_cache_fast_svc() {
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/DriverKit.framework/DriverKit") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||

@@ -24,7 +24,7 @@ import threading
 import time
 import zlib
 
-FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
+FRAME, TILES, POWER, TOUCH, KEY = 0x42464449, 0x54464449, 0x57504449, 0x43544449, 0x594B4449
 AUDIO = 0x55414449
 
 
@@ -39,12 +39,35 @@ def recv_exact(s, n):
 
 
 def read_message(s):
-    """('frame', (w, h, seq, rgba)) or ('power', on)."""
+    """('frame', (w, h, seq, rgba)) or ('tiles', (w, h, seq, [(x, y, w, h, rgba)]))
+    or ('power', on). A 'tiles' message only makes sense after a 'frame' of the
+    same size: the tiles paint over the kept frame at (x, y)."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)
+    if magic == TILES:
+        ntiles = struct.unpack("<I", recv_exact(s, 4))[0]
+        tiles = []
+        for _ in range(ntiles):
+            x, y, w, h = struct.unpack("<4I", recv_exact(s, 16))
+            tiles.append((x, y, w, h, recv_exact(s, w * h * 4)))
+        return "tiles", (a, b, c, tiles)
     assert magic == FRAME, hex(magic)
     return "frame", (a, b, c, recv_exact(s, a * b * 4))
+
+
+def apply_tiles(frame, tiles_msg):
+    """Paints a 'tiles' message over the kept frame; returns the new frame."""
+    w, h, seq, tiles = tiles_msg
+    fw, fh, _, rgba = frame
+    assert (w, h) == (fw, fh), "tiles for another frame size"
+    pic = bytearray(rgba)
+    for x, y, tw, th, px in tiles:
+        for row in range(th):
+            dst = ((y + row) * fw + x) * 4
+            src = row * tw * 4
+            pic[dst:dst + tw * 4] = px[src:src + tw * 4]
+    return (fw, fh, seq, bytes(pic))
 
 
 class Frames(threading.Thread):
@@ -62,6 +85,15 @@ class Frames(threading.Thread):
                 with self.cond:
                     if kind == "power":
                         self.on = f
+                    elif kind == "tiles":
+                        # Tiles paint over the kept frame; without a base frame
+                        # (the server always sends a full one first) there is
+                        # nothing to paint on, so drop them.
+                        if self.last is not None and (f[0], f[1]) == (self.last[0], self.last[1]):
+                            f = apply_tiles(self.last, f)
+                            self.last, self.count, self.at = f, self.count + 1, time.time()
+                            if self.keep is not None:
+                                self.keep.append(f)
                     else:
                         self.last, self.count, self.at = f, self.count + 1, time.time()
                         if self.keep is not None:

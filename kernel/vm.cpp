@@ -15,6 +15,7 @@
 #include <mutex>
 
 #include "log.h"
+#include "bitmap_alloc.h"
 #include "memobj.h"
 #include "shm.h"
 
@@ -22,16 +23,40 @@ namespace idroid::vm {
 namespace {
 
 constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
-std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
-uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
-uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
+std::atomic<uint64_t> g_bits[kPages / 64];  // 1 = used; claimed by CAS, never by a plain store
+// Two locks, one per range (brecha #7, passo 1): the heap range and everything
+// else. A slow path holds exactly one lock at a time, never both, so there is
+// no lock order to get wrong. The fast path takes no lock at all: the CAS in
+// bitmap_alloc::try_claim is what reserves a range.
+std::atomic_flag g_lock = ATOMIC_FLAG_INIT;       // the general range
+std::atomic_flag g_heap_lock = ATOMIC_FLAG_INIT;  // [kHeapRangeLo, kHeapRangeHi)
+std::atomic<uint64_t> g_alloc_cur{0};  // next-fit page cursor for kAllocHint
+std::atomic<uint64_t> g_heap_cur{0};   // next-fit page cursor for kHeapRangeLo
 
 constexpr int kMaxRoRanges = 256;
 Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
 std::atomic<bool> g_ro_dirty{false};
+
+// Guest ranges that duplicate a shared-arena run (Mach OOL by reference, #9):
+// [lo, hi) in the guest maps the arena block `arena_ptr` (retained when mapped).
+// vm::deallocate releases the block once the whole range is gone. Bounded and
+// per-process (guest addresses are per-task); if it is full the IPC layer falls
+// back to copying on receive.
+struct ArenaMap {
+  uint64_t lo, hi;
+  void* arena_ptr;
+};
+constexpr int kMaxArenaMaps = 64;
+ArenaMap g_arena_maps[kMaxArenaMaps];
+int g_narena_maps = 0;
+std::atomic_flag g_arena_lock = ATOMIC_FLAG_INIT;
+
+struct ArenaGuard {
+  ArenaGuard() { while (g_arena_lock.test_and_set(std::memory_order_acquire)) {} }
+  ~ArenaGuard() { g_arena_lock.clear(std::memory_order_release); }
+};
 
 bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   int n = g_nro_ranges;
@@ -51,79 +76,23 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
   if (hi_addr <= lo_addr) return false;
   uint64_t p = (lo_addr - kGuestLo) / kPage;
   uint64_t end = (hi_addr - kGuestLo) / kPage;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
-  }
-  if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
-    ++w;
-  }
-  for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
-  if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
-  }
-  return false;
+  return bitmap_alloc::any_used(g_bits, p, end - p);
 }
 
 struct Guard {
-  Guard() { while (g_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~Guard() { g_lock.clear(std::memory_order_release); }
+  explicit Guard(std::atomic_flag& lock) : lock_(lock) {
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+  }
+  ~Guard() { lock_.clear(std::memory_order_release); }
+  std::atomic_flag& lock_;
 };
 
 // Returns the first used page index in [p, p + n), or UINT64_MAX if all n pages are free.
 uint64_t first_used_in_range(uint64_t p, uint64_t n) {
-  uint64_t end = p + n;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << n) - 1) << (p & 63);
-    uint64_t v = g_bits[w] & mask;
-    return v ? (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v)) : UINT64_MAX;
-  }
-  if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    uint64_t v = g_bits[w] & mask;
-    if (v) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
-    ++w;
-  }
-  for (; w < w_end; ++w) {
-    if (g_bits[w]) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(g_bits[w]));
-  }
-  if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    uint64_t v = g_bits[w_end] & mask;
-    if (v) return (w_end << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
-  }
-  return UINT64_MAX;
+  return bitmap_alloc::first_used(g_bits, p, n);
 }
 
-void set_range_bits(uint64_t p, uint64_t n, bool v) {
-  if (!n) return;
-  uint64_t end = p + n;
-  uint64_t w = p >> 6, w_end = end >> 6;
-  if (w == w_end) {
-    uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    return;
-  }
-  if (p & 63) {
-    uint64_t mask = ~0ull << (p & 63);
-    if (v) { if ((g_bits[w] & mask) != mask) g_bits[w] |= mask; }
-    else { if (g_bits[w] & mask) g_bits[w] &= ~mask; }
-    ++w;
-  }
-  const uint64_t fill = v ? ~0ull : 0ull;
-  for (; w < w_end; ++w)
-    if (g_bits[w] != fill) g_bits[w] = fill;
-  if (end & 63) {
-    uint64_t mask = (1ull << (end & 63)) - 1;
-    if (v) { if ((g_bits[w_end] & mask) != mask) g_bits[w_end] |= mask; }
-    else { if (g_bits[w_end] & mask) g_bits[w_end] &= ~mask; }
-  }
-}
+void set_range_bits(uint64_t p, uint64_t n, bool v) { bitmap_alloc::set_range(g_bits, p, n, v); }
 
 void set_range(uint64_t p, uint64_t n, bool v) { set_range_bits(p, n, v); }
 
@@ -146,9 +115,10 @@ void reset() {
   // (Not memset: untouched pages of the map stay shared with the parent.)
   set_range(0, (kNestingStart - kGuestLo) / kPage, false);
   set_range((kNestingStart - kGuestLo) / kPage, (kGuestHi - kNestingStart) / kPage, true);
-  g_alloc_cur = 0;
-  g_heap_cur = 0;
+  g_alloc_cur.store(0, std::memory_order_relaxed);
+  g_heap_cur.store(0, std::memory_order_relaxed);
   g_lock.clear();
+  g_heap_lock.clear();
 }
 
 void reset_keeping(const Range* kept, int nkept) {
@@ -173,9 +143,10 @@ void reset_keeping(const Range* kept, int nkept) {
     if (cur < kNestingStart)
       set_range((cur - kGuestLo) / kPage, (kNestingStart - cur) / kPage, false);
   }
-  g_alloc_cur = 0;
-  g_heap_cur = 0;
+  g_alloc_cur.store(0, std::memory_order_relaxed);
+  g_heap_cur.store(0, std::memory_order_relaxed);
   g_lock.clear();
+  g_heap_lock.clear();
   set_range((kNestingStart - kGuestLo) / kPage, (kGuestHi - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
@@ -197,18 +168,26 @@ bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
 void clear_ro_cache_dirty() { g_ro_dirty.store(false, std::memory_order_relaxed); }
 
 void mark(uint64_t addr, uint64_t len, bool v) {
-  Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
-  set_range(p, n, v);
-  if (!v) {
-    if (g_alloc_cur == p + n) g_alloc_cur = p;
-    if (g_heap_cur == p + n) g_heap_cur = p;
+  // No lock: setting is idempotent (fetch_or) and clearing only touches this
+  // range's bits (fetch_and), so a concurrent allocator either sees the range
+  // as used and skips it, or claims it after it is freed. Both are correct.
+  if (v) {
+    bitmap_alloc::mark_used(g_bits, p, n);
+    return;
   }
+  bitmap_alloc::mark_free(g_bits, p, n);
+  // Rewind a cursor that points just past the freed range, so the next
+  // allocation reuses it instead of marching on. Best-effort: if another
+  // thread advanced the cursor meanwhile, the CAS fails and the cursor stays.
+  uint64_t want = p + n;
+  g_alloc_cur.compare_exchange_strong(want, p, std::memory_order_relaxed);
+  want = p + n;
+  g_heap_cur.compare_exchange_strong(want, p, std::memory_order_relaxed);
 }
 
 bool is_free(uint64_t addr, uint64_t len) {
   if (!range_in_guest(addr, len)) return false;
-  Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
@@ -217,57 +196,52 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   uint64_t n = round_up(len) / kPage;
   if (n == 0) return 0;
   uint64_t step = align / kPage;
-  Guard g;
-  auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
-    uint64_t p = step == 1 ? from : (from + step - 1) / step * step;
-    while (p + n <= to) {
-      uint64_t w = p >> 6;
-      uint64_t bit = p & 63;
-      uint64_t rem = g_bits[w] >> bit;
-      if (rem == (~0ull >> bit)) {
-        uint64_t next_p = (w + 1) << 6;
-        while (next_p + n <= to && g_bits[next_p >> 6] == ~0ull) next_p += 64;
-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
-        continue;
-      }
-      if (rem & 1) {
-        uint64_t next_p = p + static_cast<uint64_t>(__builtin_ctzll(~rem));
-        p = step == 1 ? next_p : (next_p + step - 1) / step * step;
-        continue;
-      }
-      uint64_t hit = first_used_in_range(p, n);
-      if (hit == UINT64_MAX) {
-        set_range(p, n, true);
-        return kGuestLo + p * kPage;
-      }
-      uint64_t next_p = hit + 1;
-      p = step == 1 ? next_p : (next_p + step - 1) / step * step;
-    }
-    return UINT64_MAX;
-  };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
   uint64_t top = (kNestingStart - kGuestLo) / kPage;
-  uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
+  bool heap = hint == kHeapRangeLo;
+  std::atomic<uint64_t>* cur =
+      hint == kAllocHint ? &g_alloc_cur : (heap ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
   // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
   uint64_t pref_hi = hint == kAllocHint ? (kDefaultRangeEnd - kGuestLo) / kPage
-                   : (hint == kHeapRangeLo ? (kHeapRangeHi - kGuestLo) / kPage : top);
+                   : (heap ? (kHeapRangeHi - kGuestLo) / kPage : top);
+  auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
+    uint64_t p = bitmap_alloc::search_and_claim(g_bits, from, to, n, step);
+    return p == bitmap_alloc::kNotFound ? UINT64_MAX : kGuestLo + p * kPage;
+  };
+  // Fast path (no lock): claim a run from the cursor in the preferred range.
+  // The CAS in search_and_claim is what reserves it; a thread that loses the
+  // race just claims the next free run.
+  uint64_t cur_v = cur ? cur->load(std::memory_order_relaxed) : h;
   uint64_t r = UINT64_MAX;
-  if (cur && *cur >= h && *cur < pref_hi) {
-    r = search(*cur, pref_hi);
-    if (r == UINT64_MAX && *cur > h) {
-      uint64_t wrap_hi = *cur + n < pref_hi ? *cur + n : pref_hi;
-      r = search(h, wrap_hi);
-    }
+  if (!cur || (cur_v >= h && cur_v < pref_hi)) {
+    r = search(cur ? cur_v : h, pref_hi);
   } else {
     r = search(h, pref_hi);
+  }
+  if (r != UINT64_MAX) {
+    if (cur) {
+      uint64_t end_p = (r - kGuestLo) / kPage + n;
+      if (end_p >= h && end_p <= pref_hi) cur->store(end_p, std::memory_order_relaxed);
+    }
+    return r;
+  }
+  // Slow path: the preferred range is full from the cursor on. Serialize the
+  // wider search (wrap, spill, from zero) under the range's lock; the
+  // reservation still goes through the CAS, so a concurrent fast path can
+  // never be handed the same pages. A slow path holds exactly one lock.
+  Guard g(heap ? g_heap_lock : g_lock);
+  if (cur) cur_v = cur->load(std::memory_order_relaxed);
+  if (cur && cur_v > h) {
+    uint64_t wrap_hi = cur_v + n < pref_hi ? cur_v + n : pref_hi;
+    r = search(h, wrap_hi);
   }
   if (r == UINT64_MAX && pref_hi < top) r = search(pref_hi, top);
   if (r == UINT64_MAX && h) r = search(0, h + n < top ? h + n : top);
   if (r == UINT64_MAX) return 0;
   if (cur) {
     uint64_t end_p = (r - kGuestLo) / kPage + n;
-    if (end_p >= h && end_p <= pref_hi) *cur = end_p;
+    if (end_p >= h && end_p <= pref_hi) cur->store(end_p, std::memory_order_relaxed);
   }
   return r;
 }
@@ -277,9 +251,59 @@ void release(uint64_t addr, uint64_t len) {
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
+  // A fully deallocated OOL-by-reference range gives its arena block back: the
+  // receiver's reference drops, and the block is freed at zero (see shm::free).
+  // A partial deallocate only shrinks the tracked range; the block stays alive
+  // until the rest goes too. The shm::free / retain calls happen outside the
+  // registry lock (they take the arena lock; never nest the two).
+  void* to_free = nullptr;
+  void* to_retain = nullptr;
+  {
+    ArenaGuard ag;
+    uint64_t end = addr + len;
+    for (int i = 0; i < g_narena_maps; ++i) {
+      ArenaMap& m = g_arena_maps[i];
+      if (m.hi <= addr || m.lo >= end) continue;
+      if (addr <= m.lo && end >= m.hi) {
+        to_free = m.arena_ptr;
+        g_arena_maps[i] = g_arena_maps[--g_narena_maps];
+        g_arena_maps[g_narena_maps] = {};
+      } else if (addr <= m.lo) {
+        m.lo = end;
+      } else if (end >= m.hi) {
+        m.hi = addr;
+      } else {
+        // Deallocating the middle: the range splits in two. Keep the left half
+        // here and track the right half in a new entry (retaining the block
+        // once more, so each half drops its own reference when it goes). If
+        // the registry is full the right half is untracked and its block is
+        // never freed (a bounded leak, only for middle-splits).
+        uint64_t right_lo = end, right_hi = m.hi;
+        void* ptr = m.arena_ptr;
+        m.hi = addr;
+        if (g_narena_maps < kMaxArenaMaps) {
+          g_arena_maps[g_narena_maps++] = {right_lo, right_hi, ptr};
+          to_retain = ptr;
+        }
+      }
+      break;  // tracked ranges do not overlap each other
+    }
+  }
+  if (to_retain) shm::retain(to_retain);
+  if (to_free) shm::free(to_free);
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   mark(addr, len, false);
+}
+
+// Records that the guest range [addr, addr+len) duplicates the shared-arena
+// run whose user data is `arena_ptr` (already retained by the caller). Returns
+// false when the registry is full; the caller then falls back to copying.
+bool note_arena_mapping(uint64_t addr, uint64_t len, void* arena_ptr) {
+  ArenaGuard ag;
+  if (g_narena_maps >= kMaxArenaMaps) return false;
+  g_arena_maps[g_narena_maps++] = {addr, addr + len, arena_ptr};
+  return true;
 }
 
 bool is_heap_tag(uint32_t tag) {
@@ -416,6 +440,9 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
   memobj::on_unmap(dst, len);
   note_ro_cache_write(dst, len);
   // An old size of 0 maps a shared mapping's pages again and leaves the mapping where it is.
+  // Linux 4.19 allows a zero old size for shared mappings (the "duplicate shm area"
+  // special case in mm/mremap.c); private mappings are never passed here, since
+  // share_range makes a range shareable before calling this.
   return mremap(reinterpret_cast<void*>(src), 0, len, MREMAP_MAYMOVE | MREMAP_FIXED,
                 reinterpret_cast<void*>(dst)) != MAP_FAILED;
 }

@@ -17,7 +17,30 @@ void init();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
+// Like alloc, but returns nullptr instead of killing the process when the
+// arena is exhausted (#18): a guest-sized allocation (a Mach OOL payload, a
+// message body) must fail the send with MACH_SEND_NO_BUFFER, not kill the
+// iOS. Callers that allocate a fixed, small, kernel-sized block keep using
+// alloc (exhaustion there is a system failure, not a guest error).
+void* try_alloc(size_t size);
 void free(void* p);
+// Takes one reference on a block (Mach OOL by reference, #9). free() drops one
+// reference and only returns the block to a free list at zero, so a block
+// mapped into a guest stays alive until the guest deallocates it.
+void retain(void* p);
+// Allocates a whole run of host pages (the Block is page-aligned) for Mach OOL
+// by reference: the run can be duplicated into a guest address range with
+// mremap, which needs a page-aligned source.
+void* alloc_page_run(size_t size);
+// Like alloc_page_run, but returns nullptr instead of killing the process
+// when the arena is exhausted (#18).
+void* try_alloc_page_run(size_t size);
+// The Block (page-aligned for a page run) backing a user pointer from
+// alloc_page_run, for mapping the run into a guest range.
+void* block_base(void* p);
+// The whole run size (page-aligned) of the block backing a user pointer from
+// alloc_page_run.
+uint64_t block_size(void* p);
 // Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 void zero(void* p, size_t len);
 template <typename T>

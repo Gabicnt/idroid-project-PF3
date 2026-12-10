@@ -9,6 +9,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "guestmem.h"
 #include "log.h"
 #include "trap.h"
 
@@ -49,6 +50,64 @@ Value i64(int64_t v) { return {T::kI64, nullptr, v}; }
 struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
+
+// hw.optional.arm.FEAT_* — what the translated guest runs on, not the iPhone 14
+// of reference: Kryo 585 (Cortex-A77, ARMv8.2-A). One table feeds both the
+// individual sysctls and the hw.optional.arm.caps blob, so the two surfaces
+// cannot disagree.
+//
+//   JSCVT    0 — ARMv8.3, absent on the A77. Inert for the JSC: on arm64e the
+//            gate is compile-time (HAVE_FJCVTZS_INSTRUCTION), so answering 0
+//            does not stop the JIT emitting fjcvtzs (that needs the
+//            patch-on-first-trap work); the value is explicit and observable.
+//   FRINTTS  0 — ARMv8.5, absent. Live gate: the JSC falls back to
+//            scvtf + compare when this reads 0.
+//   SHA3     0 — the A77 does not implement it: the Cortex-A77 Cryptographic
+//            Extension TRM (101113, §3.4) lists ID_AA64ISAR0_EL1[43:32] as
+//            RES0, and that range holds the SHA3 field [35:32]. Live gate
+//            with a safe fallback (0).
+//   FPAC     0 — ARMv8.3, absent; the JSC never reads it, so there is no
+//            individual sysctl for it — the bit lives here only so the caps
+//            blob states it explicitly.
+//   LSE      1 — p0probe: cas/ldadd pass on the Kryo 585.
+//   FP16     1 — p0probe: fadd h passes.
+//   DotProd  1 — p0probe: sdot passes; live gate, with a 5-instruction
+//            fallback in the JSC if it ever reads 0.
+//
+// CAP_BIT_* numbers are XNU's (osfmk/arm/cpu_capabilities_public.h) as recorded
+// by research; the header itself could not be re-fetched in this session (404),
+// so only these seven bits are populated — the remaining bits of the blob are 0.
+// Note the consequence: compiler-rt's FMV resolver (__init_cpu_features_resolver)
+// takes the caps blob as authoritative when it reads, so until the remaining
+// CAP_BIT numbers are obtained from the SDK/XNU header and the blob completed,
+// FMV consumers will see e.g. AdvSIMD as absent and pick baseline variants
+// (correct, just slower). Do not guess bit numbers to fill the rest in.
+struct ArmFeat {
+  const char* suffix;  // after "hw.optional.arm."
+  int cap_bit;         // bit in hw.optional.arm.caps
+  bool present;
+};
+// Indices into kArmFeats, for the kEntries[] getters below (FPAC has no
+// individual entry, so it has no index here).
+constexpr int kFeatJscvt = 0, kFeatFrintts = 1, kFeatSha3 = 2;
+constexpr int kFeatLse = 4, kFeatFp16 = 5, kFeatDotProd = 6;
+constexpr ArmFeat kArmFeats[] = {
+    {"FEAT_JSCVT", 18, false},   {"FEAT_FRINTTS", 14, false},
+    {"FEAT_SHA3", 4, false},     {"FEAT_FPAC", 21, false},
+    {"FEAT_LSE", 6, true},       {"FEAT_FP16", 34, true},
+    {"FEAT_DotProd", 3, true},
+};
+// hw.optional.arm.caps: CAP_BIT_NB = 80 -> 10 bytes, built from kArmFeats.
+constexpr uint8_t kArmCapsByte(int byte) {
+  uint8_t b = 0;
+  for (const ArmFeat& f : kArmFeats)
+    if (f.present && f.cap_bit / 8 == byte) b |= static_cast<uint8_t>(1u << (f.cap_bit % 8));
+  return b;
+}
+constexpr uint8_t kArmCaps[10] = {kArmCapsByte(0), kArmCapsByte(1), kArmCapsByte(2),
+                                  kArmCapsByte(3), kArmCapsByte(4), kArmCapsByte(5),
+                                  kArmCapsByte(6), kArmCapsByte(7), kArmCapsByte(8),
+                                  kArmCapsByte(9)};
 
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
@@ -143,11 +202,20 @@ const Entry kEntries[] = {
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
     {"hw.optional.armv8_crc32", {0}, [] { return i32(1); }},
-    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(1); }},
+    {"hw.optional.arm.FEAT_LSE", {0}, [] { return i32(kArmFeats[kFeatLse].present); }},
     {"hw.optional.arm.FEAT_SME", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_SME2", {0}, [] { return i32(0); }},
     {"hw.optional.arm.FEAT_PAuth", {0}, [] { return i32(1); }},
     {"hw.optional.amx_version", {0}, [] { return i32(0); }},
+    // Translated-guest features (Kryo 585): values from kArmFeats above, so
+    // these and hw.optional.arm.caps cannot disagree. FEAT_FPAC has no
+    // individual entry (the JSC never reads it).
+    {"hw.optional.arm.FEAT_JSCVT", {0}, [] { return i32(kArmFeats[kFeatJscvt].present); }},
+    {"hw.optional.arm.FEAT_FRINTTS", {0}, [] { return i32(kArmFeats[kFeatFrintts].present); }},
+    {"hw.optional.arm.FEAT_SHA3", {0}, [] { return i32(kArmFeats[kFeatSha3].present); }},
+    {"hw.optional.arm.FEAT_FP16", {0}, [] { return i32(kArmFeats[kFeatFp16].present); }},
+    {"hw.optional.arm.FEAT_DotProd", {0}, [] { return i32(kArmFeats[kFeatDotProd].present); }},
+    {"hw.optional.arm.caps", {0}, [] { return Value{T::kOpaque, nullptr, 0, kArmCaps, sizeof kArmCaps}; }},
     {"vm.memory_pressure", {0}, [] { return i32(0); }},
     {"vm.page_free_count", {0}, [] { return i32(100000); }},
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
@@ -189,7 +257,7 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   }
   if (!oldlenp) return Sys::ok();
   uint64_t cap;
-  memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+  if (!guestmem::copyin(&cap, oldlenp, 8)) return Sys::fail(d::EFAULT_);
   // XNU's sysctl_io_number: a 64-bit number read into an int when it fits in one
   // (getpagesize reads hw.pagesize that way).
   if (v.type == T::kI64 && oldp && cap == 4 && v.i == static_cast<int64_t>(i32v)) {
@@ -199,14 +267,15 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   if (oldp) {
     if (cap < len && v.type != T::kStr) return Sys::fail(d::ENOMEM_);
     size_t n = cap < len ? cap : len;
-    memcpy(reinterpret_cast<void*>(oldp), src, n);
+    if (!guestmem::copyout(oldp, src, n)) return Sys::fail(d::EFAULT_);
     if (cap < len) {
-      memcpy(reinterpret_cast<void*>(oldlenp), &n, 8);
+      uint64_t nn = n;
+      if (!guestmem::copyout(oldlenp, nn)) return Sys::fail(d::EFAULT_);
       return Sys::fail(d::ENOMEM_);
     }
   }
   uint64_t l = len;
-  memcpy(reinterpret_cast<void*>(oldlenp), &l, 8);
+  if (!guestmem::copyout(oldlenp, l)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -226,13 +295,13 @@ Dyn* dyn_find(const char* n, size_t len) {
 Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return Sys::ok();
   uint64_t cap;
-  memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+  if (!guestmem::copyin(&cap, oldlenp, 8)) return Sys::fail(d::EFAULT_);
   if (oldp) {
     if (cap < dv.len) return Sys::fail(d::ENOMEM_);
-    memcpy(reinterpret_cast<void*>(oldp), dv.val, dv.len);
+    if (!guestmem::copyout(oldp, dv.val, dv.len)) return Sys::fail(d::EFAULT_);
   }
   uint64_t l = dv.len;
-  memcpy(reinterpret_cast<void*>(oldlenp), &l, 8);
+  if (!guestmem::copyout(oldlenp, l)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -241,50 +310,68 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
-  const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  // The MIB name: at most three ints are ever read (name2oid needs two,
+  // kern.proc three), so only those are copied in.
+  int name_buf[4] = {};
+  unsigned nn = n < 3 ? n : 3;
+  if (nn && !guestmem::copyin(name_buf, a[0], nn * 4)) return Sys::fail(d::EFAULT_);
+  const int* name = name_buf;
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
-    // sysctl.name2oid: newp = name, oldp = int[]
-    const char* nm = reinterpret_cast<const char*>(a[4]);
+    // sysctl.name2oid: newp = name, oldp = int[]. The name is length-based
+    // (a[5] bytes), not necessarily NUL-terminated, so it is copied in by
+    // length, not by copyinstr.
     size_t nl = a[5];
-    while (nl && nm[nl - 1] == 0) --nl;
-    const Entry* e = by_name(nm, nl);
-    ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
-    if (!e && nl < sizeof g_dyn[0].name) {
+    char nm_buf[512] = {};
+    if (nl > 0) {
+      if (!a[4]) return Sys::fail(d::EFAULT_);
+      size_t clen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+      if (!guestmem::copyin(nm_buf, a[4], clen)) return Sys::fail(d::EFAULT_);
+    }
+    // The length used for matching: the guest's length, but only the copied
+    // prefix is visible. A name longer than the buffer cannot match any
+    // entry (all are shorter) and cannot enter the dyn table (< 96 bytes),
+    // so it resolves to ENOENT.
+    size_t mlen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+    while (mlen && nm_buf[mlen - 1] == 0) --mlen;
+    const Entry* e = (nl <= sizeof nm_buf) ? by_name(nm_buf, mlen) : nullptr;
+    const char* nm = nm_buf;
+    ILOG(kTrap, "  name2oid %.*s", static_cast<int>(mlen), nm);
+    if (!e && mlen < sizeof g_dyn[0].name) {
       // Unknown: an OID that reads ENOENT until the guest writes a value.
-      Dyn* dv = dyn_find(nm, nl);
+      Dyn* dv = dyn_find(nm, mlen);
       if (!dv && g_ndyn < 64) {
         dv = &g_dyn[g_ndyn++];
-        memcpy(dv->name, nm, nl);
-        dv->name[nl] = 0;
+        memcpy(dv->name, nm, mlen);
+        dv->name[mlen] = 0;
       }
       if (dv) {
         int oid = kDynBase + static_cast<int>(dv - g_dyn);
-        memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
+        if (!guestmem::copyout(a[2], oid)) return Sys::fail(d::EFAULT_);
         uint64_t l = 4;
-        memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
-        ILOG(kMissing, "sysctl name2oid %.*s (unknown: settable)", static_cast<int>(nl), nm);
+        if (!guestmem::copyout(a[3], l)) return Sys::fail(d::EFAULT_);
+        ILOG(kMissing, "sysctl name2oid %.*s (unknown: settable)", static_cast<int>(mlen), nm);
         return Sys::ok();
       }
     }
     if (!e) {
-      ILOG(kMissing, "sysctl name2oid %.*s", static_cast<int>(nl), nm);
+      ILOG(kMissing, "sysctl name2oid %.*s", static_cast<int>(mlen), nm);
       return Sys::fail(d::ENOENT_);
     }
     int oid[2];
     unsigned on = e->oid[0] ? 2 : 1;
     if (e->oid[0]) { oid[0] = e->oid[0]; oid[1] = e->oid[1]; }
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
-    memcpy(reinterpret_cast<void*>(a[2]), oid, on * 4);
+    if (!guestmem::copyout(a[2], oid, on * 4)) return Sys::fail(d::EFAULT_);
     uint64_t l = on * 4;
-    memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
+    if (!guestmem::copyout(a[3], l)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
       dv.len = static_cast<uint32_t>(a[5] < sizeof dv.val ? a[5] : sizeof dv.val);
-      memcpy(dv.val, reinterpret_cast<void*>(a[4]), dv.len);
+      if (dv.len && !guestmem::copyin(dv.val, a[4], dv.len)) return Sys::fail(d::EFAULT_);
       dv.set = true;
       return Sys::ok();
     }
@@ -295,7 +382,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!e) {
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
-      if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
+      if (a[3]) {
+        uint64_t z = 0;
+        if (!guestmem::copyout(a[3], z)) return Sys::fail(d::EFAULT_);
+      }
       return Sys::ok();
     }
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
@@ -308,10 +398,19 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
-  const char* nm = reinterpret_cast<const char*>(a[0]);
-  const Entry* e = by_name(nm, a[1]);
+  // The name is length-based (a[1] bytes), not necessarily NUL-terminated.
+  size_t nl = a[1];
+  char nm_buf[512] = {};
+  if (nl > 0) {
+    if (!a[0]) return Sys::fail(d::EFAULT_);
+    size_t clen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+    if (!guestmem::copyin(nm_buf, a[0], clen)) return Sys::fail(d::EFAULT_);
+  }
+  const char* nm = nm_buf;
+  size_t mlen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+  const Entry* e = (nl <= sizeof nm_buf) ? by_name(nm, mlen) : nullptr;
   if (!e) {
-    Dyn* dv = dyn_find(nm, a[1]);
+    Dyn* dv = dyn_find(nm, mlen);
     if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it
       if (!dv && g_ndyn < 64) {
         dv = &g_dyn[g_ndyn++];
@@ -320,14 +419,14 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
       }
       if (dv) {
         dv->len = static_cast<uint32_t>(a[5] < sizeof dv->val ? a[5] : sizeof dv->val);
-        memcpy(dv->val, reinterpret_cast<void*>(a[4]), dv->len);
+        if (dv->len && !guestmem::copyin(dv->val, a[4], dv->len)) return Sys::fail(d::EFAULT_);
         dv->set = true;
       }
-      ILOG(kMissing, "sysctlbyname %.*s set (kept)", static_cast<int>(a[1]), nm);
+      ILOG(kMissing, "sysctlbyname %.*s set (kept)", static_cast<int>(mlen), nm);
       return Sys::ok();
     }
     if (dv && dv->set) return dyn_read(*dv, a[2], a[3]);
-    ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
+    ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(mlen), nm);
     return Sys::fail(d::ENOENT_);
   }
   if (a[4]) return Sys::ok();

@@ -17,6 +17,7 @@
 
 #include "commpage.h"
 #include "gpu.h"
+#include "guestmem.h"
 #include "lock.h"
 #include "log.h"
 #include "memobj.h"
@@ -49,7 +50,28 @@ struct Desc {
   uint8_t* rights;
   uint64_t guard_ctx;
   uint16_t guard_flags;
+  // True when data is a page-run arena block (large OOL, #9) whose run may be
+  // duplicated into the receiver's address range instead of copied.
+  bool by_ref;
 };
+
+// OOL at or above this size travels by reference (the arena run is duplicated
+// into the receiver) instead of being copied twice. Below it, copying is
+// cheaper than the mapping setup. One guest page (16 KiB) would also do; 4 KiB
+// (one host page) is the smallest run that can be shared page by page.
+constexpr uint64_t kOolRefThreshold = 4096;
+
+// Caps on what a guest may ask a single Mach message to carry (#18). A
+// message that breaks one is not a message, it is a lie: the sender gets
+// MACH_SEND_INVALID_DATA and the iOS keeps running. The numbers are the
+// plan's starting point, generous on purpose — a photo, a video frame, an
+// XPC payload all fit several times over — and the real maxima get measured
+// at the first boot, before the caps are tightened. The inline cap also
+// bounds the kernel buffer mach_msg copyins the message into.
+constexpr uint32_t kMaxMsgSize = 16u << 20;      // 16 MiB, header + descriptors + inline body
+constexpr uint32_t kMaxOolPerDesc = 16u << 20;   // 16 MiB of OOL data in one descriptor
+constexpr uint64_t kMaxOolPerMsg = 64ull << 20;  // 64 MiB of OOL data in one message
+constexpr uint32_t kMaxOolPorts = 1024;          // port names in one OOL-ports descriptor
 
 struct Msg {
   Msg* next;
@@ -811,9 +833,20 @@ struct DeallocList {
   }
 };
 
+// Copies a Mach message out of a kernel buffer into the shared arena (#18).
+// `buf` is a kernel buffer, never a guest address: mach_msg copyins the guest
+// message first (validating the buffer and the size), and kernel_send passes
+// its own reply buffer. So the header, the descriptor count and every
+// descriptor below are read from kernel memory, bounded by `size`, and
+// cannot fault. What still points into the guest is the OOL payload (the
+// `addr`/`sz` of a type-1/3 descriptor and the port-name array of a type-2
+// descriptor): those are copied with guestmem::copyin, which range-checks
+// and faults safe, so a bad address is MACH_SEND_INVALID_DATA, never a
+// read of host memory and never a dead iOS.
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Msg** out, DeallocList* deallocs = nullptr) {
-  Msg* m = shm::make<Msg>();
+  Msg* m = static_cast<Msg*>(shm::try_alloc(sizeof(Msg)));
+  if (!m) return MACH_SEND_NO_BUFFER;
   m->bits = bits & 0x80000000u;
   m->id = id;
   m->sender_pid = g->tasks[g_task].pid;
@@ -824,91 +857,155 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     shm::free(m);
     return MACH_SEND_INVALID_RIGHT;
   }
-  if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
-  const uint8_t* p = buf + 24;
-  const uint8_t* end = buf + size;
+  if (local && m->reply_port == R_NONE) m->reply_port = result_type(local_disp);
+  // Offsets from buf, in 64-bit arithmetic, so the bounds check cannot wrap
+  // (off + needed is a small number, never near the top of the address
+  // space). Every read below is preceded by a need() check for the bytes
+  // it touches — the old code read p[11] before any check, so a message
+  // whose count lied walked past the end of the buffer.
+  auto need = [&](uint32_t off, uint32_t n) {
+    return static_cast<uint64_t>(off) + n <= size;
+  };
+  // Frees what the descriptor at index `upto` already allocated, drops the
+  // descriptors before it, and returns the error. The caller returns the
+  // code; the message is gone.
+  auto fail = [&](uint32_t upto, uint64_t code) -> uint64_t {
+    Desc& d = m->descs[upto];
+    shm::free(d.data);
+    d.data = nullptr;
+    shm::free(d.ports);
+    d.ports = nullptr;
+    shm::free(d.rights);
+    d.rights = nullptr;
+    m->ndesc = upto;
+    destroy_msg(m);
+    return code;
+  };
+  uint32_t off = 24;  // past the header
   if (bits & 0x80000000u) {
+    if (!need(off, 4)) {
+      shm::free(m);
+      return MACH_SEND_INVALID_DATA;
+    }
     uint32_t count;
-    memcpy(&count, p, 4);
-    p += 4;
+    memcpy(&count, buf + off, 4);
+    off += 4;
     if (count > 1024) {
       destroy_msg(m);
       return MACH_SEND_INVALID_DATA;
     }
-    m->descs = shm::make<Desc>(count ? count : 1);
+    m->descs = static_cast<Desc*>(shm::try_alloc(sizeof(Desc) * (count ? count : 1)));
+    if (!m->descs) {
+      destroy_msg(m);
+      return MACH_SEND_NO_BUFFER;
+    }
+    uint64_t ool_total = 0;
     for (uint32_t i = 0; i < count; ++i) {
       Desc& d = m->descs[i];
-      d.type = p[11];
+      // The type byte sits at offset 11, so 12 bytes are enough to read it
+      // (and the disposition at 10 and the name/address low word).
+      if (!need(off, 12)) return fail(i, MACH_SEND_INVALID_DATA);
+      d.type = buf[off + 11];
       if (d.type == 0) {
         uint32_t name;
-        memcpy(&name, p, 4);
-        if (!copyin(name, p[10], &d.port, &d.right)) {
-          m->ndesc = i;
-          destroy_msg(m);
-          return MACH_SEND_INVALID_RIGHT;
+        memcpy(&name, buf + off, 4);
+        if (!copyin(name, buf[off + 10], &d.port, &d.right)) {
+          return fail(i, MACH_SEND_INVALID_RIGHT);
         }
-        if (d.right == R_NONE) d.right = result_type(p[10]);
-        p += 12;
+        if (d.right == R_NONE) d.right = result_type(buf[off + 10]);
+        off += 12;
       } else if (d.type == 4) {
+        if (!need(off, 16)) return fail(i, MACH_SEND_INVALID_DATA);
         uint32_t name;
-        memcpy(&d.guard_ctx, p, 8);
-        memcpy(&d.guard_flags, p + 8, 2);
-        memcpy(&name, p + 12, 4);
-        copyin(name, p[10], &d.port, &d.right);
-        if (d.right == R_NONE) d.right = result_type(p[10]);
-        p += 16;
+        memcpy(&d.guard_ctx, buf + off, 8);
+        memcpy(&d.guard_flags, buf + off + 8, 2);
+        memcpy(&name, buf + off + 12, 4);
+        copyin(name, buf[off + 10], &d.port, &d.right);
+        if (d.right == R_NONE) d.right = result_type(buf[off + 10]);
+        off += 16;
       } else if (d.type == 1 || d.type == 3) {
+        if (!need(off, 16)) return fail(i, MACH_SEND_INVALID_DATA);
         uint64_t addr;
         uint32_t sz;
-        memcpy(&addr, p, 8);
-        memcpy(&sz, p + 12, 4);
-        d.dealloc = p[8];
-        d.copy = p[9];
+        memcpy(&addr, buf + off, 8);
+        memcpy(&sz, buf + off + 12, 4);
+        d.dealloc = buf[off + 8];
+        d.copy = buf[off + 9];
         d.size = sz;
+        d.by_ref = false;
+        if (sz > kMaxOolPerDesc || ool_total + sz > kMaxOolPerMsg) {
+          return fail(i, MACH_SEND_INVALID_DATA);
+        }
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc(sz));
-          memcpy(d.data, reinterpret_cast<void*>(addr), sz);
+          // Large OOL goes into a page-run arena block so the run can be
+          // duplicated into the receiver instead of copied again (#9). The
+          // send-side copy into shared memory is unavoidable: the sender's
+          // guest pages are private to its process, and only the arena is
+          // shared. Small OOL stays a plain arena copy.
+          if (sz >= kOolRefThreshold) {
+            d.data = static_cast<uint8_t*>(shm::try_alloc_page_run(sz));
+            d.by_ref = true;
+          } else {
+            d.data = static_cast<uint8_t*>(shm::try_alloc(sz));
+          }
+          if (!d.data) return fail(i, MACH_SEND_NO_BUFFER);
+          // The payload lives in the guest: range-check it and copy it
+          // guarded. A bad address is INVALID_DATA, not a read of host
+          // memory (the old code did a bare memcpy from `addr`).
+          if (!guestmem::copyin(d.data, addr, sz)) return fail(i, MACH_SEND_INVALID_DATA);
+          ool_total += sz;
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
             else vm::deallocate(addr, sz);
           }
         }
-        p += 16;
+        off += 16;
       } else if (d.type == 2) {
+        if (!need(off, 16)) return fail(i, MACH_SEND_INVALID_DATA);
         uint64_t addr;
         uint32_t cnt;
-        memcpy(&addr, p, 8);
-        memcpy(&cnt, p + 12, 4);
-        d.dealloc = p[8];
+        memcpy(&addr, buf + off, 8);
+        memcpy(&cnt, buf + off + 12, 4);
+        if (cnt > kMaxOolPorts) return fail(i, MACH_SEND_INVALID_DATA);
+        d.dealloc = buf[off + 8];
         d.count = cnt;
-        d.ports = shm::make<uint32_t>(cnt ? cnt : 1);
-        d.rights = shm::make<uint8_t>(cnt ? cnt : 1);
-        const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
-        for (uint32_t k = 0; k < cnt; ++k) {
-          copyin(nm[k], p[10], &d.ports[k], &d.rights[k]);
-          if (d.rights[k] == R_NONE) d.rights[k] = result_type(p[10]);
+        d.ports = static_cast<uint32_t*>(shm::try_alloc(sizeof(uint32_t) * (cnt ? cnt : 1)));
+        d.rights = static_cast<uint8_t*>(shm::try_alloc(cnt ? cnt : 1));
+        if (!d.ports || !d.rights) return fail(i, MACH_SEND_NO_BUFFER);
+        // The port names live in the guest: copy the array in as one block
+        // (range-checked, guarded) instead of reading nm[k] straight from
+        // the guest address, as the old code did.
+        if (cnt) {
+          std::vector<uint32_t> names(cnt);
+          if (!guestmem::copyin(names.data(), addr, cnt * 4ull)) {
+            return fail(i, MACH_SEND_INVALID_DATA);
+          }
+          for (uint32_t k = 0; k < cnt; ++k) {
+            copyin(names[k], buf[off + 10], &d.ports[k], &d.rights[k]);
+            if (d.rights[k] == R_NONE) d.rights[k] = result_type(buf[off + 10]);
+          }
         }
         if (d.dealloc && cnt) {
           if (deallocs) deallocs->add(addr, cnt * 4ull);
           else vm::deallocate(addr, cnt * 4ull);
         }
-        p += 16;
+        off += 16;
       } else {
-        m->ndesc = i;
-        destroy_msg(m);
-        return MACH_SEND_INVALID_DATA;
+        return fail(i, MACH_SEND_INVALID_DATA);
       }
       m->ndesc = i + 1;
     }
   }
-  if (p > end) {
-    destroy_msg(m);
-    return MACH_SEND_INVALID_DATA;
-  }
-  m->body_len = static_cast<uint32_t>(end - p);
+  // Everything left after the descriptors is the inline body. off can never
+  // pass size: every advance above was guarded by need().
+  m->body_len = size - off;
   if (m->body_len) {
-    m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
-    memcpy(m->body, p, m->body_len);
+    m->body = static_cast<uint8_t*>(shm::try_alloc(m->body_len));
+    if (!m->body) {
+      destroy_msg(m);
+      return MACH_SEND_NO_BUFFER;
+    }
+    memcpy(m->body, buf + off, m->body_len);
   }
   *out = m;
   return MACH_MSG_SUCCESS;
@@ -966,6 +1063,37 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
 
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
+
+// Maps a by-reference OOL buffer (a page-run arena block, #9) into the
+// receiver's guest range by duplicating the arena run (zero copy on receive)
+// and returns the guest address of the OOL data. False on any failure; the
+// caller falls back to map_anon + memcpy. The guest-visible address is the
+// run start plus the Block header, so it is not page-aligned (unlike XNU);
+// the data itself is correct and vm_deallocate rounds to pages.
+bool try_copyout_ool_ref(Desc* d, uint64_t* out_addr) {
+  void* base = shm::block_base(d->data);
+  uint64_t run_len = shm::block_size(d->data);
+  if (!base || !run_len) return false;
+  uint64_t off = static_cast<uint8_t*>(d->data) - static_cast<uint8_t*>(base);
+  uint64_t guest_len = vm::round_up(run_len);
+  uint64_t guest = vm::allocate(guest_len, vm::kAllocHint, vm::kPage);
+  if (!guest) return false;
+  if (!vm::share_at(reinterpret_cast<uint64_t>(base), run_len, guest)) {
+    vm::deallocate(guest, guest_len);
+    return false;
+  }
+  shm::retain(d->data);
+  if (!vm::note_arena_mapping(guest, run_len, d->data)) {
+    // Registry full: undo (no entry was added, so the deallocate only unmaps;
+    // drop the retain we just took).
+    vm::deallocate(guest, guest_len);
+    shm::free(d->data);
+    return false;
+  }
+  *out_addr = guest + off;
+  return true;
+}
+
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
@@ -993,8 +1121,12 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
       } else if (d.type == 1 || d.type == 3) {
         uint64_t addr = 0;
         if (d.size) {
-          vm::map_anon(&addr, d.size, 0, 1, 3);
-          memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
+          if (d.by_ref && try_copyout_ool_ref(&d, &addr)) {
+            // By reference: the receiver reads the arena run directly.
+          } else {
+            vm::map_anon(&addr, d.size, 0, 1, 3);
+            memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
+          }
         }
         uint32_t sz = static_cast<uint32_t>(d.size);
         memcpy(raw, &addr, 8);
@@ -1904,7 +2036,22 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
-    uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
+    // The send buffer is a guest address: validate it and copy the message
+    // into a kernel buffer before anything reads it (#18). A buffer too
+    // small for a header, too big to be a message, or outside the guest
+    // range is INVALID_DATA — the old code cast a.buf straight to a pointer
+    // and read it, so a bad buffer killed the ikernel before copyin_msg
+    // ever ran. The copy is guarded, so a page that is inside the range
+    // but unmapped is INVALID_DATA too, not a crash.
+    if (a.send_size < 24 || a.send_size > kMaxMsgSize ||
+        !vm::range_in_guest(a.buf, a.send_size)) {
+      return MACH_SEND_INVALID_DATA;
+    }
+    std::vector<uint8_t> kbuf(a.send_size);
+    if (!guestmem::copyin(kbuf.data(), a.buf, a.send_size)) {
+      return MACH_SEND_INVALID_DATA;
+    }
+    const uint8_t* buf = kbuf.data();
     uint32_t remote_disp = a.bits & 0x1F;
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;

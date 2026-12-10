@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -20,10 +21,14 @@
 #include <cstring>
 #include <ctime>
 #include <utility>
+#include <vector>
 
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
+#include "fsync_coalesce.h"
+#include "guestmem.h"
+#include "guestio.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -53,9 +58,7 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
-template <typename T>
-T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
+using namespace idroid::guestio;  // guest_read/guest_write/guest_path (#17)
 
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
@@ -123,8 +126,8 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 
 // Resolves (dirfd, path) to a host path.
 int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
-  const char* gpth = gstr(p);
-  if (!gpth) return d::EFAULT_;
+  char gpth[path::kMax];
+  if (!guest_path(p, gpth)) return d::EFAULT_;
   if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
     return path::resolve(gpth, follow, host_out);
   char base[path::kMax];
@@ -166,16 +169,19 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
   bool raw;
   uint32_t rdev;
+  d::stat64_ gs{};
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
-    d::stat_from_linux(st, gp<d::stat64_>(out));
+    d::stat_from_linux(st, &gs);
+    if (!guestmem::copyout(out, &gs, sizeof gs)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
   d::apply_guest_mode(st, host_path, -1, follow);
-  d::stat_from_linux(st, gp<d::stat64_>(out));
-  gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
-  if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
+  d::stat_from_linux(st, &gs);
+  gs.flags = d::get_guest_flags(host_path, -1, follow);
+  if (int32_t dev = volume_dev(host_path); dev >= 0) gs.dev = dev;
+  if (!guestmem::copyout(out, &gs, sizeof gs)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -270,16 +276,26 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      strncpy(gp<char>(arg), guest, 1024);
+      size_t n = strlen(guest) + 1;
+      if (n > 1024) n = 1024;  // the guest buffer is MAXPATHLEN
+      if (!guestmem::copyout(arg, guest, n)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
     case 45:   // F_RDAHEAD
-    case 51:   // F_FULLFSYNC
-    case 85:   // F_BARRIERFSYNC
     case 101:  // F_SPECULATIVE_READ
       return Sys::ok();
+    case 51:   // F_FULLFSYNC
+    case 85: { // F_BARRIERFSYNC
+      // Real flush (#14), like B_fsync: on Linux fdatasync already drains
+      // the drive cache, so there is no device-wide drain to emulate — the
+      // macOS price of F_FULLFSYNC comes from APFS, not from a durability
+      // requirement. The error is returned to the guest, not swallowed.
+      int e = fsync_coalesce::fsync_fd(fd, fsync_coalesce::g_fsync_coalescer);
+      fsync_coalesce::count_fsync(e == 0);
+      return e == 0 ? Sys::ok() : Sys::fail(d::err(e));
+    }
     case 59:   // F_ADDSIGS
     case 61:   // F_ADDFILESIGS
     case 97:   // F_ADDFILESIGS_RETURN (dyld: code signature registered; nothing to check)
@@ -289,7 +305,8 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 97 && arg) {
         // fsignatures_t.fs_file_start <- end of the signed range: say the whole file
         struct stat st;
-        if (fstat(fd, &st) == 0) memcpy(gp<uint8_t>(arg), &st.st_size, 8);
+        if (fstat(fd, &st) == 0 && !guestmem::copyout(arg, &st.st_size, 8))
+          return Sys::fail(d::EFAULT_);
       }
       return Sys::ok();
     case 7: case 8: case 9:      // F_GETLK, F_SETLK, F_SETLKW
@@ -297,8 +314,7 @@ Sys do_fcntl(const uint64_t* a) {
     case 90: case 91: case 92: { // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK
       // Darwin's struct flock: start, len, pid, type (1 read, 2 unlock, 3 write), whence.
       struct DFlock { int64_t start, len; int32_t pid; int16_t type, whence; } df;
-      if (!vm::range_in_guest(arg, sizeof df)) return Sys::fail(d::EFAULT_);
-      memcpy(&df, gp<uint8_t>(arg), sizeof df);
+      if (!guestmem::copyin(&df, arg, sizeof df)) return Sys::fail(d::EFAULT_);
       bool ofd = cmd >= 90;
       struct flock64 lf {};
       lf.l_type = df.type == 1 ? F_RDLCK : df.type == 3 ? F_WRLCK : F_UNLCK;
@@ -313,8 +329,7 @@ Sys do_fcntl(const uint64_t* a) {
         // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
         // try, and try again every 5 ms until the time is up.
         struct { int64_t sec, nsec; } to;
-        if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
-        memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
+        if (!guestmem::copyin(&to, arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
         int64_t left_ms = to.sec * 1000 + to.nsec / 1000000;
         lcmd = cmd == 10 ? F_SETLK64 : F_OFD_SETLK;
         for (;;) {
@@ -332,7 +347,7 @@ Sys do_fcntl(const uint64_t* a) {
         df.start = lf.l_start;
         df.len = lf.l_len;
         df.pid = lf.l_pid;
-        memcpy(gp<uint8_t>(arg), &df, sizeof df);
+        if (!guestmem::copyout(arg, &df, sizeof df)) return Sys::fail(d::EFAULT_);
       }
       return Sys::ok();
     }
@@ -355,7 +370,6 @@ Sys do_fcntl(const uint64_t* a) {
 
 Sys do_getdirentries64(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
-  uint8_t* out = gp<uint8_t>(a[1]);
   size_t cap = a[2];
   char buf[8192];
   size_t used = 0;
@@ -375,7 +389,9 @@ Sys do_getdirentries64(const uint64_t* a) {
         full = true;
         break;
       }
-      uint8_t* r = out + used;
+      // Build the record in a kernel buffer and copy it out: the padding
+      // is zeroed (the old code left whatever was in the guest buffer).
+      uint8_t r[280] = {};
       uint64_t ino = e->d_ino, seek = static_cast<uint64_t>(e->d_off);
       uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
       memcpy(r, &ino, 8);
@@ -384,6 +400,7 @@ Sys do_getdirentries64(const uint64_t* a) {
       memcpy(r + 18, &nl, 2);
       r[20] = e->d_type;
       memcpy(r + 21, e->d_name, namlen + 1);
+      if (!guestmem::copyout(a[1] + used, r, rec)) return Sys::fail(d::EFAULT_);
       used += rec;
       pos = e->d_off;
       i += e->d_reclen;
@@ -395,7 +412,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   }
   if (a[3]) {
     int64_t p = lseek(fd, 0, SEEK_CUR);
-    memcpy(gp<uint8_t>(a[3]), &p, 8);
+    if (!guestmem::copyout(a[3], &p, 8)) return Sys::fail(d::EFAULT_);
   }
   return Sys::ok(used);
 }
@@ -418,18 +435,25 @@ Sys ulock_result(uint32_t op, int err, uint64_t value = 0) {
 // waiter sleeps on U (a shared futex: process-shared condvars live in shared memory)
 // for the value it saw, so a signal that came first is never lost, and returns EINTR:
 // libpthread treats that as a wakeup and settles S itself (one waiter fewer).
-uint32_t* cv_useq(uint64_t cv) {
+// The address of the condvar's U sequence word, for the host futex, or 0
+// when the condvar is not a readable guest address (#17). The address is
+// only ever handed to the host futex, which reads it with get_user and
+// returns EFAULT on a bad address instead of faulting.
+uint64_t cv_useq_addr(uint64_t cv, bool* ok) {
   uint32_t bits;
-  memcpy(&bits, reinterpret_cast<void*>(cv + 12), 4);
+  if (!guestmem::copyin(&bits, cv + 12, 4)) { *ok = false; return 0; }
   bool misalign = (bits >> 29) & 1;
-  return reinterpret_cast<uint32_t*>(cv + (misalign ? 24 : 32));
+  *ok = true;
+  return cv + (misalign ? 24 : 32);
 }
 
 Sys psynch_mutexdrop(uint64_t m);
 
 Sys psynch_cvwait(const uint64_t* a) {
   // (cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec)
-  uint32_t* u = cv_useq(a[0]);
+  bool ok;
+  uint64_t u = cv_useq_addr(a[0], &ok);
+  if (!ok) return Sys::fail(d::EFAULT_);
   uint32_t seen = static_cast<uint32_t>(a[2]);
   int64_t sec = static_cast<int64_t>(a[6]);
   int32_t nsec = static_cast<int32_t>(a[7]);
@@ -443,7 +467,10 @@ Sys psynch_cvwait(const uint64_t* a) {
 }
 
 Sys psynch_cvwake(uint64_t cv, bool all) {
-  syscall(SYS_futex, cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
+  bool ok;
+  uint64_t u = cv_useq_addr(cv, &ok);
+  if (!ok) return Sys::fail(d::EFAULT_);
+  syscall(SYS_futex, u, FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
   return Sys::ok(0);
 }
 
@@ -832,10 +859,9 @@ int ulock_waiter_leave(uint64_t addr) {
 Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
-  if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
   if (ulock_64(type)) {
     uint64_t cur;
-    memcpy(&cur, gp<uint8_t>(addr), 8);
+    if (!guestmem::copyin(&cur, addr, 8)) return ulock_result(op, d::EFAULT_);
     if (cur != value) return ulock_result(op, 0);
   }
   struct timespec ts, *tp = nullptr;
@@ -879,65 +905,61 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
-    case B_read: case B_read_nocancel: {
-      ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
-      return host(r);
-    }
+    case B_read: case B_read_nocancel:
+      return host(guest_read(static_cast<int>(a[0]), a[1], a[2]));
     case B_write: case B_write_nocancel: {
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
-        memcpy(t, gp<char>(a[1]), m);
-        for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
-        t[m] = 0;
-        logf("  write fd %d: %s", static_cast<int>(a[0]), t);
-      }
-      long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
-      if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
-        // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
-        logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
-             static_cast<int>(a[2] > 900 ? 900 : a[2]), gp<char>(a[1]));
-      }
-      return host(r);
-    }
-    case B_pread: case B_pread_nocancel: {
-      ssize_t r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
-        r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
-      return host(r);
-    }
-    case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
-    // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
-    case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
-    case B_readv: case B_readv_nocancel: {
-      auto* iov = gp<iovec>(a[1]);
-      int cnt = static_cast<int>(a[2]);
-      ssize_t r = readv(static_cast<int>(a[0]), iov, cnt);
-      if (r < 0 && errno == EFAULT && cnt > 0 && cnt <= 1024) {
-        bool hit = false;
-        for (int i = 0; i < cnt; ++i)
-          hit |= memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len);
-        if (hit) r = readv(static_cast<int>(a[0]), iov, cnt);
-      }
-      return host(r);
-    }
-    case B_writev: case B_writev_nocancel: {
-      if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
-        const iovec* v = gp<iovec>(a[1]);
-        for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
-          char t[600];
-          size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
-          memcpy(t, v[k].iov_base, m);
+        if (guestmem::copyin(t, a[1], m)) {
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
-          logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
+          logf("  write fd %d: %s", static_cast<int>(a[0]), t);
         }
       }
-      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
+      long r = guest_write(static_cast<int>(a[0]), a[1], a[2]);
+      if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
+        // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
+        char t[901];
+        size_t m = a[2] > 900 ? 900 : a[2];
+        if (guestmem::copyin(t, a[1], m)) {
+          t[m] = 0;
+          logf("[pid %d fd %d] %.*s", proc::self_pid(), static_cast<int>(a[0]),
+               static_cast<int>(m), t);
+        } else {
+          logf("[pid %d fd %d] <unreadable>", proc::self_pid(), static_cast<int>(a[0]));
+        }
+      }
+      return host(r);
+    }
+    case B_pread: case B_pread_nocancel:
+      return host(guest_pread(static_cast<int>(a[0]), a[1], a[2], static_cast<off_t>(a[3])));
+    case B_pwrite: case B_pwrite_nocancel:
+      return host(guest_pwrite(static_cast<int>(a[0]), a[1], a[2], static_cast<off_t>(a[3])));
+    // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
+    case B_guarded_write_np: return host(guest_write(static_cast<int>(a[0]), a[2], a[3]));
+    case B_guarded_pwrite_np: return host(guest_pwrite(static_cast<int>(a[0]), a[2], a[3], static_cast<off_t>(a[4])));
+    case B_guarded_writev_np: return host(guest_writev(static_cast<int>(a[0]), a[2], static_cast<int>(a[3])));
+    case B_readv: case B_readv_nocancel:
+      return host(guest_readv(static_cast<int>(a[0]), a[1], static_cast<int>(a[2])));
+    case B_writev: case B_writev_nocancel: {
+      if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
+        int cnt = static_cast<int>(a[2]);
+        if (cnt > 0 && cnt <= 1024) {
+          std::vector<iovec> v(static_cast<size_t>(cnt));
+          if (guestmem::copyin(v.data(), a[1], static_cast<size_t>(cnt) * sizeof(iovec))) {
+            for (int k = 0; k < cnt && k < 8; ++k) {
+              char t[600];
+              size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
+              if (!guestmem::copyin(t, reinterpret_cast<uint64_t>(v[k].iov_base), m)) continue;
+              for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
+              t[m] = 0;
+              logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
+            }
+          }
+        }
+      }
+      return host(guest_writev(static_cast<int>(a[0]), a[1], static_cast<int>(a[2])));
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel:
@@ -974,18 +996,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       // (Whether it was opened by its block or its raw name is not kept: raw.)
       uint32_t rdev;
+      d::stat64_ gs{};
       if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
-        d::stat_from_linux(st, gp<d::stat64_>(a[1]));
+        d::stat_from_linux(st, &gs);
+        if (!guestmem::copyout(a[1], &gs, sizeof gs)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       d::apply_guest_mode(st, hp, fd);
-      d::stat_from_linux(st, gp<d::stat64_>(a[1]));
-      gp<d::stat64_>(a[1])->flags = d::get_guest_flags(hp, fd);
+      d::stat_from_linux(st, &gs);
+      gs.flags = d::get_guest_flags(hp, fd);
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
-        if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
+        if (dev >= 0) gs.dev = dev;
       }
+      if (!guestmem::copyout(a[1], &gs, sizeof gs)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
@@ -993,15 +1018,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
+      char gpath[path::kMax];
+      if (!guest_path(a[0], gpath)) return Sys::fail(d::EFAULT_);
+      if (int e = path::resolve(gpath, follow, hp)) return Sys::fail(e);
       Sys r = do_stat(hp, follow, a[1]);
-      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
+      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3] &&
+          !guestmem::guest_zero(a[3], 8)) return Sys::fail(d::EFAULT_);
       return r;
     }
     case B_fstat64_extended: {
       uint64_t args[2] = {a[0], a[1]};
       Sys r = bsd(c, B_fstat64, args);
-      if (!r.err && a[3]) memset(gp<void>(a[3]), 0, 8);
+      if (!r.err && a[3] && !guestmem::guest_zero(a[3], 8)) return Sys::fail(d::EFAULT_);
       return r;
     }
     case B_fstatat64: {
@@ -1012,8 +1040,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+      int e;
+      if (n == B_access) {
+        char gpath[path::kMax];
+        if (!guest_path(a[0], gpath)) return Sys::fail(d::EFAULT_);
+        e = path::resolve(gpath, true, hp);
+      } else {
+        e = at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+      }
       if (e) return Sys::fail(e);
       bool raw;
       uint32_t rdev;
@@ -1024,18 +1058,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
       // flags, pad[2]} then the names; an offset of 0 reuses the previous name. Each
       // result is an errno. The extended rights (delete, append, ...) map onto W_OK.
-      const uint8_t* base = gp<uint8_t>(a[0]);
+      // The descriptor array lives in guest memory: copy the header and
+      // each descriptor in, and each name by copyinstr (bounded by what is
+      // left of the array). A descriptor list this long is not real.
       uint32_t first;
-      memcpy(&first, base, 4);
+      if (!guestmem::copyin(&first, a[0], 4)) return Sys::fail(d::EFAULT_);
       uint32_t count = first / 16;
       if (!count || first > a[1]) return Sys::fail(d::EINVAL_);
+      if (count > 4096) return Sys::fail(d::EINVAL_);
+      char name_buf[path::kMax];
       const char* name = nullptr;
       for (uint32_t i = 0; i < count; ++i) {
         uint32_t off;
         int32_t flags;
-        memcpy(&off, base + i * 16, 4);
-        memcpy(&flags, base + i * 16 + 4, 4);
-        if (off) name = reinterpret_cast<const char*>(base + off);
+        if (!guestmem::copyin(&off, a[0] + i * 16, 4) ||
+            !guestmem::copyin(&flags, a[0] + i * 16 + 4, 4)) return Sys::fail(d::EFAULT_);
+        if (off) {
+          if (off >= a[1]) return Sys::fail(d::EINVAL_);
+          size_t maxlen = a[1] - off < sizeof name_buf ? a[1] - off : sizeof name_buf;
+          if (!guestmem::copyinstr(name_buf, a[0] + off, maxlen)) return Sys::fail(d::EFAULT_);
+          name = name_buf;
+        }
         int32_t res = d::EINVAL_;
         char hp[path::kMax];
         if (name && !(res = path::resolve(name, true, hp))) {
@@ -1045,17 +1088,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
           res = access(hp, mode) == 0 ? 0 : d::err(errno);
         }
-        if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
+        if (a[2] && !guestmem::copyout(a[2] + i * 4, &res, 4)) return Sys::fail(d::EFAULT_);
       }
       return Sys::ok();
     }
     case B_readlink: case B_readlinkat: {
       char hp[path::kMax];
-      int e = n == B_readlink ? path::resolve(gstr(a[0]), false, hp)
-                              : at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
+      int e;
+      uint64_t buf, bufsiz;
+      if (n == B_readlink) {
+        char gpath[path::kMax];
+        if (!guest_path(a[0], gpath)) return Sys::fail(d::EFAULT_);
+        e = path::resolve(gpath, false, hp);
+        buf = a[1]; bufsiz = a[2];
+      } else {
+        e = at_path(static_cast<int64_t>(a[0]), a[1], false, hp);
+        buf = a[2]; bufsiz = a[3];
+      }
       if (e) return Sys::fail(e);
-      return n == B_readlink ? host(readlink(hp, gp<char>(a[1]), a[2]))
-                             : host(readlink(hp, gp<char>(a[2]), a[3]));
+      // readlink into a kernel buffer, then copy out: link targets are at
+      // most PATH_MAX (1024) on Darwin, so 4096 never truncates a real one.
+      char target[4096];
+      size_t cap = bufsiz < sizeof target ? bufsiz : sizeof target;
+      ssize_t len = readlink(hp, target, cap);
+      if (len < 0) return Sys::fail(d::err(errno));
+      if (len > 0 && !guestmem::copyout(buf, target, static_cast<size_t>(len))) return Sys::fail(d::EFAULT_);
+      return Sys::ok(static_cast<uint64_t>(len));
     }
     case B_getdirentries64: return do_getdirentries64(a);
     case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
@@ -1064,29 +1122,39 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (static_cast<uint32_t>(a[1]) == 0x40487413u)
         return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
       if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
-        return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
+        struct winsize ws{};
+        if (ioctl(static_cast<int>(a[0]), 0x5413, &ws) != 0) return Sys::fail(d::err(errno));
+        if (!guestmem::copyout(a[2], &ws, sizeof ws)) return Sys::fail(d::EFAULT_);
+        return Sys::ok();
       }
       switch (static_cast<uint32_t>(a[1])) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
         case 0xc0644e03u:  // CTLIOCGINFO (struct ctl_info: id, name[96]): any name has id 1
-          if (a[2]) { uint32_t id = 1; memcpy(gp<void>(a[2]), &id, 4); }
+          if (a[2]) {
+            uint32_t id = 1;
+            if (!guestmem::copyout(a[2], &id, 4)) return Sys::fail(d::EFAULT_);
+          }
           return Sys::ok();
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
-          memcpy(&on, gp<void>(a[2]), 4);
+          if (!guestmem::copyin(&on, a[2], 4)) return Sys::fail(d::EFAULT_);
           int fl = fcntl(fd, F_GETFL);
           if (fl < 0) return Sys::fail(d::err(errno));
           return host(fcntl(fd, F_SETFL, on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK));
         }
-        case 0x4004667fu:  // FIONREAD
-          return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
+        case 0x4004667fu: {  // FIONREAD
+          int n = 0;
+          if (ioctl(static_cast<int>(a[0]), 0x541B, &n) != 0) return Sys::fail(d::err(errno));
+          if (!guestmem::copyout(a[2], &n, 4)) return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         case 0x20006601u:  // FIOCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
-          if (a[2]) memset(gp<void>(a[2]), 0, 4);
+          if (a[2] && !guestmem::guest_zero(a[2], 4)) return Sys::fail(d::EFAULT_);
           return Sys::ok();
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
@@ -1096,33 +1164,34 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         switch (static_cast<uint32_t>(a[1])) {
           case 0x40046418u:  // DKIOCGETBLOCKSIZE
           case 0x4004644du:  // DKIOCGETPHYSICALBLOCKSIZE
-            memcpy(gp<void>(a[2]), &kBlock, 4);
+            if (!guestmem::copyout(a[2], &kBlock, 4)) return Sys::fail(d::EFAULT_);
             return Sys::ok();
           case 0x40086419u: {  // DKIOCGETBLOCKCOUNT
             uint64_t count = static_cast<uint64_t>(img.st_size) / kBlock;
-            memcpy(gp<void>(a[2]), &count, 8);
+            if (!guestmem::copyout(a[2], &count, 8)) return Sys::fail(d::EFAULT_);
             return Sys::ok();
           }
           case 0x20006416u:  // DKIOCSYNCHRONIZECACHE
             return host(fsync(static_cast<int>(a[0])));
           case 0x4004644cu: {  // DKIOCGETFEATURES: DK_FEATURE_UNMAP
             uint32_t features = 0x10;
-            memcpy(gp<void>(a[2]), &features, 4);
+            if (!guestmem::copyout(a[2], &features, 4)) return Sys::fail(d::EFAULT_);
             return Sys::ok();
           }
           case 0x4004644fu: {  // DKIOCISSOLIDSTATE
             uint32_t yes = 1;
-            memcpy(gp<void>(a[2]), &yes, 4);
+            if (!guestmem::copyout(a[2], &yes, 4)) return Sys::fail(d::EFAULT_);
             return Sys::ok();
           }
           case 0x8010641fu: {  // DKIOCUNMAP(dk_unmap_t: extents*, count): the blocks read as zeros
             uint64_t extents;
             uint32_t count;
-            memcpy(&extents, gp<void>(a[2]), 8);
-            memcpy(&count, gp<uint8_t>(a[2]) + 8, 4);
+            if (!guestmem::copyin(&extents, a[2], 8) ||
+                !guestmem::copyin(&count, a[2] + 8, 4)) return Sys::fail(d::EFAULT_);
+            if (count > 1024) return Sys::fail(d::EINVAL_);  // not a real unmap
             for (uint32_t k = 0; k < count; ++k) {
               uint64_t ext[2];  // offset, length
-              memcpy(ext, gp<uint8_t>(extents) + 16ull * k, 16);
+              if (!guestmem::copyin(ext, extents + 16ull * k, 16)) return Sys::fail(d::EFAULT_);
               if (fallocate(static_cast<int>(a[0]), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                             static_cast<off_t>(ext[0]), static_cast<off_t>(ext[1])) != 0)
                 return Sys::fail(d::err(errno));
@@ -1159,6 +1228,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (hi < lo || !vm::range_in_guest(lo, hi - lo)) return Sys::fail(d::EINVAL_);
       uint64_t pages = (hi - lo) / vm::kPage;
       if (!vm::range_in_guest(a[2], pages)) return Sys::fail(d::EFAULT_);
+      std::vector<uint8_t> vec(static_cast<size_t>(pages));
       long host_page = sysconf(_SC_PAGESIZE);
       uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);  // host pages in a guest page
       for (uint64_t i = 0; i < pages; ++i) {
@@ -1166,8 +1236,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         bool in = false;
         if (per <= sizeof hv && ::mincore(reinterpret_cast<void*>(lo + i * vm::kPage), vm::kPage, hv) == 0)
           for (uint64_t k = 0; k < per; ++k) in |= hv[k] & 1;
-        *gp<uint8_t>(a[2] + i) = in ? 1 : 0;
+        vec[static_cast<size_t>(i)] = in ? 1 : 0;
       }
+      if (pages > 0 && !guestmem::copyout(a[2], vec.data(), vec.size())) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case B_madvise: {
@@ -1180,13 +1251,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memobj::prepare_write(lo, a[1]);
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
         if (plo < phi) {
+          // Drop the whole pages; they fault back as zeros. Verify one
+          // through the copy guard (a direct read would crash on an
+          // unmapped page), then zero the edges the same way.
+          uint8_t v = 0;
           if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
+              !guestmem::copyin(&v, plo, 1) || v != 0) {
+            if (!guestmem::guest_zero(lo, a[1])) return Sys::fail(d::EFAULT_);
+          } else {
+            if (!guestmem::guest_zero(lo, plo - lo)) return Sys::fail(d::EFAULT_);
+            if (!guestmem::guest_zero(phi, hi - phi)) return Sys::fail(d::EFAULT_);
+          }
         } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+          if (!guestmem::guest_zero(lo, a[1])) return Sys::fail(d::EFAULT_);
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
@@ -1201,7 +1278,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_minherit: return Sys::ok();
     case B_mlock: case B_munlock: return Sys::ok();
-    case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
+    case B_msync:
+      // Honor the flag the guest asked for (#15): MS_ASYNC is a no-op on
+      // Linux since 2.6.19, MS_SYNC still pays the flush. The bits differ
+      // between Darwin and Linux, so they are translated, not passed raw.
+      return host(msync(reinterpret_cast<void*>(a[0]), a[1],
+                        d::msync_flags_to_linux(static_cast<int>(a[2]))));
 
     case B_getpid: return Sys::ok(static_cast<uint64_t>(proc::self_pid()));
     case B_getppid: return proc::getppid();
@@ -1217,21 +1299,34 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getegid: return Sys::ok(proc::cred().egid);
     case B_issetugid: return Sys::ok(0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
-    case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
+    case B_getentropy: {
+      // getrandom into the staging buffer, then copy out: a bad guest
+      // buffer is EFAULT, not a crash.
+      uint8_t* buf = staging_buf();
+      size_t done = 0;
+      while (done < a[1]) {
+        size_t want = a[1] - done < kStaging ? a[1] - done : kStaging;
+        ssize_t r = getrandom(buf, want, 0);
+        if (r <= 0) return Sys::fail(d::EIO_);
+        if (!guestmem::copyout(a[0] + done, buf, static_cast<size_t>(r))) return Sys::fail(d::EFAULT_);
+        done += static_cast<size_t>(r);
+      }
+      return Sys::ok();
+    }
     case B_gettimeofday: {
       struct timeval tv;
       gettimeofday(&tv, nullptr);
       if (a[0]) {
         int64_t v[2] = {tv.tv_sec, tv.tv_usec};
-        memcpy(gp<uint8_t>(a[0]), v, 16);
+        if (!guestmem::copyout(a[0], v, 16)) return Sys::fail(d::EFAULT_);
       }
       if (a[2]) {
         uint64_t t;
         asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
         uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
+        if (!guestmem::copyin(&off, vm::kCommpage + 0x88, 8)) return Sys::fail(d::EFAULT_);
         t += off;
-        memcpy(gp<uint8_t>(a[2]), &t, 8);
+        if (!guestmem::copyout(a[2], &t, 8)) return Sys::fail(d::EFAULT_);
       }
       return Sys::ok(0, 0);
     }
@@ -1244,7 +1339,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // the hard limit in an unprivileged process would permanently break them.
       static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
       if (n == B_setrlimit) {
-        memcpy(&rl, gp<uint8_t>(a[1]), 16);
+        if (!guestmem::copyin(&rl, a[1], 16)) return Sys::fail(d::EFAULT_);
         if (r == RLIMIT_NOFILE) {
           g_nofile_cur.store(rl.rlim_cur, std::memory_order_relaxed);
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
@@ -1258,12 +1353,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (cur != ~0ull) {
           rl.rlim_cur = cur;
           rl.rlim_max = g_nofile_max.load(std::memory_order_relaxed);
-          memcpy(gp<uint8_t>(a[1]), &rl, 16);
+          if (!guestmem::copyout(a[1], &rl, 16)) return Sys::fail(d::EFAULT_);
           return Sys::ok();
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
-      memcpy(gp<uint8_t>(a[1]), &rl, 16);
+      if (!guestmem::copyout(a[1], &rl, 16)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case B_sigsuspend: case B_sigsuspend_nocancel: {
@@ -1274,8 +1369,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_sigaction: case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
     case B___sigwait:
       // Guest signal delivery is not there yet; record nothing, succeed.
-      if (n == B_sigaction && a[2]) memset(gp<uint8_t>(a[2]), 0, 16);
-      if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2]) memset(gp<uint8_t>(a[2]), 0, 4);
+      if (n == B_sigaction && a[2] && !guestmem::guest_zero(a[2], 16)) return Sys::fail(d::EFAULT_);
+      if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2] &&
+          !guestmem::guest_zero(a[2], 4)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
@@ -1285,19 +1381,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_shared_region_check_np:
       // -1 (DYLD_VM_END_MWL): dyld is done with map_with_linking_np.
       if (a[0] == ~0ull) return Sys::ok();
-      if (!vm::range_in_guest(a[0], 8)) return Sys::fail(d::EFAULT_);
-      memcpy(gp<uint8_t>(a[0]), &loader::g_cache.base, 8);
+      if (!guestmem::copyout(a[0], &loader::g_cache.base, 8)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     case B_csops: case B_csops_audittoken: return csops(c, a);
     case B___mac_syscall: {
-      const char* policy = gstr(a[0]);
+      char policy_buf[64];
+      const char* policy = nullptr;
+      if (a[0] && guestmem::copyinstr(policy_buf, a[0], sizeof policy_buf)) policy = policy_buf;
       uint32_t call = static_cast<uint32_t>(a[1]);
       if (policy && strcmp(policy, "AMFI") == 0 && call == 90) {
         // amfi_check_dyld_policy_self: allow everything (paths, interposing, printing).
         struct { uint64_t in; uint64_t out_ptr; } args;
-        memcpy(&args, gp<uint8_t>(a[2]), 16);
+        if (!guestmem::copyin(&args, a[2], 16)) return Sys::fail(d::EFAULT_);
         uint64_t out = 0x3FF;
-        if (args.out_ptr) memcpy(gp<uint8_t>(args.out_ptr), &out, 8);
+        if (args.out_ptr && !guestmem::copyout(args.out_ptr, &out, 8)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "AMFI") == 0 && call == 102) {
@@ -1305,9 +1402,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // process satisfies every constraint. The result (0x404 bytes) starts with the code,
         // 0 for a match.
         uint64_t result;
-        memcpy(&result, gp<uint8_t>(a[2]) + 0x30, 8);
-        if (!vm::range_in_guest(result, 4)) return Sys::fail(d::EFAULT_);
-        memset(gp<uint8_t>(result), 0, 4);
+        if (!guestmem::copyin(&result, a[2] + 0x30, 8)) return Sys::fail(d::EFAULT_);
+        if (!guestmem::guest_zero(result, 4)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 4) {
@@ -1315,24 +1411,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // is_audit_token}. Real XNU returns ENOTSUP when the process has no container, and
         // writes the container path + returns 0 when it does.
         uint64_t args[4];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        if (!guestmem::copyin(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         if (args[3] && !vm::range_in_guest(args[2], args[3])) return Sys::fail(d::EFAULT_);
         char cpath[512];
         if (!proc::container_of_pid(static_cast<int32_t>(args[0]), cpath, sizeof cpath))
           return Sys::fail(d::ENOTSUP_);
         size_t need = strlen(cpath) + 1;
         if (args[3] < need) return Sys::fail(d::ENOMEM_);
-        memcpy(gp<char>(args[2]), cpath, need);
+        if (!guestmem::copyout(args[2], cpath, need)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 0x42) {
         // sandbox_set_container_path_for_audit_token: {pid, pidversion, path_ptr}.
         uint64_t args[3];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
-        if (args[2] && vm::range_in_guest(args[2], 1))
-          proc::set_container(static_cast<int32_t>(args[0]), gstr(args[2]));
+        if (!guestmem::copyin(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+        if (args[2]) {
+          char cpath[path::kMax];
+          if (guestmem::copyinstr(cpath, args[2], sizeof cpath))
+            proc::set_container(static_cast<int32_t>(args[0]), cpath);
+        }
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
@@ -1346,22 +1443,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // (the caller presets 0): nonzero for "denied", or, with no operation, for "is
         // sandboxed".
         uint64_t args[3];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
-        if (!vm::range_in_guest(args[0], 8)) return Sys::fail(d::EFAULT_);
+        if (!guestmem::copyin(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         uint64_t result = !args[2] && proc::sandboxed(static_cast<int32_t>(args[1]));
-        memcpy(gp<uint8_t>(args[0]), &result, 8);
+        if (!guestmem::copyout(args[0], &result, 8)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 0x105) {
         // rootless_set_storage_class: {int64_t fd, const char* storage_class}. Writes the
         // com.apple.rootless extended attribute checked by rootless_check_datavault_flag.
         uint64_t args[2];
-        if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
-        memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+        if (!guestmem::copyin(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
         int fd = static_cast<int>(args[0]);
         if (!args[1]) return Sys::fail(d::EINVAL_);
-        const char* sc = gstr(args[1]);
+        char sc[path::kMax];
+        if (!guestmem::copyinstr(sc, args[1], sizeof sc)) return Sys::fail(d::EINVAL_);
         int r = fsetxattr(fd, "user.com.apple.rootless", sc, strlen(sc), 0);
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
         return Sys::ok();
@@ -1377,7 +1472,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       threads::g_reg.wqthread = a[1];
       threads::g_reg.pthread_size = a[2];
       if (a[3] && a[4] >= 56) {
-        uint8_t* data = gp<uint8_t>(a[3]);
+        uint8_t data[56];
+        if (!guestmem::copyin(data, a[3], sizeof data)) return Sys::fail(d::EFAULT_);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
         memcpy(&threads::g_reg.mach_thread_self_offset, data + 32, 4);
         // main_qos: the main thread's QoS as a pthread priority. A thread without one is
@@ -1389,6 +1485,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
         memcpy(data + 48, &policy, 4);
+        if (!guestmem::copyout(a[3], data, sizeof data)) return Sys::fail(d::EFAULT_);
       }
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
@@ -1425,8 +1522,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_gettid: {
       // gettid(uid*, gid*): per-thread credentials; none set
-      if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
-      if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
+      if (a[0]) { int32_t m = -1; if (!guestmem::copyout(a[0], &m, 4)) return Sys::fail(d::EFAULT_); }
+      if (a[1]) { int32_t m = -1; if (!guestmem::copyout(a[1], &m, 4)) return Sys::fail(d::EFAULT_); }
       return Sys::fail(d::ESRCH_);
     }
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
@@ -1446,17 +1543,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_terminate_with_payload: case B_abort_with_payload: {
       // abort_with_payload(reason_namespace, reason_code, payload, size, reason_string, flags)
       uint64_t str = n == B_abort_with_payload ? a[4] : a[5];
+      char reason[256] = {};
+      if (str) guestmem::copyinstr(reason, str, sizeof reason);
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
         ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
-             static_cast<int32_t>(a[0]), str ? gstr(str) : "");
+             static_cast<int32_t>(a[0]), reason);
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }
       logf("ikernel: %s (pid %d %s) namespace %llu code %#llx: %s", bsd_name(n), proc::self_pid(), g_exe_path,
            (unsigned long long)a[n == B_abort_with_payload ? 0 : 1],
-           (unsigned long long)a[n == B_abort_with_payload ? 1 : 2], str ? gstr(str) : "");
+           (unsigned long long)a[n == B_abort_with_payload ? 1 : 2], reason);
       log_guest_frames(c.x()[29]);
       log_crash_messages();
       proc::on_exit(6);
@@ -1465,7 +1564,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fsgetpath: {
       // fsgetpath(buf, size, fsid_t*, objid)
       uint32_t fsid[2];
-      memcpy(fsid, gp<uint8_t>(a[2]), 8);
+      if (!guestmem::copyin(fsid, a[2], 8)) return Sys::fail(d::EFAULT_);
       const char* known = loader::known_path(fsid[0], a[3]);
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
@@ -1476,7 +1575,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       size_t len = strlen(known) + 1;
       if (len > a[1]) return Sys::fail(d::ENOSPC_);
-      memcpy(gp<char>(a[0]), known, len);
+      if (!guestmem::copyout(a[0], known, len)) return Sys::fail(d::EFAULT_);
       return Sys::ok(len);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
@@ -1487,7 +1586,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t len = (req >> 16) & 0x1FFF;
       ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
            static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-      if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
+      if ((req & 0x40000000u) && a[2] && len && !guestmem::guest_zero(a[2], len))
+        return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case B_proc_info: return proc_info(c, a);
