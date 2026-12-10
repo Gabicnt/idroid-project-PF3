@@ -27,7 +27,7 @@ import java.util.Locale;
  */
 final class Setup {
     private static final String PREFS = "setup";
-    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb", STORAGE_ACCEPTED = "storage-accepted";
 
     /**
      * The POCO F3 port (iDroid PF3): this build targets the Snapdragon 870 (Kryo 585,
@@ -50,6 +50,17 @@ final class Setup {
     static final long STORAGE_NEEDED = 50_000_000_000L;
     /** From an IPSW already on the phone: the same, less the download, which is read in place. */
     static final long STORAGE_NEEDED_LOCAL = STORAGE_NEEDED - FirmwareDownload.TOTAL;
+    /**
+     * The least free storage the guide lets the install start with: the whole
+     * firmware download, plus the room the download keeps while writing it
+     * (FirmwareDownload's fetch needs, per member, its size plus 256 MB free).
+     */
+    static final long STORAGE_MINIMUM = FirmwareDownload.TOTAL + (256L << 20);
+    /**
+     * What the install needs free at its peak: the download, still on the device,
+     * plus the root being built beside it (FirmwareInstall writes it in root.new).
+     */
+    static final long STORAGE_INSTALL_PEAK = FirmwareDownload.TOTAL + FirmwareInstall.TOTAL;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics. */
@@ -183,8 +194,46 @@ final class Setup {
     }
 
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
+    static boolean ignoresSpace(Context c) {
+        return new File(Kernel.home(c), "setup-ignore-space").exists();
+    }
+
+    /**
+     * The least free storage the guide lets the install start with, as configured:
+     * a file `setup-storage-minimum` beside the root, with a number of bytes, sets
+     * it (a missing or invalid file leaves STORAGE_MINIMUM).
+     */
+    static long storageFloor(Context c) {
+        try (BufferedReader r = new BufferedReader(new FileReader(new File(Kernel.home(c), "setup-storage-minimum")))) {
+            String line = r.readLine();
+            if (line != null) {
+                long v = Long.parseLong(line.trim());
+                if (v > 0) return v;
+            }
+        } catch (IOException | RuntimeException e) {
+            // missing or invalid: the default floor stands
+        }
+        return STORAGE_MINIMUM;
+    }
+
+    /** Whether the user accepted going on with less than STORAGE_NEEDED free. */
+    static boolean storageAccepted(Context c) {
+        return prefs(c).getBoolean(STORAGE_ACCEPTED, false);
+    }
+
+    static void acceptLowStorage(Context c) {
+        prefs(c).edit().putBoolean(STORAGE_ACCEPTED, true).apply();
+    }
+
+    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. */
+    static boolean storageOk(long free, long floor, boolean hasFirmware, boolean ignoreSpace, boolean accepted) {
+        if (hasFirmware || ignoreSpace) return true;
+        if (free >= STORAGE_NEEDED) return true;
+        return PF3_ADAPTED && accepted && free >= floor;
+    }
+
     static boolean storageOk(Context c) {
-        return storageOk(c, STORAGE_NEEDED);
+        return storageOk(freeStorage(c), storageFloor(c), Kernel.hasFirmware(c), ignoresSpace(c), storageAccepted(c));
     }
 
     /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */
