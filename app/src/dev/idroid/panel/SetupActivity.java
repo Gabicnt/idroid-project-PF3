@@ -223,22 +223,22 @@ public final class SetupActivity extends Activity {
         String free = Setup.bytes(freeBytes);
         long floor = Setup.storageFloor(this);
         boolean storage = Setup.storageOk(this), storageLocal = Setup.storageOkLocal(this);
-        ok &= storageLocal || storage;
+        ok &= storageLocal;
         if (Kernel.hasFirmware(this))
             item(R.string.device_storage, getString(R.string.device_storage_installed, free), GREEN);
-        else if (freeBytes >= Setup.STORAGE_NEEDED)
+        else if (freeBytes >= Setup.storageNeeded(this))
             item(R.string.device_storage, getString(R.string.device_storage_ok, free), GREEN);
         else if (Setup.ignoresSpace(this))
             item(R.string.device_storage, getString(R.string.device_storage_ok, free), GREEN);
         else if (storageLocal)
             item(R.string.device_storage,
-                    getString(R.string.device_storage_local, free, Setup.bytes(Setup.STORAGE_NEEDED)), AMBER);
+                    getString(R.string.device_storage_local, free, Setup.bytes(Setup.storageNeeded(this))), AMBER);
         else if (storage)  // the user accepted the low storage, with room to start
             item(R.string.device_storage,
-                    getString(R.string.device_storage_accepted, free, Setup.bytes(Setup.STORAGE_NEEDED)), AMBER);
+                    getString(R.string.device_storage_accepted, free, Setup.bytes(Setup.storageNeeded(this))), AMBER);
         else if (Setup.PF3_ADAPTED && freeBytes >= floor)
             item(R.string.device_storage, getString(R.string.device_storage_low_pf3, free,
-                    Setup.bytes(Setup.STORAGE_NEEDED), Setup.bytes(floor),
+                    Setup.bytes(Setup.storageNeeded(this)), Setup.bytes(floor),
                     Setup.bytes(Setup.STORAGE_INSTALL_PEAK)), AMBER);
         else if (Setup.PF3_ADAPTED)
             item(R.string.device_storage, getString(R.string.device_storage_low_min, free, Setup.bytes(floor)), RED);
@@ -484,8 +484,7 @@ public final class SetupActivity extends Activity {
             } else {
                 text(body, getString(R.string.device_storage_low, Setup.bytes(freeBytes),
                         Setup.bytes(Setup.PF3_ADAPTED ? Setup.storageFloor(this) : Setup.STORAGE_NEEDED)), 15, RED);
-            }
-            button(body, getString(R.string.retry), v -> render());
+            }            button(body, getString(R.string.retry), v -> render());
         } else {
             boolean started = FirmwareDownload.have(this) > 0;
             button(body, getString(started ? R.string.firmware_resume : R.string.firmware_download), v -> {

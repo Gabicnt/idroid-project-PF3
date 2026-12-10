@@ -193,6 +193,15 @@ final class Setup {
         return new StatFs(Kernel.home(c).getPath()).getAvailableBytes();
     }
 
+    /**
+     * Free storage still needed to download and install the firmware: STORAGE_NEEDED less
+     * what is already in files/firmware/, floored at STORAGE_NEEDED_LOCAL for unpacking.
+     */
+    static long storageNeeded(Context c) {
+        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.TOTAL));
+        return STORAGE_NEEDED - have;
+    }
+
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
     static boolean ignoresSpace(Context c) {
         return new File(Kernel.home(c), "setup-ignore-space").exists();
@@ -225,15 +234,15 @@ final class Setup {
         prefs(c).edit().putBoolean(STORAGE_ACCEPTED, true).apply();
     }
 
-    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. */
-    static boolean storageOk(long free, long floor, boolean hasFirmware, boolean ignoreSpace, boolean accepted) {
+    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. `needed` is the free storage still needed (storageNeeded: STORAGE_NEEDED less what is already downloaded). */
+    static boolean storageOk(long free, long floor, boolean hasFirmware, boolean ignoreSpace, boolean accepted, long needed) {
         if (hasFirmware || ignoreSpace) return true;
-        if (free >= STORAGE_NEEDED) return true;
+        if (free >= needed) return true;
         return PF3_ADAPTED && accepted && free >= floor;
     }
 
     static boolean storageOk(Context c) {
-        return storageOk(freeStorage(c), storageFloor(c), Kernel.hasFirmware(c), ignoresSpace(c), storageAccepted(c));
+        return storageOk(freeStorage(c), storageFloor(c), Kernel.hasFirmware(c), ignoresSpace(c), storageAccepted(c), storageNeeded(c));
     }
 
     /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */
