@@ -27,17 +27,44 @@ import java.util.Locale;
  */
 final class Setup {
     private static final String PREFS = "setup";
-    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb", STORAGE_ACCEPTED = "storage-accepted";
+
+    /**
+     * The POCO F3 port (iDroid PF3): this build targets the Snapdragon 870 (Kryo 585,
+     * ARMv8.2-A) on Linux 4.19.157, where the ISA team emulates the ARMv8.3
+     * instructions the processor lacks and the Kernel team carries the 4.19
+     * fallbacks. Each flag below names the team whose work the relaxed check
+     * relies on; with all of them off, the checks are the upstream ones, and
+     * nothing here is removed silently.
+     */
+    static final boolean PF3_ADAPTED = true;
+    /** ISA team: jscvt/paca/pacg are emulated (rewritten + SIGILL fallback). */
+    static final boolean PF3_ISA_EMULATION = true;
+    /** Kernel team: pidfd via /proc, PAuth prctl skipped. */
+    static final boolean PF3_KERNEL_BACKPORT = true;
 
     /**
      * Free storage the whole installation needs, measured where the firmware goes: the
      * download, the images it holds and the files unpacked from them, at the most at once.
      */
     static final long STORAGE_NEEDED = 50_000_000_000L;
+    /**
+     * The least free storage the guide lets the install start with: the whole
+     * firmware download, plus the room the download keeps while writing it
+     * (FirmwareDownload's fetch needs, per member, its size plus 256 MB free).
+     */
+    static final long STORAGE_MINIMUM = FirmwareDownload.TOTAL + (256L << 20);
+    /**
+     * What the install needs free at its peak: the download, still on the device,
+     * plus the root being built beside it (FirmwareInstall writes it in root.new).
+     */
+    static final long STORAGE_INSTALL_PEAK = FirmwareDownload.TOTAL + FirmwareInstall.TOTAL;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics, RCpc, JSCVT, PAuth. */
     private static final String[] CPU_FEATURES = {"atomics", "lrcpc", "jscvt", "paca", "pacg"};
+    /** Of those, the ones the PF3 port emulates where the processor lacks them (ISA team). */
+    private static final String[] CPU_FEATURES_EMULATED = {"jscvt", "paca", "pacg"};
 
     private Setup() { }
 
@@ -70,11 +97,14 @@ final class Setup {
 
     // ---- the device ----
 
-    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
-    static String missingCpuFeatures() {
-        boolean arm64 = false;
-        for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
-        if (!arm64) return "";
+    /** Whether this is a 64-bit ARM processor (the only one iOS runs on). */
+    private static boolean isArm64() {
+        for (String abi : Build.SUPPORTED_64_BIT_ABIS) if (abi.equals("arm64-v8a")) return true;
+        return false;
+    }
+
+    /** The processor's reported features, or null where /proc/cpuinfo cannot be read. */
+    private static List<String> cpuFeatures() {
         List<String> have = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new FileReader("/proc/cpuinfo"))) {
             for (String line; (line = r.readLine()) != null; ) {
@@ -85,25 +115,82 @@ final class Setup {
         } catch (IOException e) {
             return null;  // not to be told: do not stand in the way
         }
+        return have;
+    }
+
+    private static boolean isEmulated(String feature) {
+        for (String f : CPU_FEATURES_EMULATED) if (f.equals(feature)) return true;
+        return false;
+    }
+
+    /** The missing hard features among `have`; "" where not arm64, null where unreadable. */
+    static String missingCpuFeatures(boolean arm64, List<String> have) {
+        if (!arm64) return "";
+        if (have == null) return null;  // not to be told: do not stand in the way
         StringBuilder missing = new StringBuilder();
-        for (String f : CPU_FEATURES)
+        for (String f : CPU_FEATURES) {
+            if (have.contains(f)) continue;
+            // The PF3 port emulates these (ISA team): their absence is not a block.
+            if (PF3_ADAPTED && PF3_ISA_EMULATION && isEmulated(f)) continue;
+            missing.append(missing.length() > 0 ? ", " : "").append(f);
+        }
+        return missing.length() > 0 ? missing.toString() : null;
+    }
+
+    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
+    static String missingCpuFeatures() {
+        return missingCpuFeatures(isArm64(), cpuFeatures());
+    }
+
+    /**
+     * The emulated features this processor lacks, for the guide to say so: null where
+     * none are missing, where the port's emulation is off, or where they cannot be read.
+     */
+    static String emulatedCpuFeatures(boolean arm64, List<String> have) {
+        if (!PF3_ADAPTED || !PF3_ISA_EMULATION || !arm64 || have == null) return null;
+        StringBuilder missing = new StringBuilder();
+        for (String f : CPU_FEATURES_EMULATED)
             if (!have.contains(f)) missing.append(missing.length() > 0 ? ", " : "").append(f);
         return missing.length() > 0 ? missing.toString() : null;
+    }
+
+    static String emulatedCpuFeatures() {
+        return emulatedCpuFeatures(isArm64(), cpuFeatures());
     }
 
     static String kernelRelease() {
         return Os.uname().release;
     }
 
-    /** Linux 5.13 or later. */
-    static boolean kernelOk() {
-        String[] v = kernelRelease().split("[.-]");
+    /** {major, minor} of a release string, or null where it does not parse. */
+    private static int[] kernelVersion(String release) {
+        String[] v = release.split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && minor >= 13);
+            return new int[] {Integer.parseInt(v[0]), Integer.parseInt(v[1])};
         } catch (RuntimeException e) {
-            return true;
+            return null;
         }
+    }
+
+    /** Linux 5.13 or later; 4.19 or later where the PF3 backport is active. */
+    static boolean kernelOk(String release) {
+        int[] v = kernelVersion(release);
+        if (v == null) return true;
+        // The 5.13 floor is the panel's decision, not the ikernel's need (audit §3):
+        // the backport (Kernel team) carries 4.19 with fallbacks.
+        if (PF3_ADAPTED && PF3_KERNEL_BACKPORT) return v[0] > 4 || (v[0] == 4 && v[1] >= 19);
+        return v[0] > 5 || (v[0] == 5 && v[1] >= 13);
+    }
+
+    static boolean kernelOk() {
+        return kernelOk(kernelRelease());
+    }
+
+    /** True where the kernel passes only because of the PF3 4.19 backport. */
+    static boolean kernelReliesOnBackport() {
+        if (!PF3_ADAPTED || !PF3_KERNEL_BACKPORT || !kernelOk()) return false;
+        int[] v = kernelVersion(kernelRelease());
+        return v != null && (v[0] < 5 || (v[0] == 5 && v[1] < 13));
     }
 
     static long totalMemory(Context c) {
@@ -117,9 +204,46 @@ final class Setup {
     }
 
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
+    static boolean ignoresSpace(Context c) {
+        return new File(Kernel.home(c), "setup-ignore-space").exists();
+    }
+
+    /**
+     * The least free storage the guide lets the install start with, as configured:
+     * a file `setup-storage-minimum` beside the root, with a number of bytes, sets
+     * it (a missing or invalid file leaves STORAGE_MINIMUM).
+     */
+    static long storageFloor(Context c) {
+        try (BufferedReader r = new BufferedReader(new FileReader(new File(Kernel.home(c), "setup-storage-minimum")))) {
+            String line = r.readLine();
+            if (line != null) {
+                long v = Long.parseLong(line.trim());
+                if (v > 0) return v;
+            }
+        } catch (IOException | RuntimeException e) {
+            // missing or invalid: the default floor stands
+        }
+        return STORAGE_MINIMUM;
+    }
+
+    /** Whether the user accepted going on with less than STORAGE_NEEDED free. */
+    static boolean storageAccepted(Context c) {
+        return prefs(c).getBoolean(STORAGE_ACCEPTED, false);
+    }
+
+    static void acceptLowStorage(Context c) {
+        prefs(c).edit().putBoolean(STORAGE_ACCEPTED, true).apply();
+    }
+
+    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. */
+    static boolean storageOk(long free, long floor, boolean hasFirmware, boolean ignoreSpace, boolean accepted) {
+        if (hasFirmware || ignoreSpace) return true;
+        if (free >= STORAGE_NEEDED) return true;
+        return PF3_ADAPTED && accepted && free >= floor;
+    }
+
     static boolean storageOk(Context c) {
-        return Kernel.hasFirmware(c) || freeStorage(c) >= STORAGE_NEEDED
-                || new File(Kernel.home(c), "setup-ignore-space").exists();
+        return storageOk(freeStorage(c), storageFloor(c), Kernel.hasFirmware(c), ignoresSpace(c), storageAccepted(c));
     }
 
     // ---- what would stop iOS ----

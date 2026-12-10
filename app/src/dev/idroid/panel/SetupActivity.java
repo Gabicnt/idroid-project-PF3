@@ -172,20 +172,39 @@ public final class SetupActivity extends Activity {
     private void device() {
         title.setText(R.string.device_title);
         text(body, getText(R.string.device_body), 16, WHITE);
+        if (Setup.PF3_ADAPTED) text(body, getText(R.string.device_pf3_note), 15, GREY);
         boolean ok = true;
 
         String missing = Setup.missingCpuFeatures();
         ok &= missing == null;
-        item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
-                : missing.isEmpty() ? getString(R.string.device_cpu_not64)
-                : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
+        String emulated = Setup.emulatedCpuFeatures();
+        if (missing == null && emulated != null)
+            item(R.string.device_cpu, getString(R.string.device_cpu_ok_emulated, emulated), AMBER);
+        else
+            item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
+                    : missing.isEmpty() ? getString(R.string.device_cpu_not64)
+                    : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
 
         boolean kernel = Setup.kernelOk();
         ok &= kernel;
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
-        item(R.string.device_kernel, getString(kernel ? R.string.device_kernel_ok : R.string.device_kernel_bad, shortRelease),
-                kernel ? GREEN : RED);
+        int kernelColor;
+        String kernelText;
+        if (kernel && Setup.kernelReliesOnBackport()) {
+            kernelColor = AMBER;
+            kernelText = getString(R.string.device_kernel_ok_pf3, shortRelease);
+        } else if (kernel) {
+            kernelColor = GREEN;
+            kernelText = getString(R.string.device_kernel_ok, shortRelease);
+        } else if (Setup.PF3_ADAPTED) {
+            kernelColor = RED;
+            kernelText = getString(R.string.device_kernel_bad_pf3, shortRelease);
+        } else {
+            kernelColor = RED;
+            kernelText = getString(R.string.device_kernel_bad, shortRelease);
+        }
+        item(R.string.device_kernel, kernelText, kernelColor);
 
         long mem = Setup.totalMemory(this);
         double gib = mem / (double) (1L << 30);
@@ -196,18 +215,40 @@ public final class SetupActivity extends Activity {
         item(R.string.device_memory, getString(memOk ? R.string.device_memory_ok : R.string.device_memory_low, memText),
                 memOk ? GREEN : AMBER);
 
+        long freeBytes = Setup.freeStorage(this);
+        String free = Setup.bytes(freeBytes);
+        long floor = Setup.storageFloor(this);
         boolean storage = Setup.storageOk(this);
         ok &= storage;
-        String free = Setup.bytes(Setup.freeStorage(this));
-        item(R.string.device_storage, Kernel.hasFirmware(this) ? getString(R.string.device_storage_installed, free)
-                : storage ? getString(R.string.device_storage_ok, free)
-                : getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED)),
-                storage ? GREEN : RED);
+        if (Kernel.hasFirmware(this))
+            item(R.string.device_storage, getString(R.string.device_storage_installed, free), GREEN);
+        else if (freeBytes >= Setup.STORAGE_NEEDED)
+            item(R.string.device_storage, getString(R.string.device_storage_ok, free), GREEN);
+        else if (Setup.ignoresSpace(this))
+            item(R.string.device_storage, getString(R.string.device_storage_ok, free), GREEN);
+        else if (storage)  // the user accepted the low storage, with room to start
+            item(R.string.device_storage,
+                    getString(R.string.device_storage_accepted, free, Setup.bytes(Setup.STORAGE_NEEDED)), AMBER);
+        else if (Setup.PF3_ADAPTED && freeBytes >= floor)
+            item(R.string.device_storage, getString(R.string.device_storage_low_pf3, free,
+                    Setup.bytes(Setup.STORAGE_NEEDED), Setup.bytes(floor),
+                    Setup.bytes(Setup.STORAGE_INSTALL_PEAK)), AMBER);
+        else if (Setup.PF3_ADAPTED)
+            item(R.string.device_storage, getString(R.string.device_storage_low_min, free, Setup.bytes(floor)), RED);
+        else
+            item(R.string.device_storage,
+                    getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED)), RED);
 
         if (!ok) {
             boolean onlySpace = missing == null && kernel;
             if (onlySpace) button(body, getString(R.string.retry), v -> render());
             else text(body, getString(R.string.device_unsupported), 16, RED);
+            // PF3: where there is room to start, the user may accept the low storage.
+            if (Setup.PF3_ADAPTED && onlySpace && freeBytes >= floor)
+                button(body, getString(R.string.device_storage_accept, free), v -> {
+                    Setup.acceptLowStorage(this);
+                    render();
+                });
         }
         next.setEnabled(ok);
     }
@@ -237,6 +278,8 @@ public final class SetupActivity extends Activity {
         }
         int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
         item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES ? GREEN : AMBER);
+        if (Gpu.turnipBundled(this))
+            text(body, getString(R.string.gpu_turnip), 14, GREY);
     }
 
     private void background() {
@@ -252,22 +295,20 @@ public final class SetupActivity extends Activity {
             case ON: item(R.string.phantom_item, getString(R.string.phantom_on), RED); break;
         }
         if (p == Setup.Phantom.ON) {
-            // Android 14 has a switch for it in Developer options (some 13s too); 12 only ADB.
-            if (Build.VERSION.SDK_INT >= 33) {
-                if (!Setup.developerOptions(this)) {
-                    text(body, getText(R.string.phantom_how_devoptions), 15, WHITE);
-                    button(body, getString(R.string.phantom_open_about), v -> open(Settings.ACTION_DEVICE_INFO_SETTINGS));
-                } else {
-                    text(body, getText(R.string.phantom_how_settings), 15, WHITE);
-                    button(body, getString(R.string.phantom_open_devoptions),
-                            v -> open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
-                }
+            String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
+            boolean xiaomi = maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco");
+            // Android 14 has a switch for it in Developer options; on 13 only some phones
+            // have it, so ADB is the reliable way there; 12 only ADB.
+            if (Build.VERSION.SDK_INT >= 34) {
+                developerOptionsHelp(xiaomi, R.string.phantom_how_settings);
                 text(body, getString(R.string.phantom_how_adb_fallback), 15, GREY);
+            } else if (Build.VERSION.SDK_INT == 33) {
+                text(body, getString(R.string.phantom_how_adb_13), 15, WHITE);
+                developerOptionsHelp(xiaomi, R.string.phantom_how_settings_13);
             } else {
                 text(body, getString(R.string.phantom_how_adb), 15, WHITE);
             }
-            String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
-            if (maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco"))
+            if (xiaomi)
                 text(body, getText(R.string.phantom_adb_xiaomi), 15, AMBER);
             code(Setup.PHANTOM_ADB_COMMANDS);
             LinearLayout row = new LinearLayout(this);
@@ -302,6 +343,18 @@ public final class SetupActivity extends Activity {
                 break;
             }
         next.setEnabled(p != Setup.Phantom.ON);
+    }
+
+    /** The way to Developer options, in this phone's words (Xiaomi puts them elsewhere). */
+    private void developerOptionsHelp(boolean xiaomi, int settingsText) {
+        if (!Setup.developerOptions(this)) {
+            text(body, getText(xiaomi ? R.string.phantom_how_devoptions_xiaomi : R.string.phantom_how_devoptions), 15, WHITE);
+            button(body, getString(R.string.phantom_open_about), v -> open(Settings.ACTION_DEVICE_INFO_SETTINGS));
+        } else {
+            text(body, getText(settingsText), 15, WHITE);
+            button(body, getString(R.string.phantom_open_devoptions),
+                    v -> open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        }
     }
 
     /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
@@ -378,8 +431,19 @@ public final class SetupActivity extends Activity {
         if (running) {
             button(body, getString(R.string.firmware_pause), v -> DownloadService.pause(this));
         } else if (!Setup.storageOk(this)) {
-            text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
-                    Setup.bytes(Setup.STORAGE_NEEDED)), 15, RED);
+            long freeBytes = Setup.freeStorage(this);
+            if (Setup.PF3_ADAPTED && freeBytes >= Setup.storageFloor(this)) {
+                text(body, getString(R.string.device_storage_low_pf3, Setup.bytes(freeBytes),
+                        Setup.bytes(Setup.STORAGE_NEEDED), Setup.bytes(Setup.storageFloor(this)),
+                        Setup.bytes(Setup.STORAGE_INSTALL_PEAK)), 15, AMBER);
+                button(body, getString(R.string.device_storage_accept, Setup.bytes(freeBytes)), v -> {
+                    Setup.acceptLowStorage(this);
+                    render();
+                });
+            } else {
+                text(body, getString(R.string.device_storage_low, Setup.bytes(freeBytes),
+                        Setup.bytes(Setup.PF3_ADAPTED ? Setup.storageFloor(this) : Setup.STORAGE_NEEDED)), 15, RED);
+            }
             button(body, getString(R.string.retry), v -> render());
         } else {
             boolean started = FirmwareDownload.have(this) > 0;

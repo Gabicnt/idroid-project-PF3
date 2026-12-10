@@ -37,7 +37,7 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
-  -landroid -lnativewindow -llog -ldl
+  app/jni/panelshm.c -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
@@ -56,13 +56,18 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
+# The Turnip driver (Mesa) for the Adreno 650, where it is built (team GPU):
+# the driver's .so, packaged as a native library so the app can point the
+# Vulkan loader at it (app/src/.../Gpu.java). Without it the GPU's host
+# uses the system's Vulkan driver.
 # The hook libraries that load the bundled Turnip driver (gpu/README.md: libadrenotools,
 # built by scripts/build-gpu.sh adrenotools from bylaws/libadrenotools): they go in as
-# native libraries beside the driver (the driver block above is the Painel team's; this
-# block only adds the hooks). The host's library loads them by name out of the native
+# native libraries beside the driver. The host's library loads them by name out of the native
 # library directory; without them the bundled driver cannot load and the host runs on
 # the system's driver. Where no driver is staged, nothing is added.
 if ls build/gpu/turnip/*.so >/dev/null 2>&1; then
+  cp build/gpu/turnip/*.so "$O/lib/arm64-v8a/"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libvulkan_*.so)
   for hook in libadrenotools.so libhook_impl.so libmain_hook.so; do
     if [ -f "build/gpu/adrenotools/$hook" ]; then
       cp "build/gpu/adrenotools/$hook" "$O/lib/arm64-v8a/"
@@ -71,6 +76,8 @@ if ls build/gpu/turnip/*.so >/dev/null 2>&1; then
       echo "build-apk.sh: no build/gpu/adrenotools/$hook: the bundled driver cannot load"
     fi
   done
+else
+  echo "build-apk.sh: no build/gpu/turnip: the GPU's host will use the system's Vulkan driver"
 fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).

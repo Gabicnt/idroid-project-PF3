@@ -38,7 +38,8 @@ import java.nio.ByteBuffer;
  * come after the word are that, and when they stop (or after a while, if the Home Screen
  * keeps moving) the Home Screen is there.
  */
-final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
+final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener,
+        PanelShm.Listener {
     /** The panel's shape until the first frame says otherwise (iPhone14,7). */
     private static final float DEFAULT_ASPECT = 1170f / 2532f;
     private static final int MAX_FINGERS = 5;
@@ -71,6 +72,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
     private PanelLink link;
+    private PanelShm shm;  // the memfd reader, where the kernel offers one
 
     private final BootAnimation animation = new BootAnimation();
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
@@ -100,6 +102,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     void setLink(PanelLink link) {
         this.link = link;
+        if (shm == null && PanelShm.LOADED) {
+            // The kernel's shared-memory socket lives beside the guest's root,
+            // <filesDir>/.ikernel-shm/panel.sock (ikernel runs with --root
+            // <filesDir>/root and no --scratch: PROTOCOL.md).
+            java.io.File sock = new java.io.File(
+                    new java.io.File(Kernel.home(getContext()), ".ikernel-shm"), "panel.sock");
+            shm = new PanelShm(this, link, sock.getPath());
+            shm.start();
+        }
+    }
+
+    @Override
+    public void onTorn() {
+        // The shared-memory socket broke: stop reading the memfd and let the
+        // TCP tiles carry the frames; the next TCP connection starts with a
+        // full frame, which repairs any torn tile.
+        if (shm != null) shm.stop();
+        if (link != null) link.dropSharedMemory();
     }
 
     // ---- drawing ----
@@ -274,6 +294,39 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 resized = true;
             }
             frame.copyPixelsFromBuffer(pixels);
+            ++linkFrames;
+        }
+        if (resized) layoutScreen(getWidth(), getHeight());
+        draw();
+    }
+
+    @Override
+    public void onTiles(int width, int height, java.util.List<PanelLink.Tile> tiles) {
+        applyTiles(width, height, tiles);
+    }
+
+    /**
+     * Applies changed tiles over the Bitmap the panel already has (VNC-style):
+     * only where the picture moved, never a copy of the whole frame. A tile is
+     * drawn with the same pixel bytes a full frame carries, so a tile and a
+     * frame of the same picture agree pixel for pixel; a tile for a size the
+     * panel does not have yet starts from a fresh (black) Bitmap of that size.
+     */
+    void applyTiles(int width, int height, java.util.List<PanelLink.Tile> tiles) {
+        boolean resized = false;
+        synchronized (lock) {
+            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                resized = true;
+            }
+            Canvas canvas = new Canvas(frame);
+            for (PanelLink.Tile t : tiles) {
+                Bitmap tile = Bitmap.createBitmap(t.w, t.h, Bitmap.Config.ARGB_8888);
+                t.pixels.rewind();
+                tile.copyPixelsFromBuffer(t.pixels);
+                canvas.drawBitmap(tile, t.x, t.y, null);
+                tile.recycle();
+            }
             ++linkFrames;
         }
         if (resized) layoutScreen(getWidth(), getHeight());
