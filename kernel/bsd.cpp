@@ -991,10 +991,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (a[3] && (a[4] & 2 /*GUARD_DUP*/)) {
         new_flags = FD_CLOEXEC;
       } else if (!a[3]) {
-        new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
+        // #17: the flags word is a guest pointer — copy it in/out through
+        // guestmem, like every other guest access here, instead of the old
+        // gp<>() cast (which the v0.3 rebase removed from this file).
+        int flags_in = 0;
+        if (a[5] && !guestmem::copyin(&flags_in, a[5])) return Sys::fail(d::EFAULT_);
+        new_flags = a[5] ? (flags_in & FD_CLOEXEC) : 0;
       }
       if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
-      if (a[5]) *gp<int>(a[5]) = old_flags;
+      if (a[5] && !guestmem::copyout(a[5], old_flags)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case B_guarded_open_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[3]), static_cast<int>(a[4]));

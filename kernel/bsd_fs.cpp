@@ -106,51 +106,6 @@ namespace d = idroid::darwin;
 // dereferenced the guest pointer directly.
 bool guest_path(uint64_t p, char* out) { return guestmem::copyinstr(out, p, path::kMax); }
 
-// Sends the guest buffer over a socket, copying it in through a fixed
-// kernel buffer. A bad guest pointer is EFAULT (or a short send if some
-// bytes already went out); a buffer over 64 KiB goes out in 64 KiB pieces
-// so the guest cannot make the kernel allocate its whole length. (A single
-// datagram over 64 KiB would have failed with EMSGSIZE on the host; here
-// it goes out as several datagrams — the sockets reachable here are
-// connected pairs and the inert kernel-control socket, so no real datagram
-// traffic is affected.)
-Sys guest_send(int fd, uint64_t buf, uint64_t len, int flags) {
-  uint8_t chunk[65536];
-  uint64_t sent = 0;
-  while (sent < len) {
-    uint64_t n = len - sent < sizeof chunk ? len - sent : sizeof chunk;
-    if (!guestmem::copyin(chunk, buf + sent, static_cast<size_t>(n)))
-      return sent ? Sys::ok(sent) : Sys::fail(d::EFAULT_);
-    ssize_t r = send(fd, chunk, static_cast<size_t>(n), flags);
-    if (r < 0) return sent ? Sys::ok(sent) : Sys::fail(d::err(errno));
-    sent += static_cast<uint64_t>(r);
-    if (static_cast<uint64_t>(r) < n) break;  // socket full: a short send
-  }
-  return Sys::ok(sent);
-}
-
-// Receives into the guest buffer through a kernel buffer: one recv, then
-// the bytes are copied out. A bad guest pointer is EFAULT (the bytes
-// already read are lost, as with a faulting recv). Buffers over 1 MiB are
-// read in one 64 KiB piece — a short read, which recv may always return.
-Sys guest_recv(int fd, uint64_t buf, uint64_t len, int flags) {
-  std::vector<uint8_t> big;
-  uint8_t small[65536];
-  uint8_t* dst;
-  uint64_t want;
-  if (len <= (1ull << 20)) {
-    big.resize(static_cast<size_t>(len));
-    dst = big.data();
-    want = len;
-  } else {
-    dst = small;
-    want = sizeof small;
-  }
-  ssize_t r = recv(fd, dst, static_cast<size_t>(want), flags);
-  if (r < 0) return Sys::fail(d::err(errno));
-  if (r > 0 && !guestmem::copyout(buf, dst, static_cast<size_t>(r))) return Sys::fail(d::EFAULT_);
-  return Sys::ok(static_cast<uint64_t>(r));
-}
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 // ---- mounts ---------------------------------------------------------------------------
