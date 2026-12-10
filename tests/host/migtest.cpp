@@ -107,6 +107,11 @@ bool serve(mig::Kobj, const mig::Request&, mig::ReplySpec&) { return false; }
 namespace gpu {
 void event_port_gone(uint64_t) {}
 }  // namespace gpu
+namespace iosurface {
+// v0.3: ipc.cpp drops the surface when its port dies; the test never opens
+// one, but the symbol must link.
+void port_gone(uint32_t) {}
+}  // namespace iosurface
 // thread_suspend/resume/get_state live in signals.cpp; the test never calls
 // those routines, but mig.cpp references them.
 int thread_suspend_port(uint32_t) { return 46; }

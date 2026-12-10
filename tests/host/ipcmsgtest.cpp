@@ -92,6 +92,11 @@ void event_port_gone(uint64_t) {}
 namespace memobj {
 void port_gone(uint64_t) {}
 }  // namespace memobj
+namespace iosurface {
+// v0.3: ipc.cpp drops the surface when its port dies; the test never opens
+// one, but the symbol must link.
+void port_gone(uint32_t) {}
+}  // namespace iosurface
 // set_ready_hook / mk_timer_arm spawn a watcher thread in the real kernel;
 // the test never arms a hook or a timer, but the symbol must link.
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {

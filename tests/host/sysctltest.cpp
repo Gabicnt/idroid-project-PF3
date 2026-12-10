@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/trap.h"
 #include "guest_setup.h"
 
@@ -21,6 +22,9 @@ namespace idroid::trap {
 // Declared the same way bsd.cpp declares them (no header owns them).
 Sys sysctl(Ctx& c, const uint64_t* a);
 Sys sysctlbyname(Ctx& c, const uint64_t* a);
+// v0.3: sysctl routes net.idroid.resolve4 to bsd_net.cpp; the test never
+// asks for it, but the symbol must link.
+Sys resolve4(const uint64_t*) { return Sys::fail(idroid::darwin::ENOENT_); }
 }  // namespace idroid::trap
 
 using namespace idroid::trap;
