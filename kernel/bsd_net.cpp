@@ -12,12 +12,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 #include "darwin.h"
 #include "gen/trap_names.inc"
+#include "guestmem.h"
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
@@ -31,6 +34,11 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
+// A guest address as a pointer, only to hand to a host syscall (sendto,
+// recvfrom, getsockopt, ...): the host kernel's copy_from/to_user turns a
+// bad guest page into EFAULT instead of faulting this process. Never
+// dereference it here — guest memory the ikernel itself touches goes through
+// guestmem::copyin/copyout (#17).
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
@@ -75,33 +83,41 @@ bool fill_random(uint8_t* dst, size_t n) {
 struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
+  uint8_t darwin_family = 0;  // the length-prefixed family byte the guest sent
 
   sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
 
   int read(uint64_t addr, uint32_t size) {
     if (size < 2) return d::EINVAL_;
     if (!vm::range_in_guest(addr, size)) return d::EFAULT_;
-    auto* src = gp<uint8_t>(addr);
-    int family = src[1] == 2 ? AF_INET : src[1] == 30 ? AF_INET6 : AF_UNSPEC;
+    uint8_t hdr[2];
+    if (!guestmem::copyin(hdr, addr, 2)) return d::EFAULT_;
+    darwin_family = hdr[1];
+    int family = hdr[1] == 2 ? AF_INET : hdr[1] == 30 ? AF_INET6 : AF_UNSPEC;
     if (!family) return d::EAFNOSUPPORT_;
     len = family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
     if (size < len) return d::EINVAL_;
-    memcpy(&storage, src, len);
+    if (!guestmem::copyin(&storage, addr, len)) return d::EFAULT_;
     storage.ss_family = family;
     return 0;
   }
 
-  void write(void* dst, uint32_t* size) {
+  // Writes the address to the guest at dst, with the length at size_addr
+  // (both guest addresses). False (EFAULT) when either copy fails.
+  bool write(uint64_t dst, uint64_t size_addr) {
+    uint32_t size = 0;
+    if (!guestmem::copyin(&size, size_addr, 4)) return false;
     if (storage.ss_family != AF_INET && storage.ss_family != AF_INET6) {
-      *size = 0;
-      return;
+      uint32_t zero = 0;
+      return guestmem::copyout(size_addr, zero);
     }
     uint8_t family = storage.ss_family == AF_INET ? 2 : 30;
     auto* bytes = reinterpret_cast<uint8_t*>(&storage);
     bytes[0] = len;
     bytes[1] = family;
-    memcpy(dst, bytes, std::min(*size, len));
-    *size = len;
+    uint32_t n = std::min(size, len);
+    if (n && !guestmem::copyout(dst, bytes, n)) return false;
+    return guestmem::copyout(size_addr, len);
   }
 };
 
@@ -122,20 +138,28 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     uint32_t control_len, flags;
   };
   if (!vm::range_in_guest(addr, sizeof(Header))) return Sys::fail(d::EFAULT_);
-  auto& h = *gp<Header>(addr);
+  // #17: the header and the iovec array are copied in; the buffers they
+  // point at stay guest addresses handed to the host syscall, whose
+  // copy_from/to_user turns a bad page into EFAULT.
+  Header h;
+  if (!guestmem::copyin(&h, addr, sizeof h)) return Sys::fail(d::EFAULT_);
   if (h.count < 0 || h.count > 1024) return Sys::fail(d::EINVAL_);
+  std::vector<iovec> iov;
   if (h.count > 0) {
     uint64_t iov_addr = reinterpret_cast<uint64_t>(h.iov);
     if (!vm::range_in_guest(iov_addr, static_cast<uint64_t>(h.count) * sizeof(iovec)))
       return Sys::fail(d::EFAULT_);
+    iov.resize(static_cast<size_t>(h.count));
+    if (!guestmem::copyin(iov.data(), iov_addr, static_cast<size_t>(h.count) * sizeof(iovec)))
+      return Sys::fail(d::EFAULT_);
     for (int32_t i = 0; i < h.count; ++i) {
-      uint64_t base = reinterpret_cast<uint64_t>(h.iov[i].iov_base);
-      if (h.iov[i].iov_len && !vm::range_in_guest(base, h.iov[i].iov_len))
+      uint64_t base = reinterpret_cast<uint64_t>(iov[i].iov_base);
+      if (iov[i].iov_len && !vm::range_in_guest(base, iov[i].iov_len))
         return Sys::fail(d::EFAULT_);
     }
   }
   msghdr msg{};
-  msg.msg_iov = h.iov;
+  msg.msg_iov = iov.data();
   msg.msg_iovlen = h.count;
   Address peer;
   if (h.name) {
@@ -156,8 +180,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (r < 0 && errno == EFAULT) {
     bool prepared = false;
     for (int32_t i = 0; i < h.count; ++i) {
-      if (h.iov[i].iov_len &&
-          memobj::prepare_write(reinterpret_cast<uint64_t>(h.iov[i].iov_base), h.iov[i].iov_len))
+      if (iov[i].iov_len &&
+          memobj::prepare_write(reinterpret_cast<uint64_t>(iov[i].iov_base), iov[i].iov_len))
         prepared = true;
     }
     if (prepared) r = recvmsg(fd, &msg, flags);
@@ -165,12 +189,14 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   if (r < 0) return Sys::fail(d::err(errno));
   if (h.name) {
     peer.len = msg.msg_namelen;
-    peer.write(gp<void>(h.name), &h.name_len);
+    if (!peer.write(h.name, addr + offsetof(Header, name_len))) return Sys::fail(d::EFAULT_);
+    h.name_len = peer.len;
   }
   h.control_len = 0;
   h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
             ((msg.msg_flags & MSG_EOR) ? 0x8u : 0u) |
             ((msg.msg_flags & MSG_TRUNC) ? 0x10u : 0u);
+  if (!guestmem::copyout(addr, &h, sizeof h)) return Sys::fail(d::EFAULT_);
   return Sys::ok(r);
 }
 
@@ -231,8 +257,12 @@ Sys listen_socket(int fd, int backlog) {
 
 // (fd, sockaddr* peer, socklen_t* len)
 Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
-  if (dst && (!vm::range_in_guest(len, 4) || !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), 28u))))
-    return Sys::fail(d::EFAULT_);
+  uint32_t len_in = 0;
+  if (dst) {
+    if (!vm::range_in_guest(len, 4)) return Sys::fail(d::EFAULT_);
+    if (!guestmem::copyin(&len_in, len, 4)) return Sys::fail(d::EFAULT_);
+    if (!vm::range_in_guest(dst, std::min(len_in, 28u))) return Sys::fail(d::EFAULT_);
+  }
   Address peer;
   int conn = accept(fd, peer.ptr(), &peer.len);
   if (conn < 0) return Sys::fail(d::err(errno));
@@ -248,7 +278,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
-  if (dst) peer.write(gp<void>(dst), gp<uint32_t>(len));
+  if (dst && !peer.write(dst, len)) return Sys::fail(d::EFAULT_);
   return Sys::ok(static_cast<uint64_t>(conn));
 }
 
@@ -267,9 +297,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
-      uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
+      uint32_t n = 0;
+      if (!guestmem::copyin(&n, a[4], 4)) return Sys::fail(d::EFAULT_);
+      n = std::min(n, 4096u);
       if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
-      if (n) memset(gp<void>(a[3]), 0, n);
+      if (n && !guestmem::guest_zero(a[3], n)) return Sys::fail(d::EFAULT_);
     }
     return Sys::ok();
   }
@@ -277,9 +309,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
-      uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
+      uint32_t n = 0;
+      if (!guestmem::copyin(&n, a[4], 4)) return Sys::fail(d::EFAULT_);
+      n = std::min(n, 4096u);
       if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
-      if (n) memset(gp<void>(a[3]), 0, n);
+      if (n && !guestmem::guest_zero(a[3], n)) return Sys::fail(d::EFAULT_);
     }
     return Sys::ok();
   }
@@ -322,20 +356,22 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (a[4] != sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
       if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
       DarwinTimeval dtv;
-      memcpy(&dtv, gp<void>(a[3]), sizeof dtv);
+      if (!guestmem::copyin(&dtv, a[3], sizeof dtv)) return Sys::fail(d::EFAULT_);
       timeval ltv{dtv.sec, dtv.usec};
       return host(setsockopt(fd, level, opt, &ltv, sizeof ltv));
     }
     if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
-    auto* len = gp<socklen_t>(a[4]);
-    if (*len < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
+    socklen_t len_v = 0;
+    if (!guestmem::copyin(&len_v, a[4], sizeof len_v)) return Sys::fail(d::EFAULT_);
+    if (len_v < sizeof(DarwinTimeval)) return Sys::fail(d::EINVAL_);
     if (!vm::range_in_guest(a[3], sizeof(DarwinTimeval))) return Sys::fail(d::EFAULT_);
     timeval ltv{};
     socklen_t llen = sizeof ltv;
     if (getsockopt(fd, level, opt, &ltv, &llen) < 0) return Sys::fail(d::err(errno));
     DarwinTimeval dtv{ltv.tv_sec, static_cast<int32_t>(ltv.tv_usec), 0};
-    memcpy(gp<void>(a[3]), &dtv, sizeof dtv);
-    *len = sizeof dtv;
+    if (!guestmem::copyout(a[3], &dtv, sizeof dtv)) return Sys::fail(d::EFAULT_);
+    len_v = sizeof dtv;
+    if (!guestmem::copyout(a[4], len_v)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
   if (!get) {
@@ -343,12 +379,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return host(setsockopt(fd, level, opt, gp<void>(a[3]), a[4]));
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
-  auto* len = gp<socklen_t>(a[4]);
   if (out_if || nosigpipe || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
-    if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
+    socklen_t len_v = 0;
+    if (!guestmem::copyin(&len_v, a[4], sizeof len_v)) return Sys::fail(d::EFAULT_);
+    if (len_v < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
-    *len = sizeof value;
+    len_v = sizeof value;
     if (nosigpipe) {
       value = 1;
     } else if (out_if) {
@@ -358,14 +395,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
-      if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
+      if (getsockopt(fd, level, opt, &value, &len_v) < 0) return Sys::fail(d::err(errno));
       if (value) value = d::err(value);
     }
-    *gp<int>(a[3]) = value;
+    if (!guestmem::copyout(a[3], value)) return Sys::fail(d::EFAULT_);
+    if (!guestmem::copyout(a[4], len_v)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
-  if (*len && !vm::range_in_guest(a[3], *len)) return Sys::fail(d::EFAULT_);
-  return host(getsockopt(fd, level, opt, gp<void>(a[3]), len));
+  if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+  socklen_t len_v = 0;
+  if (!guestmem::copyin(&len_v, a[4], sizeof len_v)) return Sys::fail(d::EFAULT_);
+  if (len_v && !vm::range_in_guest(a[3], len_v)) return Sys::fail(d::EFAULT_);
+  return host(getsockopt(fd, level, opt, gp<void>(a[3]), gp<socklen_t>(a[4])));
 }
 
 // A UDP connect selects a route without sending any packets.
@@ -383,8 +424,6 @@ bool ipv4_route() {
 
 Sys necp_action(const uint64_t* a) {
   if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
-  auto* id = gp<uint8_t>(a[2]);
-  auto* buf = gp<uint8_t>(a[4]);
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
@@ -395,38 +434,46 @@ Sys necp_action(const uint64_t* a) {
     };
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
-    memcpy(&req_index, id, sizeof req_index);
+    if (!guestmem::copyin(&req_index, a[2], sizeof req_index)) return Sys::fail(d::EFAULT_);
     Interface iface{};
     if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
-    memset(buf, 0, size);
-    memcpy(buf, &iface, sizeof iface);
+    if (!guestmem::guest_zero(a[4], size)) return Sys::fail(d::EFAULT_);
+    if (!guestmem::copyout(a[4], &iface, sizeof iface)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
   if (a[3] != 16) return Sys::fail(d::EINVAL_);
   switch (a[1]) {
-    case 1:  // ADD
-      if (!fill_random(id, 16)) return Sys::fail(d::EIO_);
-      id[9] &= ~1;
+    case 1: {  // ADD
+      uint8_t rnd[16];
+      if (!fill_random(rnd, 16)) return Sys::fail(d::EIO_);
+      rnd[9] &= ~1;
+      if (!guestmem::copyout(a[2], rnd, sizeof rnd)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
+    }
     case 2: case 18: return Sys::ok();
     case 4: case 16: case 26: {
       static constexpr uint8_t empty[16]{};
+      uint8_t id[16] = {};
+      if (!guestmem::copyin(id, a[2], sizeof id)) return Sys::fail(d::EFAULT_);
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       bool up = ipv4_route();
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
-      memcpy(buf, result, sizeof result);
+      if (!guestmem::copyout(a[4], result, sizeof result)) return Sys::fail(d::EFAULT_);
       return Sys::ok(sizeof result);
     }
-    case 17:  // ADD_FLOW
+    case 17: {  // ADD_FLOW
       if (size < 36) return Sys::fail(d::EINVAL_);
-      if (!fill_random(buf + 16, 16)) return Sys::fail(d::EIO_);
-      buf[25] |= 1;
+      uint8_t flow[16];
+      if (!fill_random(flow, 16)) return Sys::fail(d::EIO_);
+      flow[9] |= 1;
+      if (!guestmem::copyout(a[4] + 16, flow, sizeof flow)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
+    }
     default: return Sys::fail(d::ENOTSUP_);
   }
 }
@@ -440,12 +487,14 @@ Sys resolve4(const uint64_t* a) {
   if (!a[5] || a[5] > 254) return Sys::fail(d::EINVAL_);
   if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
     return Sys::fail(d::EFAULT_);
-  const char* name = gp<char>(a[4]);
+  char name[255];
+  if (!guestmem::copyin(name, a[4], a[5])) return Sys::fail(d::EFAULT_);
   for (size_t i = 0; i < a[5]; ++i)
     if (static_cast<unsigned char>(name[i]) <= ' ') return Sys::fail(d::EINVAL_);
-  auto* len = gp<size_t>(a[3]);
-  size_t cap = *len;
-  *len = 0;
+  size_t cap = 0;
+  if (!guestmem::copyin(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  size_t len = 0;
+  if (!guestmem::copyout(a[3], len)) return Sys::fail(d::EFAULT_);
   if (!cap) return Sys::ok();
   if (!vm::range_in_guest(a[2], cap)) return Sys::fail(d::EFAULT_);
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -465,15 +514,19 @@ Sys resolve4(const uint64_t* a) {
     uint32_t present;
     struct Result { uint32_t header[5]; sockaddr_in addr; uint32_t canon_len; } result;
     static_assert(sizeof(Result) == 40);
-    while (*len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
+    while (len + 4 <= cap && recv(fd, &present, sizeof present, MSG_WAITALL) == sizeof present && present &&
            recv(fd, &result, sizeof result, MSG_WAITALL) == sizeof result &&
            ntohl(result.header[4]) == sizeof(sockaddr_in) &&
            result.addr.sin_family == AF_INET && !result.canon_len) {
-      memcpy(gp<uint8_t>(a[2]) + *len, &result.addr.sin_addr, 4);
-      *len += 4;
+      if (!guestmem::copyout(a[2] + len, &result.addr.sin_addr, 4)) {
+        close(fd);
+        return Sys::fail(d::EFAULT_);
+      }
+      len += 4;
     }
   }
   close(fd);
+  if (!guestmem::copyout(a[3], len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -489,7 +542,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!out->err) {
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);
-        memcpy(gp<void>(a[3]), pair, sizeof pair);
+        if (!guestmem::copyout(a[3], pair, sizeof pair)) {
+          close(pair[0]);
+          close(pair[1]);
+          *out = Sys::fail(d::EFAULT_);
+        }
       }
       return true;
     }
@@ -505,7 +562,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[6] && !vm::range_in_guest(a[6], sizeof(size_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
-      memcpy(&ep, gp<void>(a[1]), sizeof ep);
+      if (!guestmem::copyin(&ep, a[1], sizeof ep)) { *out = Sys::fail(d::EFAULT_); return true; }
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
@@ -525,15 +582,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       *out = e ? Sys::fail(e) : connect_socket(fd, dst);
       if (!out->err || out->err == d::EINPROGRESS_) {
-        if (a[6]) *gp<size_t>(a[6]) = 0;
-        if (a[7]) *gp<uint32_t>(a[7]) = 1;
+        bool ok = true;
+        if (a[6]) ok = guestmem::copyout(a[6], size_t{0}) && ok;
+        if (a[7]) ok = guestmem::copyout(a[7], uint32_t{1}) && ok;
+        if (!ok) *out = Sys::fail(d::EFAULT_);
       }
       return true;
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
       Address addr;
       int e = addr.read(a[1], a[2]);
-      if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32)
+      if (e == d::EAFNOSUPPORT_ && n != B_bind && addr.darwin_family == 32)
         *out = Sys::ok();  // PF_SYSTEM control socket
       else if (e) *out = Sys::fail(e);
       else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : connect_socket(fd, addr);
@@ -542,10 +601,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
       bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
       uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
-      if ((!recv || dst) && (!vm::range_in_guest(len, 4) ||
-          !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), 28u)))) {
-        *out = Sys::fail(d::EFAULT_);
-        return true;
+      uint32_t len_in = 0;
+      if ((!recv || dst)) {
+        if (!vm::range_in_guest(len, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (!guestmem::copyin(&len_in, len, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if (!vm::range_in_guest(dst, std::min(len_in, 28u))) { *out = Sys::fail(d::EFAULT_); return true; }
       }
       Address addr;
       ssize_t r;
@@ -560,7 +620,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
       }
-      if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
+      if (r >= 0 && dst && !addr.write(dst, len)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = host(r);
       return true;
     }
