@@ -56,6 +56,22 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
+# The hook libraries that load the bundled Turnip driver (gpu/README.md: libadrenotools,
+# built by scripts/build-gpu.sh adrenotools from bylaws/libadrenotools): they go in as
+# native libraries beside the driver (the driver block above is the Painel team's; this
+# block only adds the hooks). The host's library loads them by name out of the native
+# library directory; without them the bundled driver cannot load and the host runs on
+# the system's driver. Where no driver is staged, nothing is added.
+if ls build/gpu/turnip/*.so >/dev/null 2>&1; then
+  for hook in libadrenotools.so libhook_impl.so libmain_hook.so; do
+    if [ -f "build/gpu/adrenotools/$hook" ]; then
+      cp "build/gpu/adrenotools/$hook" "$O/lib/arm64-v8a/"
+      (cd "$O" && zip -q base.apk "lib/arm64-v8a/$hook")
+    else
+      echo "build-apk.sh: no build/gpu/adrenotools/$hook: the bundled driver cannot load"
+    fi
+  done
+fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
 if command -v go >/dev/null; then

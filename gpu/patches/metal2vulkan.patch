@@ -2133,3 +2133,61 @@ index 484a82d2ea00e964b619bb7758c33682fc7ecc19..c2ca3f34fcd95ef990d235e90046cea1
  /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
  /// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds on every committed profile
  /// with the attachment feedback loop: the function pushes the attachment's set-2 element
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 86ea85bb8750c9a618a04786fb2d3a8a9c3821bf..b8da394575960d44c7dedadaca0c9d274b5cd9ba 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -142,6 +142,53 @@ impl Instance {
+         })
+     }
+ 
++    /// No Metal counterpart: [`Instance::new`], over an entry the consumer already loaded
++    /// (its `vkGetInstanceProcAddr`), instead of the system's loader: the consumer's driver
++    /// is the only one the instance is made on, and no loader's variable or manifest is
++    /// read. The entry lists the instance extensions the floor and the consumer's ask for,
++    /// as a loader would; the instance is made at the floor's version ([`floor::VERSION`])
++    /// with those, and the portability listing where the entry offers it, as
++    /// [`Instance::new`] does. A driver loaded through a loader hook (Android's
++    /// libadrenotools: the entry is the hooked loader's) is used this way, as that loader
++    /// offers no direct driver loading.
++    ///
++    /// Err: [`Error::Vulkan`] where the entry lists no extensions or the instance is not
++    /// made, the floor's extensions missing among the causes.
++    ///
++    /// # Safety
++    ///
++    /// `entry` is a live Vulkan entry, whose library stays loaded while the instance, or
++    /// anything made from it, lives.
++    pub unsafe fn from_entry(entry: ash::Entry, extensions: &[&CStr]) -> Result<Instance, Error> {
++        // SAFETY: the entry is live, by the caller.
++        let offered = names(unsafe { entry.enumerate_instance_extension_properties(None) })?;
++        let names = enabled(&offered, &[], extensions, false)?;
++        let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
++        let application = vk::ApplicationInfo::default().api_version(floor::VERSION);
++        // Where the entry offers the listing of portability devices, they are listed too.
++        let portability = ash::khr::portability_enumeration::NAME;
++        let flags = match names.iter().any(|name| name.as_c_str() == portability) {
++            true => vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR,
++            false => vk::InstanceCreateFlags::empty(),
++        };
++        let info = vk::InstanceCreateInfo::default()
++            .flags(flags)
++            .application_info(&application)
++            .enabled_extension_names(&pointers);
++        // SAFETY: `info` and everything it points to live through the call; the entry is
++        // live, by the caller.
++        let instance = unsafe { entry.create_instance(&info, None) }
++            .map_err(Error::vulkan("vkCreateInstance"))?;
++        Ok(Instance {
++            shared: Arc::new(Shared {
++                entry,
++                instance,
++                extensions: names,
++                teardowns: Arc::default(),
++            }),
++        })
++    }
++
+     /// No Metal counterpart: the instance extensions enabled, the floor's first.
+     pub fn extensions(&self) -> &[CString] {
+         &self.shared.extensions

@@ -87,6 +87,13 @@ if [ -n "$GPU" ]; then
     adb shell "mkdir -p $B/_CodeSignature"
     adb push -q "$GPU_OUT/host/bin/gpu-host" "$GPU_OUT/host/bin/reims-vgpu-compile" $M/bin/
     adb push -q "$GPU_OUT/host/lib/libreims_vgpu.so" $M/lib/
+    # The Vulkan driver the app ships (Turnip) and the hook that loads it, beside the
+    # host: the host finds them there (`os/android/rt_driver.rs` in the library).
+    # Absent where no driver was staged (`build/gpu/turnip/*.so` by hand, and
+    # `scripts/build-gpu.sh adrenotools`), and then the host runs on the system's driver.
+    for f in "$GPU_OUT"/turnip/*.so "$GPU_OUT"/adrenotools/*.so; do
+        [ -e "$f" ] && adb push -q "$f" $M/bin/
+    done
     for f in reims-graphics Info.plist wire-version-3 _CodeSignature/CodeResources; do
         adb push -q "$GPU_OUT/bundle/reims-graphics.bundle/$f" "$B/$f"
     done
