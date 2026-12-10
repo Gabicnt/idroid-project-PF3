@@ -7,25 +7,25 @@ seccomp por PC funciona no 4.19 da Xiaomi e se a reserva de 8..64 GiB funciona.
 
 ## Binário
 
-`build/p0probe` — ELF aarch64 estático, 702.752 bytes, BuildID
-`d5187a3918e526f8261d680b32edec581a344538`.
-
-Build canônico (NDK, quando disponível):
+`build/p0probe` — ELF aarch64 estático (stripped), 422.064 bytes, build
+canônico com o NDK r29:
 
 ```
 $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang -O2 -static spikes/p0probe.c -o build/p0probe
+$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip build/p0probe
 ```
 
-Build usado para este binário (NDK ainda baixando quando foi gerado;
-o binário é estático e não depende do runtime — roda igual no Android):
-
-```
-aarch64-linux-gnu-gcc -O2 -static spikes/p0probe.c -o build/p0probe
-```
+NDK em `~/dev/env/android-sdk/ndk/29.0.14206865/` (já extraído).
 
 Verificado: `file` confirma ELF 64-bit LSB aarch64 estático, e o objdump
 confirma as instruções certas no binário (`ldraa`, `pacga`, `fjcvtzs`
-com os encodings `0xf8200400`, `0x9ac03000`, `0x1e7e0009`).
+com os encodings `0xf8200400`, `0x9ac03000`, `0x1e7e0009`). Rodado sob
+`qemu-aarch64-static -cpu cortex-a76` (ARMv8.2, sem PAuth/JSCVT — o
+equivalente de bancada do Kryo 585): a saída bate exatamente com o
+esperado acima (pacia/autia/xpaci/pacga/ldraa/fjcvtzs → SIGILL;
+LSE/ldapr/fp16/dotprod/tpidrro/cntvct → ok). O seccomp por PC falha
+sob qemu user-mode (`Invalid argument`) — no celular é que ele será
+validado de verdade.
 
 ## Rodar no celular (precisa do Mateus — nada roda no aparelho sem ele)
 
