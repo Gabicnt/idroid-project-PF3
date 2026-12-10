@@ -35,6 +35,7 @@ add_executable(ikernel
   kernel/shm.cpp
   kernel/proc.cpp
   kernel/isa_emulate.cpp
+  kernel/isa_patch.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/hostlink.cpp
