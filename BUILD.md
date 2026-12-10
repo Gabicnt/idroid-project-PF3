@@ -1,0 +1,240 @@
+# Build — iDroid PF3
+
+Guia de build do porte do iDroid (`tiann/idroid`) para o POCO F3, mantido pela
+equipe Build. Tudo aqui foi verificado nesta VM (Ubuntu 24.04.5 LTS, x86_64)
+a partir de uma árvore limpa; nada é promessa — o que ainda não foi validado
+está marcado como tal.
+
+Base do código: `tiann/idroid` no commit `00723eb` (branch `pf3/build` neste
+worktree). O relatório da auditoria (Fase 1) está em
+`~/workspace/idroid-pf3/RELATORIO-FASE1.md`.
+
+## 1. Toolchain (Passo 0)
+
+Tudo instalado em `~/dev/env/` (fora do repo; os scripts acham os caminhos
+padrão abaixo sem variáveis extras, exceto Go e Rust, que entram no `PATH`).
+
+| Ferramenta | Versão verificada | Onde | Como foi instalado |
+|---|---|---|---|
+| Android NDK | **29.0.14206865** (r29) | `~/dev/env/android-sdk/ndk/29.0.14206865` | zip oficial `android-ndk-r29-linux.zip` (783.549.481 bytes), descompactado; `source.properties` confirma `Pkg.Revision = 29.0.14206865` |
+| Android SDK | platform `android-36`, build-tools `36.0.0`, platform-tools (adb 1.0.41), cmdline-tools 13114758 | `~/dev/env/android-sdk/` | zips oficiais descompactados (ver §5: o `sdkmanager` não funciona atrás do proxy desta VM) |
+| CMake | 3.28.3 | `/usr/bin/cmake` | já estava na VM (Ubuntu 24.04) |
+| Ninja | 1.11.1 | `/usr/bin/ninja` | já estava na VM |
+| Clang do NDK | 21.0.0, target `aarch64-linux-android33` | dentro do NDK | parte do NDK |
+| Go | **1.26.0** (`go1.26.0 linux/amd64`) | `~/dev/env/go` | tarball oficial `go1.26.0.linux-amd64.tar.gz`; exige o `go.mod` (`go 1.26.0`) |
+| Rust | rustup 1.29.3; nightly `1.102.0-nightly (2026-12-09)` + target `aarch64-linux-android`; stable `1.100.1` | `~/.cargo` | `rustup` (sh.rustup.rs); o nightly datado exato do build da GPU vem do `rust-toolchain.toml` do `reims-vgpu` quando `scripts/gpu-sources.sh` rodar (ver §6) |
+| JDK | OpenJDK 21.0.13.1 (`javac 21.0.13.1`) | `/usr/lib/jvm/java-21-openjdk-amd64` | `apt-get install openjdk-21-jdk-headless` |
+| Python | 3.12.3, numpy 1.26.4 | sistema | já estava na VM; `fw/isa_census.py` roda com `python3` direto (o cabeçalho `uv` é opcional) |
+| GNU aarch64 | gcc/as 13.3.0 | `/usr/bin/aarch64-linux-gnu-*` | já estava na VM; usado só para verificar encodings ARM64 (não faz parte do build) |
+
+Variáveis de ambiente para uma sessão de build:
+
+```sh
+export ANDROID_HOME=$HOME/dev/env/android-sdk
+export PATH=$HOME/dev/env/go/bin:$HOME/.cargo/bin:$PATH
+# /tmp é um tmpfs de 512 MB nesta VM e o build Go (cgo) estoura ele:
+# sem isto, build-fwprep.sh falha com "no space left on device".
+export TMPDIR=$HOME/dev/env/tmp GOCACHE=$HOME/dev/env/gocache
+```
+
+O `scripts/build.sh` e o `scripts/build-fwprep.sh` acham o NDK no caminho
+padrão (`$HOME/dev/env/android-sdk/ndk/29.0.14206865`, ou `$ANDROID_NDK`).
+O `scripts/build-apk.sh` acha o SDK em `$ANDROID_HOME`
+(ou `$HOME/dev/env/android-sdk`).
+
+## 2. Build do ikernel (Passo 1)
+
+```sh
+scripts/build.sh        # -> build/android/ikernel
+```
+
+Verificado do zero (com `rm -rf build/android` antes): **sucesso, 46 s**.
+O binário é `ELF 64-bit LSB executable, ARM aarch64, statically linked`
+(`file` + `llvm-readelf`: `ELF64`, `EXEC`, `AArch64`), 8.816.400 bytes,
+`ANDROID_PLATFORM=android-33`, `arm64-v8a`, C++20, link estático (`-static`).
+
+Warnings do build de base (5, todos pré-existentes no upstream, nenhum novo):
+
+| Onde | Warning |
+|---|---|
+| `kernel/loader.cpp:673` | `ignoring return value of getrandom` (`-Wunused-result`) |
+| `kernel/mach.cpp:31,32,36,37` | `unused variable KERN_INVALID_ADDRESS`, `KERN_NO_SPACE`, `MACH_SEND_INVALID_DEST`, `MACH_RCV_TIMED_OUT` (`-Wunused-const-variable`) |
+
+Qualquer warning novo em outro arquivo/linha depois de uma mudança é
+regressão de build e deve ser reportado, não ignorado.
+
+### Validação da branch `pf3/kernel` (Duda)
+
+Os 3 commits da Duda (`b9f4d87` pidfd, `ec418fa` prctl log-once, `66c1de8`
+comentário em `vm.cpp`) foram compilados no worktree dela
+(`~/workspace/idroid-pf3/work-kernel/`, branch `pf3/kernel`):
+**sucesso, 39 s**, binário `aarch64` estático (8.821.272 bytes), **os mesmos
+5 warnings** — nenhum warning novo. O código dela já foi revisado e aceito
+pelo coordenador; aqui só foi validada a compilação.
+
+## 3. Build do fwprep (Passo 2)
+
+```sh
+scripts/build-fwprep.sh            # host + Android; -> build/host/fwprep, build/android/fwprep
+scripts/build-fwprep.sh host       # só o daqui (o que o `cache` usa no computador)
+scripts/build-fwprep.sh android    # só o do app (libfwprep.so)
+```
+
+Verificado: **sucesso nos dois alvos**. O binário Android é
+`ELF 64-bit LSB pie executable, ARM aarch64, dynamically linked, interpreter
+/system/bin/linker64` (6.907.472 bytes); o host é um ELF x86-64
+(10.872.696 bytes). `go vet ./...` limpo e `go test ./...` passando
+(`ok idroid/tools/fwprep`).
+
+O `fwprep` host roda e mostra o uso (`fwprep cache [-from SRC | -patch-only]
+DIR`, `fwprep registry`, `fwprep data`, ...).
+
+**Validação pendente — firmware.** Preparar um cache de verdade
+(`build/host/fwprep cache -from CACHE_DIR work/cache/24B156`) e aplicar
+patches novos (`fwprep cache -patch-only`) precisa do dyld shared cache do
+IPSW iOS 27.2.1 (24B156) para iPhone14,7. O IPSW está baixando para
+`work/fw/iPhone14,7_27.2.1_24B156_Restore.ipsw` (URL da Apple via
+api.ipsw.me; download com `curl -C -` para poder retomar) — quando terminar,
+extrair o cache para `work/fw/24B156-iPhone14,7/` (layout do README) e rodar
+o `cache` + `-patch-only`. Sem o IPSW, esta validação não pode ser feita.
+
+## 4. Testes (Passo 3)
+
+### 4.1 Harness da reescrita ISA — roda no host, sem celular
+
+```sh
+scripts/test-isa-rewrite.sh        # -> build/host/isa_rewrite_test
+```
+
+Verificado: **47 casos, 47 passed, 0 failed.** O teste alimenta encodings
+ARM64 conhecidos no reescritor e verifica a palavra de saída:
+
+- PAC/AUT/XPAC → NOP (`0xD503201F`); PACGA → EOR (mesmos Rd/Rn/Rm);
+  BRAA/BLRAA/RETAA (+Z) → BR/BLR/RET (mesmo registrador alvo);
+  LDRAA/LDRAB → LDR quando o offset cabe (não-negativo), stub quando negativo;
+  FJCVTZS → stub (multi-instrução, tem que ser bit-exato);
+  hint PAC, LDAPR, LSE (CAS/LDADD), `svc #0x80` e instruções comuns passam
+  intactas; `mrs tpidrro_el0` → `mov xd, x18` (igual ao `fwprep`).
+- Cada palavra de entrada e de saída foi verificada com o montador real
+  (`aarch64-linux-gnu-as -march=armv8.3-a`); as máscaras/valores são os de
+  `fw/isa_census.py`.
+
+**Achado registrado pelo teste:** a tabela do `fw/isa_census.py` **não cobre
+o XPAC** — a máscara `0xFFFFC000 / 0xDAC10000` não casa com `xpaci`/`xpacd`
+(bit 14 ligado; elas casam com `0xDAC14000`). Um reescritor construído só da
+tabela do census deixaria todo XPAC sem reescrever e o Kryo 585 daria SIGILL
+nele. O teste fixa essa lacuna (`census misses xpac`) e exige que o
+reescritor trate o XPAC mesmo assim. O reescritor sob teste hoje é a
+referência em `tests/host/isa_rewrite_ref.h` (só para o harness); quando o
+reescritor de produção da equipe ISA chegar em `tools/fwprep`, o teste passa
+a usá-lo — os vetores são o contrato.
+
+### 4.2 O que NÃO roda nesta VM (precisa de aparelho ou de Mac)
+
+- `scripts/test-host.sh` (locktest): compila para Android, mas roda **no
+  aparelho** via adb. Sem aparelho, não validado.
+- `scripts/test-guest.sh`, `scripts/test-audio.sh`, `scripts/test-gpu.sh`:
+  programas guest e testes gráficos; precisam do aparelho **com firmware**
+  e, para compilar, do iOS SDK.
+- `scripts/build-guest.sh`, `scripts/build-audio.sh`,
+  `scripts/build-installer.sh`: precisam de `xcrun` + iOS SDK (**macOS**).
+  Nesta VM Linux eles não rodam; o `build-apk.sh` degrada com avisos (ver §5).
+- Testes ARM64 em código JIT: a equipe ISA define os casos; o harness acima
+  cobre o código estático. JIT no aparelho ainda não existe.
+
+Regra da equipe: **suíte completa antes de qualquer veredito de
+"funcionando"** — enquanto os testes de aparelho não rodarem, nada aqui é
+veredito, só build verificado.
+
+## 5. Empacotamento (Passo 5, parcial)
+
+```sh
+scripts/build-apk.sh        # -> build/apk/idroid.apk
+```
+
+Verificado: **sucesso, 45 s**. O APK (`dev.idroid.panel`, minSdk 26,
+targetSdk 33, 5.698.605 bytes) está assinado (`apksigner verify`: v2+v3 OK) e
+contém `lib/arm64-v8a/libikernel.so` (8,8 MB), `libfwprep.so` (6,9 MB),
+`libidroidpanel.so`, `libidroidrelay.so` e `classes.dex`.
+
+Falta, com o motivo (avisos do próprio `build-apk.sh`):
+
+- `no build/gpu: the app will draw on the CPU` — sem `build-gpu.sh`
+  (equipe GPU: fontes `reims-vgpu`/`metal2vulkan` + Rust nightly + Turnip).
+- `no build/guest-audio: iOS will have no sound device` — sem iOS SDK (Mac).
+- `no build/guest-installer: IPA files cannot be installed` — sem iOS SDK (Mac).
+
+Ou seja: o APK compila e empacota o que o Linux consegue construir, mas **não
+é o pacote completo** e **não foi testado instalável** — não há aparelho
+conectado (`adb devices` vazio). Instalação e boot ficam para quando houver
+aparelho com firmware.
+
+## 6. Depuração (Passo 6 — fluxo documentado, validação ao vivo pendente)
+
+Fluxo lido dos scripts (`scripts/device.sh`, `scripts/boot.sh`,
+`scripts/run.sh`); **não executado — não há aparelho**.
+
+- Boot de desenvolvimento (sem o app): `scripts/boot.sh [--log trap,missing]`
+  empurra `build/android/ikernel` para `/data/local/tmp/idroid/ikernel` e
+  roda `/sbin/launchd` sob ele. Log: `/data/local/tmp/idroid/boot.log`
+  (`adb shell tail -f /data/local/tmp/idroid/boot.log`).
+- Tela: `tools/panel.py` depois de `adb forward tcp:27042 tcp:27042`
+  (áudio: porta 27043, `tools/panel.py listen`).
+- Um programa guest só: `scripts/run.sh [--log trap,missing]
+  /usr/local/bin/hello` (precisa de `build-guest.sh` antes).
+- Alvo app: `IDROID_TARGET=app` usa o diretório do app
+  (`/data/user/0/dev.idroid.panel/files`); o ikernel é a biblioteca nativa
+  do pacote; logs do app via `adb logcat` (o app é debuggável, `run-as`
+  funciona).
+- Parar tudo: `scripts/boot.sh stop` ou `dkill` (em `device.sh`).
+- `ANDROID_SERIAL` escolhe o aparelho (padrão `emulator-5554`).
+
+## 7. O que cada script de build faz
+
+| Script | Saída | Precisa de |
+|---|---|---|
+| `scripts/build.sh` | `build/android/ikernel` | NDK 29, CMake, Ninja |
+| `scripts/build-fwprep.sh [android\|host]` | `build/android/fwprep`, `build/host/fwprep` | Go 1.26 (+ NDK p/ Android) |
+| `scripts/test-isa-rewrite.sh` | `build/host/isa_rewrite_test` (roda) | compilador C++ do host |
+| `scripts/build-apk.sh` | `build/apk/idroid.apk` | JDK, SDK (platform 36 + build-tools), ikernel, fwprep |
+| `scripts/build-gpu.sh [lib\|bundle\|host\|record]` | `build/gpu/...` | Rust nightly, fontes GPU (`gpu-sources.sh`), iOS SDK p/ `bundle` |
+| `scripts/build-guest.sh`, `build-audio.sh`, `build-installer.sh` | `build/guest/`, `build/guest-audio/`, `build/guest-installer/` | **macOS + iOS SDK** (não rodam aqui) |
+
+## 8. Diferenças do PF3 em relação ao upstream
+
+O que o PF3 muda (plano; o código destas mudanças é das outras equipes e
+ainda não está nesta árvore — a base aqui é o upstream puro `00723eb`):
+
+- **Emulação ISA** (equipe ISA): reescrita estática no `fwprep` + fallback
+  por SIGILL para o JIT. Classes em `fw/isa_census.py:24-44` e
+  `RELATORIO-FASE1.md` §4. O harness da §4.1 é o contrato de teste.
+- **Backport para o kernel 4.19** (equipe Kernel): `pidfd_getfd` (5.6) com
+  fallback via `/proc` e prctl de PAuth com falha suave. Validado aqui só a
+  compilação da branch `pf3/kernel` (ver §2).
+- **Turnip embutido** (equipe GPU): driver Mesa Turnip dentro do app, sem
+  root e sem formatar, para o metal2vulkan ter Vulkan 1.3 no Adreno 650.
+  O driver stock (Vulkan 1.1.128) é recusado pelo runtime.
+- **Painel adaptado** (equipe Painel): travas de CPU/kernel/espaço do
+  `Setup.java` relaxadas para o POCO F3.
+
+## 9. Problemas encontrados e contornados
+
+- **`sdkmanager` não funciona atrás do proxy desta VM**: falha com
+  `java.util.NoSuchElementException` em `HttpURLConnection.doTunneling`
+  (mesmo com as propriedades `-Dhttps.proxyHost/Port/User/Password`).
+  Contorno: baixar os zips com `curl` (o proxy funciona para ele) e
+  descompactar na mão — platform (`platform-36_r02.zip` →
+  `platforms/android-36/`), build-tools (`build-tools_r36_linux.zip`; o zip
+  traz o diretório `android-16`, renomear para `build-tools/36.0.0`),
+  platform-tools (`platform-tools-latest-linux.zip`), cmdline-tools
+  (`commandlinetools-linux-13114758_latest.zip` → `cmdline-tools/latest/`).
+  URLs exatas em `https://dl.google.com/android/repository/repository2-1.xml`.
+- **`/tmp` é tmpfs de 512 MB**: o build Go com cgo falha com
+  `no space left on device` em `$WORK`. Contorno: `TMPDIR` e `GOCACHE`
+  apontando para `~/dev/env/` (ver §1). Isto vale para qualquer comando Go
+  nesta VM, incluindo o `build-apk.sh` (que chama o `build-fwprep.sh`).
+- **`fw/isa_census.py` não cobre o XPAC** (ver §4.1). Avisar a equipe ISA.
+- **Download do NDK duplicado**: dois downloads do mesmo zip correram em
+  paralelo (um meu, um da Duda) — sem corrupção (arquivos diferentes), só
+  banda dividida. O zip usado foi o meu, verificado pelo tamanho exato
+  (783.549.481 bytes = `Content-Length`).
