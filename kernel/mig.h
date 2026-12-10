@@ -20,15 +20,21 @@ struct Request {
   uint32_t bits, size, remote, local, voucher, id;
   const uint8_t* body;  // after the 24-byte header
   // Filled by parse(): inline data after the descriptors and the NDR record, and the
-  // port names carried by port descriptors (in order).
+  // port names carried by port descriptors (in order). data_len is the number of
+  // inline-data bytes available (body length minus descriptors minus the 8-byte NDR);
+  // arg() never reads past it (#19).
   uint64_t kobj_data = 0;  // the destination kernel object's data (task index, ...)
   const uint8_t* data = nullptr;
+  uint32_t data_len = 0;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
 };
 
-// Locates the inline data and the port descriptors of a request.
-void parse(Request& rq);
+// Locates the inline data and the port descriptors of a request. Returns false
+// (and leaves data null) when the message is too short or malformed: the NDR
+// record or a descriptor runs past the end of the message (#19). The size
+// comes from rq.size, which mach_msg sets from the validated send size.
+bool parse(Request& rq);
 
 // A reply other modules describe: simple (ret + payload) when ret != 0 or there are no
 // descriptors; otherwise complex (port descriptors, then an OOL descriptor, then NDR +
@@ -55,7 +61,10 @@ struct ReplySpec {
 
 // Builds the reply for a kernel-object request into out (capacity cap). Returns
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
-uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
+// Parses the request first (parse() + the per-routine minimum inline size); a
+// malformed or too-short request gets a MIG_BAD_ARGUMENTS reply, not a handler
+// reading past the buffer.
+uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size);
 
 }  // namespace idroid::mig
