@@ -51,6 +51,11 @@
 //     (28 bytes), then per tile: u32 x, u32 y, u32 w, u32 h, u32 offset (20 bytes;
 //     offset of the tile's RGBA pixels inside the slot, counting the 8-byte
 //     generation header).
+//   Sequence is per client, 0, 1, 2, ... — one per frame actually sent to that
+//   client, NOT the global change counter: a change with no pixel delta sends
+//   no frame, so the change counter can jump by two between two frames sent
+//   and would put them in the same slot. Keyed on frames sent, consecutive
+//   frames always alternate slots.
 //   ntiles 0 means the whole frame is in the slot at offset 8 (w * h * 4 bytes).
 //   The client reads the tiles from the slot and checks the slot's generation
 //   against the notification's: a mismatch means the server lapped it (it was

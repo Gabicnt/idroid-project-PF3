@@ -440,6 +440,14 @@ void* serve_panel_shm(void* arg) {
     return nullptr;
   }
   uint64_t generation[kShmSlots] = {};
+  // Frames actually sent to this client, 0, 1, 2, ...: the slot is
+  // frame_seq % kShmSlots and the notification carries frame_seq as its
+  // sequence. It must NOT be the global change counter (g_changes): a
+  // change with no pixel delta sends no frame, so two frames sent in a row
+  // can carry change numbers two apart and land in the same slot — the
+  // client would read a slot the server is about to overwrite. Keyed on
+  // frames sent, consecutive frames always alternate slots.
+  uint32_t frame_seq = 0;
   pthread_t reader;
   create_host_thread(&reader, nullptr, shm_reader_main, &client);
   pthread_mutex_lock(&g_lock);
@@ -496,28 +504,31 @@ void* serve_panel_shm(void* arg) {
       sent_hash = hash;
       if (static_cast<size_t>(w) * h * 4 + 8 > kSlotBytes) {
         // Bigger than a slot: inline over the socket, like on TCP.
-        uint32_t fhdr[4] = {kFrameMagic, w, h, seen};
+        const uint32_t seq = frame_seq++;
+        uint32_t fhdr[4] = {kFrameMagic, w, h, seq};
         if (!write_all(fd, fhdr, sizeof fhdr) || !write_all(fd, out.data(), out.size())) break;
         continue;
       }
-      uint64_t gen = ++generation[seen % kShmSlots];
-      uint8_t* slot = shm + static_cast<size_t>(seen % kShmSlots) * kSlotBytes;
+      const uint32_t seq = frame_seq++;
+      uint64_t gen = ++generation[seq % kShmSlots];
+      uint8_t* slot = shm + static_cast<size_t>(seq % kShmSlots) * kSlotBytes;
       memcpy(slot + 8, out.data(), out.size());
       __atomic_store_n(reinterpret_cast<uint64_t*>(slot), gen, __ATOMIC_RELEASE);
       // A plain u32 array, not a struct: a struct with a u64 gets trailing
       // padding (sizeof 32, not 28), which would desync the client's reads.
-      uint32_t nhdr[7] = {kTileFrameMagic, w, h, seen, static_cast<uint32_t>(gen),
+      uint32_t nhdr[7] = {kTileFrameMagic, w, h, seq, static_cast<uint32_t>(gen),
                           static_cast<uint32_t>(gen >> 32), 0};
       if (!write_all(fd, nhdr, sizeof nhdr)) break;
       continue;
     }
     if (ntiles == 0) continue;  // nothing changed
-    uint64_t gen = ++generation[seen % kShmSlots];
-    uint8_t* slot = shm + static_cast<size_t>(seen % kShmSlots) * kSlotBytes;
+    const uint32_t seq = frame_seq++;
+    uint64_t gen = ++generation[seq % kShmSlots];
+    uint8_t* slot = shm + static_cast<size_t>(seq % kShmSlots) * kSlotBytes;
     for (const tile::Tile& t : tiles)
       memcpy(slot + 8 + t.off, out.data() + t.off, static_cast<size_t>(t.w) * t.h * 4);
     __atomic_store_n(reinterpret_cast<uint64_t*>(slot), gen, __ATOMIC_RELEASE);
-    uint32_t nhdr[7] = {kTileFrameMagic, w, h, seen, static_cast<uint32_t>(gen),
+    uint32_t nhdr[7] = {kTileFrameMagic, w, h, seq, static_cast<uint32_t>(gen),
                         static_cast<uint32_t>(gen >> 32), static_cast<uint32_t>(ntiles)};
     if (!write_all(fd, nhdr, sizeof nhdr)) break;
     bool ok = true;
