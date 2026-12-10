@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "log.h"
+#include "tile.h"
 
 namespace idroid::hostlink {
 int g_port = kDefaultPort;
@@ -29,6 +30,7 @@ int g_refresh_hz = 60;
 namespace {
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
+constexpr uint32_t kTileMagic = 0x54464449;   // 'IDFT' (tile damage, see hostlink.h)
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
@@ -119,7 +121,11 @@ uint64_t now_ms() {
 }
 
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
-uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
+// When `tile_prev` is given, the tile hashes of exactly this picture are seeded
+// into it, so the next scan_tiles() only reports changes from the frame sent here
+// (seeding from a later read would lose the changes in between).
+uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height,
+              std::vector<uint64_t>* tile_prev = nullptr) {
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p;
@@ -166,11 +172,29 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
       d[3] = 0xff;
     }
   }
+  if (tile_prev) tile::baseline(p.bgra, p.width, p.height, p.bytes_per_row, tile_prev);
   unlock();
   *width = p.width;
   *height = p.height;
   uint64_t hash = h0 ^ (h1 * 0x9e3779b97f4a7c15ull) ^ (h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull);
   return hash ? hash : 1;
+}
+
+// Reads the picture's changed tiles into `out` (RGBA, tile-major) and `tiles`.
+// Returns the number of changed tiles, -1 when the frame resized (the caller
+// sends a whole frame instead, which re-seeds the tile hashes), -2 when there
+// is no picture yet. `prev` holds one hash per tile of the last frame.
+int scan_tiles(std::vector<uint8_t>* out, std::vector<tile::Tile>* tiles, uint32_t* width,
+               uint32_t* height, std::vector<uint64_t>* prev) {
+  auto lock = g_scanout_lock.load();
+  auto unlock = g_scanout_unlock.load();
+  Picture p;
+  if (!lock || !unlock || !lock(&p)) return -2;
+  int n = tile::damage(p.bgra, p.width, p.height, p.bytes_per_row, out, tiles, prev);
+  unlock();
+  *width = p.width;
+  *height = p.height;
+  return n;
 }
 
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
@@ -187,6 +211,8 @@ void* serve_client(void* arg) {
   pthread_t reader;
   create_host_thread(&reader, nullptr, touch_main, &client);
   std::vector<uint8_t> out;
+  std::vector<tile::Tile> tiles;
+  std::vector<uint64_t> tile_prev;  // one hash per tile of the last frame sent
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
   while (true) {
@@ -220,14 +246,34 @@ void* serve_client(void* arg) {
     if (skip) continue;
     scanned_at = now_ms();
     uint32_t w = 0, h = 0;
-    uint64_t hash = scan(&out, &w, &h);
-    if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
-    sent_hash = hash;
-    hdr[0] = kFrameMagic;
-    hdr[1] = w;
-    hdr[2] = h;
-    hdr[3] = seen;
-    if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+    int ntiles = scan_tiles(&out, &tiles, &w, &h, &tile_prev);
+    if (ntiles == -2) continue;  // no picture yet
+    if (ntiles == -1) {
+      // Resized, or the first frame: send the whole picture, and seed the tile
+      // hashes from it, so the next change only reports real damage.
+      uint64_t hash = scan(&out, &w, &h, &tile_prev);
+      if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
+      sent_hash = hash;
+      hdr[0] = kFrameMagic;
+      hdr[1] = w;
+      hdr[2] = h;
+      hdr[3] = seen;
+      if (!write_all(fd, hdr, sizeof hdr) || !write_all(fd, out.data(), out.size())) break;
+      continue;
+    }
+    if (ntiles == 0) continue;  // nothing changed
+    uint32_t thdr[5] = {kTileMagic, w, h, seen, static_cast<uint32_t>(ntiles)};
+    if (!write_all(fd, thdr, sizeof thdr)) break;
+    bool ok = true;
+    for (const tile::Tile& t : tiles) {
+      uint32_t rhdr[4] = {t.x, t.y, t.w, t.h};
+      if (!write_all(fd, rhdr, sizeof rhdr) ||
+          !write_all(fd, out.data() + t.off, static_cast<size_t>(t.w) * t.h * 4)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
