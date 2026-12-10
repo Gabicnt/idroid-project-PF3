@@ -130,3 +130,35 @@ Settings → Additional settings → Developer options.
 **Passos seguintes** (firmware, first boot) — sem mudança de comportamento,
 exceto que o passo do firmware também oferece o botão de confirmação de
 espaço baixo quando há room para começar, para não haver beco sem saída.
+
+## Validação (Passo 6 — parcial)
+
+- Toolchain instalado aqui para validar (reutilizável pela equipe Build):
+  `~/workspace/idroid-pf3/.tools/` — Temurin JDK 21 + Android SDK
+  (platforms android-33 e android-36, build-tools 34.0.0 e 35.0.1).
+  O sdkmanager não funciona atrás do proxy da VM (o HttpURLConnection do
+  JDK quebra no CONNECT); os pacotes foram baixados com curl a partir de
+  `repository2-1.xml` e descompactados na mão.
+- O que passou (2026-12-10, `~/workspace/idroid-pf3/.tools/painel-validation/run.sh`
+  — reproduz os passos de `scripts/build-apk.sh` até o dex):
+  - aapt2 compile + link (res + manifest) — OK.
+  - javac `--release 8` de todo o `app/src` + `R.java` — OK (só avisos de API
+    depreciada, pré-existentes).
+  - d8 `--min-api 26` — OK, `classes.dex` gerado (111 KB).
+  - 35 testes de lógica pura de `Setup` na JVM — ALL PASS (Kryo 585, kernel
+    4.19/5.13/6.1, pisos de armazenamento e a decisão de aceitar).
+  - `build-apk.sh`: sintaxe OK; o bloco Turnip (linhas reais do script)
+    empacota `libvulkan_freedreno.so` no `base.apk`.
+  - Strings novas confirmadas no dex e no `resources.arsc`.
+- Achado de toolchain: o d8 do build-tools **34.0.0** quebra com NPE em
+  classes anônimas (`EnclosingMethod` sem método — ex.: `SetupActivity$1`,
+  `DownloadService$1`) e quebra também no código base `00723eb`, sem as
+  minhas mudanças. O d8 do build-tools **35.0.1** compila. O `build-apk.sh`
+  pega o build-tools mais novo instalado, então numa máquina com 35+ funciona;
+  só com 34, nem a base compila — a equipe Build deve fixar build-tools >= 35.
+- O que falta (precisa de outras equipes / do Mateus):
+  - APK final: `scripts/build-apk.sh` precisa de `build/android/ikernel`
+    (equipes Kernel/Build), do NDK 29 e dos binários de fwprep/GPU.
+  - No POCO F3: instalar o APK e ver o guia passar nas três checagens
+    (CPU e kernel devem passar; armazenamento continua vermelho com 4,9 GB
+    até o Mateus liberar espaço); probe do Turnip no aparelho.
