@@ -41,6 +41,22 @@ var rewriteVectors = []struct {
 	{0x99400020, 0x88DFFC20, isaRewritten, "ldapur w0,[x1]"},
 	{0xD9000020, 0xC89FFC20, isaRewritten, "stlur x0,[x1]"},
 	{0x99000020, 0x889FFC20, isaRewritten, "stlur w0,[x1]"},
+	// Regressão do bug da base LDAR/STLR (revisão do coordenador, 2026-12-10):
+	// as bases antigas 0x...FC20 embutiam Rn=1, então Rn par (0, 2, ...) saía
+	// com o registrador-base errado — ex.: ldapr x0,[x0] virava ldar x0,[x1].
+	// Os vetores antigos só cobriam Rn=1 e não pegaram. Rn=0 e Rn=2 aqui.
+	{0xF8BFC000, 0xC8DFFC00, isaRewritten, "ldapr x0,[x0]"},
+	{0xF8BFC040, 0xC8DFFC40, isaRewritten, "ldapr x0,[x2]"},
+	{0xB8BFC000, 0x88DFFC00, isaRewritten, "ldapr w0,[x0]"},
+	{0xB8BFC040, 0x88DFFC40, isaRewritten, "ldapr w0,[x2]"},
+	{0xD9400000, 0xC8DFFC00, isaRewritten, "ldapur x0,[x0]"},
+	{0xD9400040, 0xC8DFFC40, isaRewritten, "ldapur x0,[x2]"},
+	{0x99400000, 0x88DFFC00, isaRewritten, "ldapur w0,[x0]"},
+	{0x99400040, 0x88DFFC40, isaRewritten, "ldapur w0,[x2]"},
+	{0xD9000000, 0xC89FFC00, isaRewritten, "stlur x0,[x0]"},
+	{0xD9000040, 0xC89FFC40, isaRewritten, "stlur x0,[x2]"},
+	{0x99000000, 0x889FFC00, isaRewritten, "stlur w0,[x0]"},
+	{0x99000040, 0x889FFC40, isaRewritten, "stlur w0,[x2]"},
 }
 
 func TestRewriteISAWord(t *testing.T) {
