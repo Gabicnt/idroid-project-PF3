@@ -8,6 +8,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "guestmem.h"
 #include "log.h"
 #include "trap.h"
 #include "proc.h"
@@ -30,7 +31,7 @@ time_t g_start = time(nullptr);
 
 Sys copy_out(uint64_t buf, uint64_t cap, const void* src, size_t len) {
   if (cap < len) return Sys::fail(d::ENOMEM_);
-  memcpy(reinterpret_cast<void*>(buf), src, len);
+  if (!guestmem::copyout(buf, src, len)) return Sys::fail(d::EFAULT_);
   return Sys::ok(len);
 }
 
@@ -107,7 +108,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         case 11: {  // PROC_PIDPATHINFO: copies the NUL-terminated path and returns 0
           size_t len = strlen(target_path) + 1;
           if (cap < len) return Sys::fail(d::ENOMEM_);
-          memcpy(reinterpret_cast<void*>(buf), target_path, len);
+          if (!guestmem::copyout(buf, target_path, len)) return Sys::fail(d::EFAULT_);
           return Sys::ok(0);
         }
         case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID: proc_bsdinfo + proc_uniqidentifierinfo
@@ -156,7 +157,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       static const uint32_t kSizes[7] = {96, 144, 160, 248, 296, 304, 464};
       if (flavor < 0 || flavor > 6) return Sys::fail(d::EINVAL_);
       if (!proc::path_of(pid, nullptr, 0)) return Sys::fail(d::ESRCH_);
-      memset(reinterpret_cast<void*>(buf), 0, kSizes[flavor]);
+      static const uint8_t kZeros[464] = {};
+      if (!guestmem::copyout(buf, kZeros, kSizes[flavor])) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 5:   // SETCONTROL
