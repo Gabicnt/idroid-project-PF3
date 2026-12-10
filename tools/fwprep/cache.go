@@ -5,8 +5,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +17,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 )
 
@@ -29,6 +30,8 @@ import (
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
 //     ABI leaves to the platform);
+//   - rewrites, by pattern in every executable mapping, the ARMv8.3 PAuth/JSCVT (and v8.4
+//     LDAPUR/STLUR) instructions the Kryo 585 cannot execute (isa_rewrite.go);
 //   - rewrites the address-authentication instructions to their plain forms, and LDAPR to
 //     LDAR for a host without RCpc (rewriteCode);
 //   - and makes the code patches below.
@@ -66,40 +69,152 @@ var codePatches = []codePatch{
 
 var le = binary.LittleEndian
 
+// fileBytes is the bytes of one cache file, with bounds-checked reads.
+// Every access that indexes the file goes through it: a truncated or
+// corrupted cache is an error, never a panic. The file's own header
+// values (offsets, counts, sizes) are suggestions from the file, not
+// facts — they are checked against len(b) before any indexing.
+type fileBytes struct {
+	b []byte
+}
+
+// need fails when [off, off+n) runs past the end of the file. The
+// arithmetic is overflow-safe: the check is done by subtraction, never
+// by adding off+n.
+func (f fileBytes) need(off, n uint64) error {
+	if off > uint64(len(f.b)) || n > uint64(len(f.b))-off {
+		return fmt.Errorf("offset %#x + %#x beyond end of file (%#x bytes)", off, n, len(f.b))
+	}
+	return nil
+}
+
+func (f fileBytes) u32(off uint64) (uint32, error) {
+	if err := f.need(off, 4); err != nil {
+		return 0, err
+	}
+	return le.Uint32(f.b[off:]), nil
+}
+
+func (f fileBytes) u64(off uint64) (uint64, error) {
+	if err := f.need(off, 8); err != nil {
+		return 0, err
+	}
+	return le.Uint64(f.b[off:]), nil
+}
+
+// table checks a table of count entries of stride bytes at off against
+// the bytes that actually exist, by division so the check itself cannot
+// overflow (binio's Table): count > (len-off)/stride means the table
+// overruns the file.
+func (f fileBytes) table(off uint64, count uint32, stride uint64) error {
+	if off > uint64(len(f.b)) {
+		return fmt.Errorf("table at %#x beyond end of file (%#x bytes)", off, len(f.b))
+	}
+	if uint64(count) > (uint64(len(f.b))-off)/stride {
+		return fmt.Errorf("table at %#x with %d entries of %#x bytes overruns end of file (%#x bytes)", off, count, stride, len(f.b))
+	}
+	return nil
+}
+
+// add64 returns a+b and whether the sum overflowed.
+func add64(a, b uint64) (uint64, bool) {
+	s := a + b
+	return s, s < a
+}
+
+// errNotCache marks a file that maps fine but is not a dyld shared
+// cache (wrong magic): the caller skips it silently, as the loader
+// does, instead of failing the run.
+var errNotCache = errors.New("not a dyld shared cache")
+
 type mapping struct {
 	addr, size, foff, sfoff, sfsize uint64
 	initp                           uint32
 }
 
-func slideMappings(b []byte) []mapping {
-	off, count := le.Uint32(b[0x138:]), le.Uint32(b[0x13c:])
-	var out []mapping
+func slideMappings(b []byte) ([]mapping, error) {
+	f := fileBytes{b}
+	off, err := f.u32(0x138)
+	if err != nil {
+		return nil, err
+	}
+	count, err := f.u32(0x13c)
+	if err != nil {
+		return nil, err
+	}
 	if off == 0 {
-		return nil
+		return nil, nil
 	}
+	if err := f.table(uint64(off), count, 56); err != nil {
+		return nil, err
+	}
+	var out []mapping
 	for i := uint32(0); i < count; i++ {
-		p := b[off+i*56:]
-		out = append(out, mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]),
-			sfoff: le.Uint64(p[24:]), sfsize: le.Uint64(p[32:]), initp: le.Uint32(p[52:])})
+		p := b[uint64(off)+uint64(i)*56:]
+		m := mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]),
+			sfoff: le.Uint64(p[24:]), sfsize: le.Uint64(p[32:]), initp: le.Uint32(p[52:])}
+		// The mapping's bytes and its slide info must be inside the
+		// file: a header that claims more than the file holds is a
+		// truncated or corrupted cache, not a mapping to scan.
+		if err := f.need(m.foff, m.size); err != nil {
+			return nil, fmt.Errorf("slide mapping at %#x: %w", m.addr, err)
+		}
+		if err := f.need(m.sfoff, m.sfsize); err != nil {
+			return nil, fmt.Errorf("slide mapping at %#x: slide info: %w", m.addr, err)
+		}
+		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
-func plainMappings(b []byte) []mapping {
-	off, count := le.Uint32(b[0x10:]), le.Uint32(b[0x14:])
+func plainMappings(b []byte) ([]mapping, error) {
+	f := fileBytes{b}
+	off, err := f.u32(0x10)
+	if err != nil {
+		return nil, err
+	}
+	count, err := f.u32(0x14)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.table(uint64(off), count, 32); err != nil {
+		return nil, err
+	}
 	var out []mapping
 	for i := uint32(0); i < count; i++ {
-		p := b[off+i*32:]
-		out = append(out, mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]), initp: le.Uint32(p[28:])})
+		p := b[uint64(off)+uint64(i)*32:]
+		m := mapping{addr: le.Uint64(p), size: le.Uint64(p[8:]), foff: le.Uint64(p[16:]), initp: le.Uint32(p[28:])}
+		if err := f.need(m.foff, m.size); err != nil {
+			return nil, fmt.Errorf("mapping at %#x: %w", m.addr, err)
+		}
+		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
 func applySlideV5(b []byte, m mapping) (int, error) {
-	s := b[m.sfoff:]
+	f := fileBytes{b}
+	// The slide info lives at [m.sfoff, m.sfoff+m.sfsize): it must be
+	// inside the file before any of it is read.
+	if err := f.need(m.sfoff, m.sfsize); err != nil {
+		return 0, fmt.Errorf("mapping at %#x: slide info: %w", m.addr, err)
+	}
+	s := b[m.sfoff : m.sfoff+m.sfsize]
+	if len(s) < 24 {
+		return 0, fmt.Errorf("mapping at %#x: slide info too short (%d bytes)", m.addr, len(s))
+	}
 	version, pageSize, count := le.Uint32(s), le.Uint32(s[4:]), le.Uint32(s[8:])
 	if version != 5 {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
+	}
+	if pageSize == 0 {
+		return 0, fmt.Errorf("mapping at %#x: slide info has page size 0", m.addr)
+	}
+	// The page-start table (24 + count*2 bytes) must fit in the slide
+	// info; the count comes from the file, so the check is done in
+	// uint64 and never multiplies the untrusted count.
+	if 24+uint64(count)*2 > uint64(len(s)) {
+		return 0, fmt.Errorf("mapping at %#x: slide info page table (%d pages) overruns %d bytes of slide info", m.addr, count, len(s))
 	}
 	valueAdd := le.Uint64(s[16:])
 	fixed := 0
@@ -108,8 +223,28 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 		if start == pageAttrNoRebase {
 			continue
 		}
-		loc := m.foff + uint64(page)*uint64(pageSize) + uint64(start)
+		// loc is computed with overflow-checked arithmetic: the page
+		// offset and the start both come from the file, and a wrapped
+		// sum would land on the wrong bytes.
+		hi, lo := bits.Mul64(uint64(page), uint64(pageSize))
+		if hi != 0 {
+			return fixed, fmt.Errorf("mapping at %#x: page %d offset overflows", m.addr, page)
+		}
+		loc, overflow := add64(m.foff, lo)
+		if overflow {
+			return fixed, fmt.Errorf("mapping at %#x: page %d offset overflows", m.addr, page)
+		}
+		loc, overflow = add64(loc, uint64(start))
+		if overflow {
+			return fixed, fmt.Errorf("mapping at %#x: page %d start offset overflows", m.addr, page)
+		}
 		for {
+			// Every chained fixup is checked before it is read or
+			// written: the chain comes from the file, and a corrupt
+			// chain would otherwise walk past the end of the file.
+			if err := f.need(loc, 8); err != nil {
+				return fixed, fmt.Errorf("mapping at %#x: chained fixup: %w", m.addr, err)
+			}
 			raw := le.Uint64(b[loc:])
 			offset := raw & (1<<34 - 1)
 			next := (raw >> 52) & 0x7FF
@@ -130,15 +265,57 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 	return fixed, nil
 }
 
-func rewriteTpidrro(b []byte, m mapping) int {
+func rewriteTpidrroRange(b []byte, m mapping, start, end uint64) int {
 	n := 0
-	for off := m.foff; off+4 <= m.foff+m.size; off += 4 {
+	// Clamp the range to the file: a mapping whose range runs past the
+	// end of a truncated file scans only the bytes that exist.
+	if start > uint64(len(b)) {
+		return 0
+	}
+	if end > uint64(len(b)) {
+		end = uint64(len(b))
+	}
+	for off := start; off+4 <= end; off += 4 {
 		if w := le.Uint32(b[off:]); w&mrsTpidrroMask == mrsTpidrro {
 			le.PutUint32(b[off:], movFromX18|(w&0x1F))
 			n++
 		}
 	}
 	return n
+}
+
+func rewriteTpidrro(b []byte, m mapping) int {
+	return rewriteTpidrroRange(b, m, m.foff, m.foff+m.size)
+}
+
+// scanChunkSize is the scan chunk: 64 MiB. A multiple of 4, so every chunk
+// boundary falls on a word boundary relative to the range start and no
+// 4-byte word is split across chunks — the parallel scan reads exactly the
+// same words as the single-thread scan.
+const scanChunkSize = 64 << 20
+
+// scanChunks splits the file range [start, end) into chunks of at most
+// chunkSize bytes. chunkSize is rounded down to a multiple of 4 (at least
+// 4), so every chunk starts on a word boundary relative to the range start;
+// the chunks tile the range exactly once, with no gaps and no overlap, and
+// the last chunk is clamped to the end of the range (a trailing partial
+// word, if the size is not a multiple of 4, is skipped by the scan loop
+// exactly as in the single-thread scan).
+func scanChunks(start, end, chunkSize uint64) [][2]uint64 {
+	chunkSize &^= 3
+	if chunkSize == 0 {
+		chunkSize = 4
+	}
+	var out [][2]uint64
+	for s := start; s < end; {
+		e := s + chunkSize
+		if e > end {
+			e = end
+		}
+		out = append(out, [2]uint64{s, e})
+		s = e
+	}
+	return out
 }
 
 // With the address keys off (ikernel turns them off on a host that has them) an
@@ -334,14 +511,132 @@ func installName(b []byte, cmds [][3]uint64) string {
 	return ""
 }
 
+// isaSections returns the file-offset ranges of the instruction sections of
+// the images whose Mach-O header lies in the executable mapping m — the
+// ranges the pattern scan (rewriteISA, and the tpidrro pass with it) looks
+// at. The header walk mirrors rewriteCode's: only sections flagged
+// S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS count, and an image
+// in codeKeep (corecrypto: its FIPS self-test hashes its own __TEXT)
+// contributes no sections at all, so the scan never touches it. A mapping
+// with no Mach-O header (the stubs' own mappings, handled by rewriteStubs
+// in rewriteCode) contributes nothing: the scan used to walk the whole
+// mapping, which also rewrote pattern-matching words in strings, constants
+// and data — false positives the section walk does not produce.
+func isaSections(b []byte, m mapping) [][2]uint64 {
+	var out [][2]uint64
+	end := m.foff + m.size
+	for h := m.foff; h+32 <= end; h += 0x1000 {
+		if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
+			continue
+		}
+		ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
+		if cmdsEnd > end {
+			continue
+		}
+		// The load commands: (offset, cmd, size) of each that fits.
+		var cmds [][3]uint64
+		for i, lc := uint32(0), h+32; i < ncmds && lc+8 <= cmdsEnd; i++ {
+			cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
+			if size < 8 || lc+size > cmdsEnd {
+				break
+			}
+			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
+			lc += size
+		}
+		if codeKeep[installName(b, cmds)] {
+			continue
+		}
+		for _, c := range cmds {
+			lc, size := c[0], c[2]
+			if c[1] != lcSegment64 || size < 72 {
+				continue
+			}
+			nsects := uint64(le.Uint32(b[lc+64:]))
+			for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
+				addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
+				if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+					continue
+				}
+				from := m.foff + addr - m.addr
+				out = append(out, [2]uint64{from, from + ssize})
+			}
+		}
+	}
+	return out
+}
+
+// scanJob is one chunk of one instruction section of one executable mapping
+// of one mapped cache file: the unit the scan pool runs. res is the job's
+// own result slot (one slot per job, written only by the worker that runs
+// it), so no lock is needed to collect the results.
+type scanJob struct {
+	b          []byte
+	m          mapping
+	start, end uint64
+	opts       isaRewriteOptions
+	res        *scanResult
+}
+
+type scanResult struct {
+	tpidrro int
+	counts  isaCounts
+}
+
+// runScanJobs runs the jobs on the one worker pool (`workers` goroutines,
+// the same pool that used to prepare one file each) and waits for them
+// all. The scan of a chunk is the tpidrro rewrite plus the ISA rewrite
+// over that chunk's range; chunks are independent (each word is read and
+// written by exactly one chunk), so the results add up to the
+// single-thread scan. There is no second pool: this is the pool, and the
+// slide and the code patches stay sequential in the caller.
+func runScanJobs(jobs []scanJob) {
+	if len(jobs) == 0 {
+		return
+	}
+	next := make(chan scanJob)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range next {
+				j.res.tpidrro = rewriteTpidrroRange(j.b, j.m, j.start, j.end)
+				j.res.counts = rewriteISARange(j.b, j.m, j.start, j.end, j.opts)
+			}
+		}()
+	}
+	for _, j := range jobs {
+		next <- j
+	}
+	close(next)
+	wg.Wait()
+}
+
 func applyCodePatches(b []byte) (int, error) {
 	done := 0
+	mappings, err := plainMappings(b)
+	if err != nil {
+		return done, err
+	}
 	for _, p := range codePatches {
-		for _, m := range plainMappings(b) {
-			if p.addr < m.addr || p.addr >= m.addr+m.size {
+		for _, m := range mappings {
+			// Overflow-safe range check: p.addr must be inside the
+			// mapping, computed by subtraction so m.addr+m.size can
+			// never wrap.
+			if p.addr < m.addr || p.addr-m.addr >= m.size {
 				continue
 			}
 			off := m.foff + p.addr - m.addr
+			// The patch words must be inside the file: a patch at the
+			// very end of a truncated mapping would otherwise read
+			// and write past the end.
+			f := fileBytes{b}
+			if err := f.need(off, 4*uint64(len(p.words))); err != nil {
+				return done, fmt.Errorf("patch at %#x: %w", p.addr, err)
+			}
+			if err := f.need(off, 4*uint64(len(p.expect))); err != nil {
+				return done, fmt.Errorf("patch at %#x: %w", p.addr, err)
+			}
 			same := true
 			for i, w := range p.words {
 				same = same && le.Uint32(b[off+uint64(i)*4:]) == w
@@ -402,9 +697,70 @@ func hostHWCap(bit uint64) bool {
 	return true
 }
 
+// mappedCacheFile is one cache file, mapped shared and writable, held open
+// across the phases of prepareCache: the slide runs first (sequential, per
+// file), then the parallel scan runs over all files' chunks, then the code
+// patches (sequential, per file).
+type mappedCacheFile struct {
+	path string
+	f    *os.File
+	b    []byte
+}
+
+func (m *mappedCacheFile) close() {
+	if m.b != nil {
+		syscall.Munmap(m.b)
+		m.b = nil
+	}
+	if m.f != nil {
+		m.f.Close()
+		m.f = nil
+	}
+}
+
+func mapCacheFile(path string) (*mappedCacheFile, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if info.Size() < 0x200 {
+		f.Close()
+		return nil, fmt.Errorf("%s: file too small (%d bytes), not a shared cache", filepath.Base(path), info.Size())
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	// Validate the magic on open, like the loader does: a file that
+	// is not a cache is skipped by the caller, not prepared.
+	if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+		syscall.Munmap(b)
+		f.Close()
+		return nil, errNotCache
+	}
+	return &mappedCacheFile{path: path, f: f, b: b}, nil
+}
+
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
-// use for (the symbols, the atlas).
-func prepareCache(dir string, o Options, progress func(done, total int)) error {
+// use for (the symbols, the atlas). Three phases, in the same order per file
+// as before (slide, then scan, then code patches):
+//
+//   - Phase 1, sequential: map each file and apply slide info v5.
+//   - Phase 2, the one worker pool: the scan (tpidrro + ISA rewrite) over
+//     every executable mapping, in 64 MiB chunks (runScanJobs).
+//   - Phase 3, sequential: the code patches, then unmap.
+//
+// The scan used to run single-thread, one file per worker; now the pool runs chunks of mappings instead, which keeps all
+// `workers` busy even on the one big file (the subcaches are small and
+// uneven). The first error is returned after every file has been visited,
+// as before; progress counts files, as before.
+func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(done, total int)) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -421,63 +777,131 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 			files = append(files, p)
 		}
 	}
-	// The files are independent of each other: `workers` at once.
-	var done atomic.Int64
 	var failure error
-	var mu sync.Mutex
-	next := make(chan string)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for p := range next {
-				err := prepareCacheFile(p, o)
-				mu.Lock()
-				if err != nil && failure == nil {
-					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
-				}
-				n := int(done.Add(1))
-				if progress != nil {
-					progress(n, len(files))
-				}
-				mu.Unlock()
-			}
-		}()
+	// The target's measured RCpc (isaRewriteOptions.hostLRCPC, from p0probe
+	// on the POCO F3) overrides the host's auto-detected Options.Ldar: the
+	// phone's kernel (4.19) does not report HWCAP_LRCPC, so auto-detection
+	// would rewrite LDAPR to LDAR even though the Kryo 585 runs LDAPR
+	// natively. Without this, rewriteCode would undo the LDAPR-kept
+	// optimization in every instruction section.
+	codeOpts := o
+	if opts.hostLRCPC {
+		codeOpts.Ldar = false
 	}
+	done := 0
+	report := func() {
+		done++
+		if progress != nil {
+			progress(done, len(files))
+		}
+	}
+	// Phase 1: slide, sequential. A file that is not a cache file or whose
+	// slide fails is counted as done here and skipped from the scan.
+	var open []*mappedCacheFile
 	for _, p := range files {
-		next <- p
+		mf, err := mapCacheFile(p)
+		if err != nil {
+			if errors.Is(err, errNotCache) {
+				report()
+				continue
+			}
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+			}
+			report()
+			continue
+		}
+		slideFailed := false
+		slide, err := slideMappings(mf.b)
+		if err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+			}
+			slideFailed = true
+		} else {
+			for _, m := range slide {
+				if m.sfsize == 0 {
+					continue
+				}
+				if _, err := applySlideV5(mf.b, m); err != nil {
+					if failure == nil {
+						failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+					}
+					slideFailed = true
+					break
+				}
+			}
+		}
+		// The upstream section rewrite (rewriteCode), once per mapping:
+		// running it per chunk would redo the section walk per chunk.
+		// It runs before the parallel scan, as in the old single-thread
+		// scan: rewriteCode's outputs match none of
+		// rewriteISA's patterns, so the order is irrelevant to the
+		// bytes, but the section pass must see the slid file.
+		if mappings, err := plainMappings(mf.b); err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+			}
+			slideFailed = true
+		} else {
+			for _, m := range mappings {
+				if m.initp&4 != 0 {
+					rewriteCode(mf.b, m, codeOpts)
+				}
+			}
+		}
+		if slideFailed {
+			mf.close()
+			report()
+			continue
+		}
+		open = append(open, mf)
 	}
-	close(next)
-	wg.Wait()
+	// Phase 2: the scan, on the one pool. The instruction sections
+	// (isaSections) of every executable mapping of every open file, in
+	// 64 MiB chunks; each chunk writes only its own words, so the results
+	// add up to the single-thread scan. The result slots are allocated up
+	// front: taking &results[i] after an append would break if the append
+	// reallocated the slice.
+	var jobs []scanJob
+	for _, mf := range open {
+		mappings, err := plainMappings(mf.b)
+		if err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(mf.path), err)
+			}
+			continue
+		}
+		for _, m := range mappings {
+			if m.initp&4 == 0 { // not VM_PROT_EXECUTE
+				continue
+			}
+			for _, s := range isaSections(mf.b, m) {
+				for _, c := range scanChunks(s[0], s[1], scanChunkSize) {
+					jobs = append(jobs, scanJob{b: mf.b, m: m, start: c[0], end: c[1], opts: opts})
+				}
+			}
+		}
+	}
+	results := make([]scanResult, len(jobs))
+	for i := range jobs {
+		jobs[i].res = &results[i]
+	}
+	runScanJobs(jobs)
+	// Phase 3: code patches, sequential, then unmap.
+	for _, mf := range open {
+		if _, err := applyCodePatches(mf.b); err != nil && failure == nil {
+			failure = fmt.Errorf("%s: %w", filepath.Base(mf.path), err)
+		}
+		mf.close()
+		report()
+	}
 	return failure
 }
 
-func prepareCacheFile(path string, o Options) error {
-	return mapFile(path, func(b []byte) error {
-		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
-			return nil
-		}
-		for _, m := range slideMappings(b) {
-			if m.sfsize == 0 {
-				continue
-			}
-			if _, err := applySlideV5(b, m); err != nil {
-				return err
-			}
-		}
-		for _, m := range plainMappings(b) {
-			if m.initp&4 != 0 {
-				rewriteTpidrro(b, m)
-				rewriteCode(b, m, o)
-			}
-		}
-		_, err := applyCodePatches(b)
-		return err
-	})
-}
-
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
+// A file too small to hold the 0x200-byte header is an error, not a
+// silent skip: a truncated cache must fail loudly.
 func mapFile(path string, fn func(b []byte) error) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -485,8 +909,11 @@ func mapFile(path string, fn func(b []byte) error) error {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() < 0x200 {
+	if err != nil {
 		return err
+	}
+	if info.Size() < 0x200 {
+		return fmt.Errorf("%s: file too small (%d bytes), not a shared cache", filepath.Base(path), info.Size())
 	}
 	b, err := syscall.Mmap(int(f.Fd()), 0, int(info.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
@@ -497,7 +924,7 @@ func mapFile(path string, fn func(b []byte) error) error {
 }
 
 // patchCache makes the code patches alone, in a prepared cache: for a patch added since.
-func patchCache(dir string) error {
+func patchCache(dir string, opts isaRewriteOptions) error {
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -509,6 +936,9 @@ func patchCache(dir string) error {
 		if err := mapFile(p, func(b []byte) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
+			}
+			if _, err := rewriteISA(b, opts); err != nil {
+				return err
 			}
 			_, err := applyCodePatches(b)
 			return err
@@ -559,18 +989,24 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	// -target-lrcpc: the target host implements FEAT_LRCPC (the Kryo 585
+	// does — p0probe measures `ldapr` passing on the POCO F3), so LDAPR is
+	// left native instead of rewritten to the stronger LDAR. Default off:
+	// without the flag the rewrite is kept, which is always safe.
+	targetLRCPC := fl.Bool("target-lrcpc", false, "target host has RCpc: leave LDAPR native")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()
 	}
 	dir := fl.Arg(0)
+	opts := isaRewriteOptions{hostLRCPC: *targetLRCPC}
 	if *patchOnly {
-		return patchCache(dir)
+		return patchCache(dir, opts)
 	}
 	if *from != "" {
 		if err := cloneCache(*from, dir); err != nil {
 			return err
 		}
 	}
-	return prepareCache(dir, o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
+	return prepareCache(dir, o, opts, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
 }

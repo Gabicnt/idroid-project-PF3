@@ -53,6 +53,9 @@ static void probe_isa(void) {
   PROBE("fjcvtzs", ".arch armv8.3-a\n fmov d0, #1.0\n fjcvtzs w9, d0" ::: "d0", "x9");
   PROBE("fp16 fadd h", ".arch armv8.2-a+fp16\n fadd h0, h0, h0" ::: "d0");
   PROBE("dotprod sdot", ".arch armv8.2-a+dotprod\n sdot v0.4s, v1.16b, v2.16b" ::: "v0");
+  PROBE("ldapur (v8.4)", ".arch armv8.4-a\n ldapur %0, [%1]" : "=r"(w) : "r"(p) : "memory");
+  PROBE("stlur (v8.4)", ".arch armv8.4-a\n stlur %0, [%1]" :: "r"(w), "r"(p) : "memory");
+  PROBE("ldapur w/imm", ".arch armv8.4-a\n ldapur %0, [%1, #-8]" : "=r"(w) : "r"(p) : "memory");
   PROBE("tpidrro_el0 read", "mrs %0, tpidrro_el0" : "=r"(w));
   PROBE("cntvct_el0 read", "mrs %0, cntvct_el0" : "=r"(w));
   // Turn the address keys off (Linux 5.13+): authentication then passes unsigned pointers.
@@ -64,6 +67,20 @@ static void probe_isa(void) {
     w = 0x1234;
     PROBE("  autia unsigned", ".arch armv8.3-a\n autia %0, %1" : "+r"(w) : "r"(v));
     printf("  autia left pointer unchanged: %s\n", w == 0x1234 ? "yes" : "no");
+  }
+  // ID_AA64ISAR1_EL1 is readable at EL0: LRCPC bits 23:20 (0 absent, 1 RCpc,
+  // 2 RCpc+LRCPC2), JSCVT bits 11:8, APA bits 7:4, DPB bits 3:0.
+  uint64_t isar1 = 0;
+  if (sigsetjmp(jb, 1) == 0) {
+    __asm__ volatile("mrs %0, ID_AA64ISAR1_EL1" : "=r"(isar1));
+    printf("  ID_AA64ISAR1_EL1: 0x%016llx  LRCPC=%llu JSCVT=%llu APA=%llu DPB=%llu\n",
+           (unsigned long long)isar1,
+           (unsigned long long)((isar1 >> 20) & 0xf),
+           (unsigned long long)((isar1 >> 8) & 0xf),
+           (unsigned long long)((isar1 >> 4) & 0xf),
+           (unsigned long long)(isar1 & 0xf));
+  } else {
+    printf("  ID_AA64ISAR1_EL1: SIGILL (not readable at EL0)\n");
   }
 }
 

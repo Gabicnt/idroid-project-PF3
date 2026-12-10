@@ -27,6 +27,9 @@
 #include "isa_compat.h"
 #include "kevent.h"
 #include "guestmem.h"
+#include "isa_emulate.h"
+#include "isa_patch.h"
+#include "isa_ucontext.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -506,6 +509,11 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
 bool emulate_sysreg(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
+  // The faulting instruction was fetched from this page, so a genuine
+  // SIGILL always has its PC inside the guest range; a PC outside it
+  // cannot be read safely — decline instead of faulting inside the
+  // handler, and let the caller crash-report the guest.
+  if (!vm::range_in_guest(m.pc, 4)) return false;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), 4);
   if ((insn & 0xFFD00000) != 0xD5100000) return false;  // MSR/MRS (op0=2/3)
   bool read = insn & (1u << 21);
@@ -525,6 +533,78 @@ bool emulate_sysreg(ucontext_t* uc) {
   }
   if (read && rt != 31) m.regs[rt] = value;
   m.pc += 4;
+  return true;
+}
+
+// Guest memory for the SIGILL emulator (kernel/isa_emulate.h): a load/store
+// only touches the guest's reservation, which is mapped in this process.
+bool isa_mem_load(uint64_t addr, unsigned size, uint64_t* out) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  // size is 1, 2, 4 or 8 (the LDAPUR/STLUR family loads bytes and
+  // halfwords too); copy exactly that many bytes into the low half.
+  uint64_t v = 0;
+  memcpy(&v, reinterpret_cast<void*>(addr), size);
+  *out = v;
+  return true;
+}
+
+bool isa_mem_store(uint64_t addr, unsigned size, uint64_t value) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  memcpy(reinterpret_cast<void*>(addr), &value, size);
+  return true;
+}
+
+// The SIGILL fallback (Passo 4): an ARMv8.3 PAuth/JSCVT instruction the
+// Kryo 585 cannot execute — the static rewrite covers the shared cache, this
+// covers code outside it (JIT). Emulates, resumes after the instruction,
+// and patches the site on the first trap (kernel/isa_patch.h) so later
+// executions run natively. FJCVTZS is emulated by the upstream jscvt
+// (kernel/isa_compat.cpp), which accumulates the FPSR exception bits like
+// the hardware; the PF3 emulator (kernel/isa_emulate.cpp) sets NZCV only.
+// Faults are counted per class + top-N by PC in the patcher; the first
+// fault of each class is logged (the JIT can fault thousands of times a
+// second, so it stays silent after that).
+bool emulate_sigill(ucontext_t* uc) {
+  uint64_t pc = uc->uc_mcontext.pc;
+  // The faulting instruction was fetched from this page, so a genuine
+  // SIGILL always has its PC inside the guest range; a PC outside it
+  // cannot be read safely — decline instead of faulting inside the
+  // handler, and let the caller crash-report the guest.
+  if (!vm::range_in_guest(pc, 4)) return false;
+  uint32_t insn;
+  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+  // FJCVTZS: the upstream jscvt emulates it with FPSR + NZCV, like the
+  // hardware (tests/guest/isa.c check_conversion requires
+  // (fpsr & 0x9f) == flags). If jscvt declines (FPCR AH/FIZ, a trapping
+  // FP exception) nothing here may execute the instruction: decline
+  // outright instead of letting the PF3 emulator run it. The site is
+  // still patched below, so later executions run the stub natively.
+  if ((insn & 0xFFFFFC00) == 0x1E7E0000) {
+    if (!isa_compat::emulate(uc)) return false;
+  } else {
+    IsaRegs regs;
+    isa_regs_from_ucontext(uc, &regs);
+    static const IsaMem mem{isa_mem_load, isa_mem_store};
+    if (!isa_emulate_sigill(insn, &regs, &mem)) {
+      isa_patch_count(pc, insn, false);
+      return false;
+    }
+    isa_regs_to_ucontext(&regs, uc);
+  }
+  isa_patch_count(pc, insn, true);
+  static std::atomic<bool> logged[static_cast<size_t>(IsaPatchClass::kCount)]{};
+  IsaPatchClass cls = isa_patch_classify(insn);
+  bool expect = false;
+  if (logged[static_cast<size_t>(cls)].compare_exchange_strong(expect, true)) {
+    logf("ikernel: SIGILL fallback emulated %#x at %#llx", insn,
+         (unsigned long long)pc);
+  }
+  // Patch-on-first-trap (issue #5): best-effort, never fails the emulation.
+  if (isa_patch_site(pc, insn)) {
+    // A runtime patch modified guest code: keep the RO-cache dirty flag
+    // accurate (see vm.cpp: the prepared cache is known to have changed).
+    vm::note_ro_cache_write(pc, 4);
+  }
   return true;
 }
 
@@ -564,6 +644,9 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
     log_guest_frames(m.regs[29]);
   }
+  // The SIGILL patch stats ride along with the thread dump: per-class
+  // fault counts, patched sites, and the top faulting PCs.
+  isa_patch_stats_log(logf);
   errno = saved;
 }
 
@@ -639,6 +722,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
+      // Fused dispatch: the PF3 patch-on-first-trap first (it emulates
+      // and patches the site, so later executions run natively); the
+      // upstream emulator only as a fallback for what the patcher
+      // declines (LDRAA out of range, corecrypto, ...); the sysreg
+      // emulator last. The ILL_ILLOPC gate applies only to the
+      // fallback, not to the PF3 path.
+      if (emulate_sigill(uc)) return;
       if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
