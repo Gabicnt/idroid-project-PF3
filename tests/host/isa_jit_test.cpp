@@ -26,7 +26,7 @@
 // no PAuth at all, can hit.)
 //
 // The fjcvtzs stub words are the golden words of tools/fwprep/fjcv_stub.go
-// (fjcv_stub_test.go); only word 35 (the return branch) depends on the
+// (fjcv_stub_test.go); only word 57 (the return branch) depends on the
 // addresses and is recomputed here for the real buffer.
 
 #include <cstdint>
@@ -260,6 +260,80 @@ void test_fjcv_gate_jit() {
   ok(run(2.0) == 0, "jit fjcv gate: 2.0 again -> 0");
 }
 
+// The FPSR the stub accumulates (melhor-dos-dois §2b), end to end: the
+// site is followed by a CSEL, so the NZCV gate forces the PLAIN stub —
+// the fast entry's hardware FCVTZS would set the FPSR bits itself and
+// mask a bug in the slow body. FPSR is captured by the JIT code itself
+// (mrs fpsr right after the conversion), so nothing between the stub and
+// the read can touch it. Each vector runs twice: the first run patches
+// the site (emulated, no FPSR), the second runs the stub and is measured.
+struct FjcvFpsrArgs {
+  double in;        // 0
+  int32_t out;      // 8
+  int32_t out_csel; // 12
+  uint32_t fpsr;    // 16
+};
+
+void test_fjcvtzs_fpsr_jit() {
+  fprintf(stderr, "-- test_fjcvtzs_fpsr_jit (emulated=%ld)\n", g_emulated);
+  // A fresh site (offset 64 words in): the gate test's site is at the
+  // page start and already patched.
+  uint32_t code[] = {
+      0xFD400000,  // ldr d0, [x0]
+      0x1E7E0001,  // fjcvtzs w1, d0
+      0x1A9F1022,  // csel w2, w1, wzr, ne (NZCV consumer -> plain stub)
+      0xB9000801,  // str w1, [x0, #8]
+      0xB9000C02,  // str w2, [x0, #12]
+      0xD53B4421,  // mrs x1, fpsr
+      0xB9001001,  // str w1, [x0, #16]
+      0xD65F03C0,  // ret
+  };
+  emit(code, sizeof code / 4, 64);
+  auto jit = reinterpret_cast<JitFn>(g_code + 64 * 4);
+  auto run = [&](uint64_t bits, bool fz) {
+    FjcvFpsrArgs a{};
+    memcpy(&a.in, &bits, 8);
+    uint64_t fpcr = 0;
+    asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+    if (fz) asm volatile("msr fpcr, %0" : : "r"(fpcr | (1ull << 24)));
+    asm volatile("msr fpsr, xzr");
+    jit(&a);  // first run: emulates (or stub) and patches the site
+    asm volatile("msr fpsr, xzr");
+    jit(&a);  // second run: the plain stub; FPSR is measured here
+    if (fz) asm volatile("msr fpcr, %0" : : "r"(fpcr));
+    return a;
+  };
+  struct Vec {
+    uint64_t bits;
+    int32_t want;
+    int exact;    // Z: 1 iff exact
+    uint32_t fpsr;  // (fpsr & 0x9f): Invalid 0x01, Inexact 0x10, InputDenormal 0x80
+    bool fz;
+    const char* name;
+  };
+  for (const Vec& v : {
+           Vec{0x4045000000000000ULL, 42, 1, 0x00, false, "42.0 exact"},
+           Vec{0xC045C00000000000ULL, -43, 0, 0x10, false, "-43.5 inexact"},
+           Vec{0x8000000000000000ULL, 0, 0, 0x00, false, "-0.0"},
+           Vec{0x41F0000000300000ULL, 3, 0, 0x01, false, "wraps past 2^32"},
+           Vec{0x7FF8000000000000ULL, 0, 0, 0x01, false, "NaN"},
+           Vec{0x41E0000000000000ULL, INT32_MIN, 0, 0x01, false, "+2^31 (e==31 Invalid)"},
+           Vec{0xC1E0000000000000ULL, INT32_MIN, 1, 0x00, false, "-2^31 exact"},
+           Vec{0x0000000000000001ULL, 0, 0, 0x10, false, "min subnormal"},
+           Vec{0x0000000000000001ULL, 0, 0, 0x80, true, "min subnormal, FPCR.FZ"},
+           Vec{0x0000000000000000ULL, 0, 1, 0x00, false, "+0.0 exact"},
+       }) {
+    FjcvFpsrArgs a = run(v.bits, v.fz);
+    char name[128];
+    snprintf(name, sizeof name, "jit fjcvtzs fpsr: %s value", v.name);
+    ok(a.out == v.want, name);
+    snprintf(name, sizeof name, "jit fjcvtzs fpsr: %s fpsr %#x", v.name, v.fpsr);
+    ok((a.fpsr & 0x9f) == v.fpsr, name);
+    snprintf(name, sizeof name, "jit fjcvtzs fpsr: %s csel (NZCV)", v.name);
+    ok(a.out_csel == (v.exact ? 0 : v.want), name);
+  }
+}
+
 struct LdArgs {
   uint64_t* cell;
   uint64_t out;
@@ -419,20 +493,25 @@ void test_ldapur_jit() {
 }
 
 // The fjcvtzs stub, exactly as tools/fwprep/fjcv_stub.go emits it for
-// fjcvtzs w18, d19 (scratches x16, x17, x15, x14); word 47 is recomputed for the
+// fjcvtzs w18, d19 (scratches x16, x17, x15, x14); word 57 is recomputed for the
 // real addresses. Layout: site at word 0 (`b stub`), return code at word 1,
 // stub at word 64.
-const uint32_t kStubGolden[56] = {
-    0xA9BF47F0, 0xA9BF3BEF, 0x9E660270, 0xD374FA11, 0xF11FFE3F, 0x54000560,
-    0xB4000551, 0xD10FFE31, 0xF100023F, 0x540004EB, 0xF101523F, 0x540004AA,
-    0xD340CE0F, 0xEA10021F, 0x9A9F57F0, 0xB24C01EF, 0xF100D23F, 0x5400022C,
-    0xF100823F, 0x5400042A, 0xCB1103F1, 0x9100D231, 0xD280002E, 0x9AD121CE,
-    0xD10005CE, 0xEA0E01FF, 0x9A9F17EE, 0x9AD125EF, 0xF100563F, 0x54000121,
-    0xF24079FF, 0x9A9F01CE, 0x8A1001CE, 0x14000005, 0xD280000E, 0xD100D231,
-    0x9AD121EF, 0x14000001, 0xB4000090, 0x2A0F03F2, 0x4B1203F2, 0x14000002,
-    0x2A0F03F2, 0xD36285CE, 0xD51B420E, 0xA8C13BEF, 0xA8C147F0, 0x17FFFBD2,
-    0xF100021F, 0x9A9F17EE, 0x52800012, 0x17FFFFF8, 0xD280000E, 0xCB1103F1,
-    0x9100D231, 0x17FFFFE4,
+const uint32_t kStubGolden[85] = {
+    0xA9BF47F0, 0xA9BF3BEF, 0x9E660270, 0xD374FA11, 0xF11FFE3F, 0x54000800,
+    0xB4000831, 0xD10FFE31, 0xF100023F, 0x540008EB, 0xF101523F, 0x5400074A,
+    0xD340CE0F, 0xEA10021F, 0x9A9F57F0, 0xB24C01EF, 0xF100D23F, 0x540002EC,
+    0xF100823F, 0x5400056A, 0xCB1103F1, 0x9100D231, 0xD280002E, 0x9AD121CE,
+    0xD10005CE, 0xEA0E01FF, 0x9A9F17EE, 0x9AD125EF, 0xF100563F, 0x540006A1,
+    0xF24079FF, 0x9A9F01CE, 0x8A1001CE, 0xD2800031, 0x54000161, 0xB4000150,
+    0xD2800211, 0xB400010E, 0xD2800011, 0x14000006, 0xD280000E, 0xD100D231,
+    0x9AD121EF, 0xD2800031, 0x14000001, 0xB4000090, 0x2A0F03F2, 0x4B1203F2,
+    0x14000002, 0x2A0F03F2, 0xD36285CE, 0xD51B420E, 0xD53B442E, 0xAA1101CE,
+    0xD51B442E, 0xA8C13BEF, 0xA8C147F0, 0x17FFFBC8, 0xF100021F, 0x9A9F17EE,
+    0x52800012, 0x17FFFFF5, 0xD280000E, 0xCB1103F1, 0x9100D231, 0x14000001,
+    0x9AD125EF, 0xD2800031, 0x17FFFFE9, 0xD2800031, 0x17FFFFF4, 0xD340CE0F,
+    0xB4FFFE4F, 0xD53B440F, 0xD35861EF, 0xEA0F01FF, 0xD2801011, 0xD280020F,
+    0x9A8F1231, 0x17FFFFEB, 0xD2800211, 0x17FFFFE9, 0xD2800211, 0xCB0E1231,
+    0x17FFFFD9,
 };
 
 struct StubArgs {
@@ -448,10 +527,10 @@ void test_fjcv_stub_jit() {
   fprintf(stderr, "-- test_fjcv_stub_jit (emulated=%ld)\n", g_emulated);
   uint64_t base = reinterpret_cast<uint64_t>(g_code);
   uint64_t site = base, stub = base + 64 * 4, ret = base + 4;
-  uint32_t stub_words[56];
+  uint32_t stub_words[85];
   memcpy(stub_words, kStubGolden, sizeof stub_words);
-  stub_words[47] = branch(stub + 47 * 4, ret);
-  emit(stub_words, 56, 64);
+  stub_words[57] = branch(stub + 57 * 4, ret);
+  emit(stub_words, 85, 64);
   // Site: `b stub`; return path: store w18, save NZCV and the scratches.
   uint32_t code[] = {
       branch(site, stub),  // 0: b stub
@@ -549,6 +628,7 @@ int main() {
   test_pac_jit();
   test_fjcvtzs_jit();
   test_fjcv_gate_jit();
+  test_fjcvtzs_fpsr_jit();
   test_ldraa_jit();
   test_branch_auth_jit();
   test_ldapur_jit();

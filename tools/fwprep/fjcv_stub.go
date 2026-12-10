@@ -32,6 +32,18 @@ import "fmt"
 // also left them unchanged. Both now set 0::z::00 (emulator:
 // kernel/isa_emulate.cpp, isa_fjcvtzs_exact).
 //
+// It also accumulates the FPSR exception bits the hardware sets (ARM ARM
+// C7.2.119, and tests/guest/isa.c check_conversion, which requires
+// (fpsr & 0x9f) == flags): Invalid (bit 0) for NaN/Inf and for a value
+// out of int32 range, Inexact (bit 4) for a fraction or a subnormal, and
+// InputDenormal (bit 7) for a subnormal flushed with FPCR.FZ set; -0.0
+// and exact integers set nothing. Each path leaves its exception bits in
+// scratch b (dead at Ldone — b is the shift, consumed by then), and Ldone
+// does `mrs d, fpsr; orr d, d, b; msr fpsr, d` after delivering NZCV (d
+// is dead after the `msr nzcv`). The 4-word fast entry is unchanged: it
+// runs the hardware FCVTZS, which sets the FPSR bits itself, and the
+// exact case it takes has no exception to accumulate.
+//
 // The stub preserves everything else the site's instruction would: all GPRs
 // except Wd (the scratches are saved on the stack), all FP/SIMD registers
 // (only Dn is read, via fmov), and SP (32 bytes of frame, 16-byte aligned
@@ -43,8 +55,8 @@ import "fmt"
 // x9}, skipping Rd — a scratch that aliases Rd would have its restore
 // overwrite the result. x18 is never used: it is the guest's thread pointer.
 
-const fjcvStubLen = 56     // words, plain stub (correct NZCV everywhere)
-const fjcvStubFastLen = 60 // words, with the 4-word fast entry (§2.1 below)
+const fjcvStubLen = 85     // words, plain stub (correct NZCV and FPSR everywhere)
+const fjcvStubFastLen = 89 // words, with the 4-word fast entry (§2.1 below)
 
 // fjcvFastEntry is the JSC fast path (tradutor-fastpaths.md §2, fast-paths.md
 // §2.1 as adapted here): FCVTZS + CMP SXTW + B.NE, with the MOV elided —
@@ -152,7 +164,7 @@ func (b *fjcvBuilder) build() ([]uint32, error) {
 // retAddr is out of the B instruction's +-128 MiB range from the stub.
 // With fast=true the 4-word JSC fast entry (§2.1) is prepended: the stub is
 // 60 words and the slow body starts at LslowBody. With fast=false the stub
-// is the plain 56-word body. The caller decides fast from the NZCV audit:
+// is the plain 85-word body. The caller decides fast from the NZCV audit:
 // fast only where no guest code consumes NZCV after the site.
 func fjcvStub(rd, rn int, retAddr, stubAddr uint64, fast bool) ([]uint32, error) {
 	a, b, c, d := fjcvScratches(rd)
@@ -169,13 +181,13 @@ func fjcvStub(rd, rn int, retAddr, stubAddr uint64, fast bool) ([]uint32, error)
 	w.emit(0x9E660000 | uint32(rn)<<5 | uint32(a))         // fmov a, Dn
 	w.emit(0xD3400000 | 52<<16 | 62<<10 | uint32(a)<<5 | uint32(b)) // ubfx b, a, #52, #11
 	w.emit(0xF1000000 | 0x7FF<<10 | uint32(b)<<5 | 31)     // cmp b, #0x7FF
-	w.branchCond(0x0, "Lzero")                             // b.eq Lzero (NaN/Inf)
-	w.cbz(uint32(b), "Lzero")                              // cbz b, Lzero (subnormal/zero)
+	w.branchCond(0x0, "LzeroInv")                          // b.eq LzeroInv (NaN/Inf: Invalid)
+	w.cbz(uint32(b), "LzeroSub")                           // cbz b, LzeroSub (subnormal/zero)
 	w.emit(0xD1000000 | 1023<<10 | uint32(b)<<5 | uint32(b)) // sub b, b, #1023 (b = e)
 	w.emit(0xF1000000 | uint32(b)<<5 | 31)                 // cmp b, #0
-	w.branchCond(0xB, "Lzero")                             // b.lt Lzero (|x| < 1)
+	w.branchCond(0xB, "LzeroInex")                         // b.lt LzeroInex (|x| < 1: Inexact)
 	w.emit(0xF1000000 | 84<<10 | uint32(b)<<5 | 31)        // cmp b, #84
-	w.branchCond(0xA, "Lzero")                             // b.ge Lzero (multiple of 2^32)
+	w.branchCond(0xA, "LzeroInv")                          // b.ge LzeroInv (multiple of 2^32: Invalid)
 	w.emit(0xD3400000 | 51<<10 | uint32(a)<<5 | uint32(c)) // ubfx c, a, #0, #52
 	w.emit(0xEA00001F | uint32(a)<<16 | uint32(a)<<5)      // tst a, a
 	w.emit(0x9A9F57E0 | uint32(a))                         // cset a, mi (a = sign)
@@ -204,16 +216,29 @@ func fjcvStub(rd, rn int, retAddr, stubAddr uint64, fast bool) ([]uint32, error)
 	w.mark("LdoLsr")
 	w.emit(0x9AC02400 | uint32(b)<<16 | uint32(c)<<5 | uint32(c)) // lsr c, c, b
 	w.emit(0xF1000000 | 21<<10 | uint32(b)<<5 | 31)        // cmp b, #21 (e == 31)
-	w.branchCond(0x1, "Lsign")                             // b.ne Lsign
+	w.branchCond(0x1, "LsetExc")                           // b.ne LsetExc (e != 31)
 	w.emit(0xF2407800 | uint32(c)<<5 | 31)                 // tst c, #0x7fffffff
 	w.emit(0x9A800000 | 31<<16 | uint32(d)<<5 | uint32(d)) // csel d, d, xzr, eq
 	w.emit(0x8A000000 | uint32(a)<<16 | uint32(d)<<5 | uint32(d)) // and d, d, a
+	// FPSR for e == 31 (magnitude is in [2^31, 2^32), so the value is out
+	// of int32 range iff the magnitude is above 2^31, or is 2^31 with a
+	// positive sign): Invalid in either case, else Inexact iff inexact,
+	// else nothing. The tst flags survive the csel/and (neither sets
+	// flags), so b.ne below still tests magnitude == 2^31.
+	w.emit(0xD2800020 | uint32(b))                         // mov b, #1 (Invalid)
+	w.branchCond(0x1, "Lsign")                             // b.ne Lsign (magnitude > 2^31)
+	w.cbz(uint32(a), "Lsign")                              // cbz a, Lsign (positive: Invalid)
+	w.emit(0xD2800200 | uint32(b))                         // mov b, #0x10 (Inexact)
+	w.cbz(uint32(d), "Lsign")                              // cbz d, Lsign (inexact)
+	w.emit(0xD2800000 | uint32(b))                         // mov b, #0 (exact)
 	w.branch("Lsign")
-	// Lshl (e > 52): the value is m << (e-52); never exact.
+	// Lshl (e > 52): the value is m << (e-52); never exact, and out of
+	// int32 range, so Invalid.
 	w.mark("Lshl")
 	w.emit(0xD2800000 | uint32(d))                         // mov d, #0
 	w.emit(0xD1000000 | 52<<10 | uint32(b)<<5 | uint32(b)) // sub b, b, #52
 	w.emit(0x9AC02000 | uint32(b)<<16 | uint32(c)<<5 | uint32(c)) // lsl c, c, b
+	w.emit(0xD2800020 | uint32(b))                         // mov b, #1 (Invalid)
 	w.branch("Lsign")
 	// Apply the sign, then deliver NZCV and return.
 	w.mark("Lsign")
@@ -226,6 +251,11 @@ func fjcvStub(rd, rn int, retAddr, stubAddr uint64, fast bool) ([]uint32, error)
 	w.mark("Ldone")
 	w.emit(0xD3400000 | 34<<16 | 33<<10 | uint32(d)<<5 | uint32(d)) // lsl d, d, #30
 	w.emit(0xD51B4200 | uint32(d))                         // msr nzcv, d (0::z::00)
+	// Accumulate the FPSR exception bits (b, set by each path; 0 when
+	// the conversion is exact). d is dead after the msr nzcv.
+	w.emit(0xD53B4420 | uint32(d))                         // mrs d, fpsr
+	w.emit(0xAA000000 | uint32(b)<<16 | uint32(d)<<5 | uint32(d)) // orr d, d, b
+	w.emit(0xD51B4420 | uint32(d))                         // msr fpsr, d
 	w.emit(0xA8C10000 | uint32(d)<<10 | 31<<5 | uint32(c)) // ldp c, d, [sp], #16
 	w.emit(0xA8C10000 | uint32(b)<<10 | 31<<5 | uint32(a)) // ldp a, b, [sp], #16
 	ret := stubAddr + uint64(len(w.words))*4
@@ -240,12 +270,46 @@ func fjcvStub(rd, rn int, retAddr, stubAddr uint64, fast bool) ([]uint32, error)
 	w.emit(0x9A9F17E0 | uint32(d))                         // cset d, eq
 	w.emit(0x52800000 | rd32)                              // mov Wd, #0
 	w.branch("Ldone")
-	// LbigE (32 <= e < 84): never exact; the value still goes through the
-	// shift, skipping the mask test (which would overwrite d).
+	// LbigE (32 <= e < 84): never exact, and out of int32 range, so
+	// Invalid; the value still goes through the shift, skipping the mask
+	// test (which would overwrite d). The shift is its own block
+	// (LbigLsr) so b can carry the exception past it — LdoLsr's shift
+	// uses b, and e >= 32 here means b != 21, so the e == 31 test in
+	// LdoLsr is not needed on this path.
 	w.mark("LbigE")
 	w.emit(0xD2800000 | uint32(d))                         // mov d, #0
 	w.emit(0xCB0003E0 | uint32(b)<<16 | uint32(b))         // neg b, b
 	w.emit(0x91000000 | 52<<10 | uint32(b)<<5 | uint32(b)) // add b, b, #52
-	w.branch("LdoLsr")
+	w.branch("LbigLsr")
+	w.mark("LbigLsr")
+	w.emit(0x9AC02400 | uint32(b)<<16 | uint32(c)<<5 | uint32(c)) // lsr c, c, b
+	w.emit(0xD2800020 | uint32(b))                         // mov b, #1 (Invalid)
+	w.branch("Lsign")
+	// FPSR exception entries for the early branches (b is the exception
+	// at Ldone; each entry sets it, then falls into Lzero, where d is
+	// the exact flag and Wd is 0).
+	w.mark("LzeroInv")
+	w.emit(0xD2800020 | uint32(b))                         // mov b, #1 (Invalid)
+	w.branch("Lzero")
+	w.mark("LzeroSub")
+	w.emit(0xD3400000 | 0<<16 | 51<<10 | uint32(a)<<5 | uint32(c)) // ubfx c, a, #0, #52
+	w.cbz(uint32(c), "Lzero")                              // cbz c, Lzero (±0.0: b is 0 already)
+	// Subnormal: InputDenormal if FPCR.FZ flushes it, else Inexact.
+	w.emit(0xD53B4400 | uint32(c))                         // mrs c, fpcr
+	w.emit(0xD3400000 | 24<<16 | 24<<10 | uint32(c)<<5 | uint32(c)) // ubfx c, c, #24, #1 (FZ)
+	w.emit(0xEA00001F | uint32(c)<<16 | uint32(c)<<5)      // tst c, c
+	w.emit(0xD2801000 | uint32(b))                         // mov b, #0x80 (InputDenormal)
+	w.emit(0xD2800200 | uint32(c))                         // mov c, #0x10 (Inexact)
+	w.emit(0x9A800000 | uint32(c)<<16 | 1<<12 | uint32(b)<<5 | uint32(b)) // csel b, b, c, ne
+	w.branch("Lzero")
+	w.mark("LzeroInex")
+	w.emit(0xD2800200 | uint32(b))                         // mov b, #0x10 (Inexact)
+	w.branch("Lzero")
+	// LsetExc (e != 31, Lshift path): b = Inexact iff inexact, else 0.
+	// d is the exact flag (0/1): b = 0x10 - (d << 4).
+	w.mark("LsetExc")
+	w.emit(0xD2800200 | uint32(b))                         // mov b, #0x10
+	w.emit(0xCB000000 | uint32(d)<<16 | 4<<10 | uint32(b)<<5 | uint32(b)) // sub b, b, d, lsl #4
+	w.branch("Lsign")
 	return w.build()
 }

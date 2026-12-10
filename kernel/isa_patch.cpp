@@ -359,15 +359,15 @@ namespace {
 
 // ---- fjcvtzs stub generator (a port of tools/fwprep/fjcv_stub.go) ----
 
-enum FjcvLabel { L_ZERO = 0, L_SHL, L_SIGN, L_PUT, L_DONE, L_SHIFT, L_DOLSR, L_BIGE, L_SLOWBODY };
+enum FjcvLabel { L_ZERO = 0, L_SHL, L_SIGN, L_PUT, L_DONE, L_SHIFT, L_DOLSR, L_BIGE, L_SLOWBODY, L_ZERO_INV, L_ZERO_SUB, L_ZERO_INEX, L_BIGLSR, L_SETEXC };
 
 struct FjcvBuilder {
-  uint32_t words[64];
+  uint32_t words[96];
   int n = 0;
-  int labels[9];
+  int labels[14];
   struct Fixup {
     int at, label, kind;  // kind 0: `b` (26-bit); kind 1: `b.cond`/`cbz` (19-bit)
-  } fixups[16];
+  } fixups[32];
   int nfixups = 0;
   void emit(uint32_t w) { words[n++] = w; }
   void mark(int l) { labels[l] = n; }
@@ -414,7 +414,7 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   unsigned a = scr[0], b = scr[1], c = scr[2], d = scr[3];
   uint32_t rd32 = rd;
   FjcvBuilder w;
-  for (int i = 0; i < 9; ++i) w.labels[i] = -1;
+  for (int i = 0; i < 14; ++i) w.labels[i] = -1;
   if (fast_entry) {
     // JSC fast entry (a port of fjcvFastEntry in tools/fwprep/fjcv_stub.go):
     // fcvtzs Xd, Dn; cmp Xd, Wd, sxtw; b.ne LslowBody; b retAddr. The MOV
@@ -434,13 +434,13 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   w.emit(0x9E660000 | (rn << 5) | a);                          // fmov a, Dn
   w.emit(0xD3400000 | (52 << 16) | (62 << 10) | (a << 5) | b);  // ubfx b, a, #52, #11
   w.emit(0xF1000000 | (0x7FF << 10) | (b << 5) | 31);           // cmp b, #0x7FF
-  w.branch_cond(0x0, L_ZERO);                                  // b.eq Lzero
-  w.cbz(b, L_ZERO);                                            // cbz b, Lzero
+  w.branch_cond(0x0, L_ZERO_INV);                              // b.eq LzeroInv (NaN/Inf: Invalid)
+  w.cbz(b, L_ZERO_SUB);                                        // cbz b, LzeroSub (subnormal/zero)
   w.emit(0xD1000000 | (1023 << 10) | (b << 5) | b);             // sub b, b, #1023
   w.emit(0xF1000000 | (b << 5) | 31);                          // cmp b, #0
-  w.branch_cond(0xB, L_ZERO);                                  // b.lt Lzero
+  w.branch_cond(0xB, L_ZERO_INEX);                             // b.lt LzeroInex (|x| < 1: Inexact)
   w.emit(0xF1000000 | (84 << 10) | (b << 5) | 31);              // cmp b, #84
-  w.branch_cond(0xA, L_ZERO);                                  // b.ge Lzero
+  w.branch_cond(0xA, L_ZERO_INV);                              // b.ge LzeroInv (multiple of 2^32: Invalid)
   w.emit(0xD3400000 | (51 << 10) | (a << 5) | c);               // ubfx c, a, #0, #52
   w.emit(0xEA00001F | (a << 16) | (a << 5));                    // tst a, a
   w.emit(0x9A9F57E0 | a);                                       // cset a, mi
@@ -460,15 +460,27 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   w.mark(L_DOLSR);
   w.emit(0x9AC02400 | (b << 16) | (c << 5) | c);                // lsr c, c, b
   w.emit(0xF1000000 | (21 << 10) | (b << 5) | 31);              // cmp b, #21
-  w.branch_cond(0x1, L_SIGN);                                  // b.ne Lsign
+  w.branch_cond(0x1, L_SETEXC);                                // b.ne LsetExc (e != 31)
   w.emit(0xF2407800 | (c << 5) | 31);                           // tst c, #0x7fffffff
   w.emit(0x9A800000 | (31 << 16) | (d << 5) | d);               // csel d, d, xzr, eq
   w.emit(0x8A000000 | (a << 16) | (d << 5) | d);                // and d, d, a
+  // FPSR for e == 31 (magnitude is in [2^31, 2^32), so the value is out
+  // of int32 range iff the magnitude is above 2^31, or is 2^31 with a
+  // positive sign): Invalid in either case, else Inexact iff inexact,
+  // else nothing. The tst flags survive the csel/and (neither sets
+  // flags), so b.ne below still tests magnitude == 2^31.
+  w.emit(0xD2800020 | b);                                      // mov b, #1 (Invalid)
+  w.branch_cond(0x1, L_SIGN);                                  // b.ne Lsign (magnitude > 2^31)
+  w.cbz(a, L_SIGN);                                            // cbz a, Lsign (positive: Invalid)
+  w.emit(0xD2800200 | b);                                      // mov b, #0x10 (Inexact)
+  w.cbz(d, L_SIGN);                                            // cbz d, Lsign (inexact)
+  w.emit(0xD2800000 | b);                                      // mov b, #0 (exact)
   w.branch(L_SIGN);
   w.mark(L_SHL);
   w.emit(0xD2800000 | d);                                      // mov d, #0
   w.emit(0xD1000000 | (52 << 10) | (b << 5) | b);               // sub b, b, #52
   w.emit(0x9AC02000 | (b << 16) | (c << 5) | c);                // lsl c, c, b
+  w.emit(0xD2800020 | b);                                      // mov b, #1 (Invalid)
   w.branch(L_SIGN);
   w.mark(L_SIGN);
   w.cbz(a, L_PUT);                                              // cbz a, Lput
@@ -480,6 +492,11 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   w.mark(L_DONE);
   w.emit(0xD3400000 | (34 << 16) | (33 << 10) | (d << 5) | d);  // lsl d, d, #30
   w.emit(0xD51B4200 | d);                                      // msr nzcv, d
+  // Accumulate the FPSR exception bits (b, set by each path; 0 when the
+  // conversion is exact). d is dead after the msr nzcv.
+  w.emit(0xD53B4420 | d);                                      // mrs d, fpsr
+  w.emit(0xAA000000 | (b << 16) | (d << 5) | d);                // orr d, d, b
+  w.emit(0xD51B4420 | d);                                      // msr fpsr, d
   w.emit(0xA8C10000 | (d << 10) | (31 << 5) | c);               // ldp c, d, [sp], #16
   w.emit(0xA8C10000 | (b << 10) | (31 << 5) | a);               // ldp a, b, [sp], #16
   uint64_t ret = stub_addr + (uint64_t)w.n * 4;
@@ -495,9 +512,39 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   w.emit(0xD2800000 | d);                                      // mov d, #0
   w.emit(0xCB0003E0 | (b << 16) | b);                           // neg b, b
   w.emit(0x91000000 | (52 << 10) | (b << 5) | b);               // add b, b, #52
-  w.branch(L_DOLSR);
+  w.branch(L_BIGLSR);
+  w.mark(L_BIGLSR);
+  w.emit(0x9AC02400 | (b << 16) | (c << 5) | c);                // lsr c, c, b
+  w.emit(0xD2800020 | b);                                      // mov b, #1 (Invalid)
+  w.branch(L_SIGN);
+  // FPSR exception entries for the early branches (b is the exception
+  // at Ldone; each entry sets it, then falls into Lzero, where d is
+  // the exact flag and Wd is 0).
+  w.mark(L_ZERO_INV);
+  w.emit(0xD2800020 | b);                                      // mov b, #1 (Invalid)
+  w.branch(L_ZERO);
+  w.mark(L_ZERO_SUB);
+  w.emit(0xD3400000 | (0 << 16) | (51 << 10) | (a << 5) | c);   // ubfx c, a, #0, #52
+  w.cbz(c, L_ZERO);                                            // cbz c, Lzero (±0.0: b is 0 already)
+  // Subnormal: InputDenormal if FPCR.FZ flushes it, else Inexact.
+  w.emit(0xD53B4400 | c);                                      // mrs c, fpcr
+  w.emit(0xD3400000 | (24 << 16) | (24 << 10) | (c << 5) | c);  // ubfx c, c, #24, #1 (FZ)
+  w.emit(0xEA00001F | (c << 16) | (c << 5));                    // tst c, c
+  w.emit(0xD2801000 | b);                                      // mov b, #0x80 (InputDenormal)
+  w.emit(0xD2800200 | c);                                      // mov c, #0x10 (Inexact)
+  w.emit(0x9A800000 | (c << 16) | (1 << 12) | (b << 5) | b);    // csel b, b, c, ne
+  w.branch(L_ZERO);
+  w.mark(L_ZERO_INEX);
+  w.emit(0xD2800200 | b);                                      // mov b, #0x10 (Inexact)
+  w.branch(L_ZERO);
+  // LsetExc (e != 31, Lshift path): b = Inexact iff inexact, else 0.
+  // d is the exact flag (0/1): b = 0x10 - (d << 4).
+  w.mark(L_SETEXC);
+  w.emit(0xD2800200 | b);                                      // mov b, #0x10
+  w.emit(0xCB000000 | (d << 16) | (4 << 10) | (b << 5) | b);    // sub b, b, d, lsl #4
+  w.branch(L_SIGN);
   if (!w.build()) return 0;
-  if (w.n != (fast_entry ? 60 : 56)) return 0;  // layout drift
+  if (w.n != (fast_entry ? 89 : 85)) return 0;  // layout drift
   memcpy(out, w.words, (size_t)w.n * 4);
   return w.n;
 }
@@ -734,7 +781,7 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
       e->stub = 0;
     }
   } else {
-    // Stub form: reserve the worst case (64 words) in an arena, emit the
+    // Stub form: reserve the worst case (96 words) in an arena, emit the
     // stub there, flush it, then patch the site to branch to it. The
     // unused tail of the reservation is wasted, not reused. For fjcvtzs
     // the stub gets the fast entry only when the NZCV gate allows it:
@@ -752,10 +799,10 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
         fjcv_fast = isa_patch_fjcv_fast_ok(after, avail);
       }
     }
-    uint64_t stub = arena_alloc(pc, 64 * 4);
+    uint64_t stub = arena_alloc(pc, 96 * 4);
     if (stub != 0) {
-      uint32_t words[64];
-      int n = isa_patch_emit_stub(insn, pc, stub, words, 64, fjcv_fast);
+      uint32_t words[96];
+      int n = isa_patch_emit_stub(insn, pc, stub, words, 96, fjcv_fast);
       if (n > 0) {
         memcpy(reinterpret_cast<void*>(stub), words, (size_t)n * 4);
         __builtin___clear_cache(reinterpret_cast<char*>(stub),
