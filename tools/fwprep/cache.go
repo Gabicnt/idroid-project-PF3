@@ -28,6 +28,8 @@ import (
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
 //     ABI leaves to the platform);
+//   - rewrites, by pattern in every executable mapping, the ARMv8.3 PAuth/JSCVT (and v8.4
+//     LDAPUR/STLUR) instructions the Kryo 585 cannot execute (isa_rewrite.go);
 //   - and makes the code patches below.
 //
 // The rebases are not idempotent: a file is prepared once, from the firmware's own.
@@ -236,6 +238,7 @@ func prepareCacheFile(path string) error {
 				rewriteTpidrro(b, m)
 			}
 		}
+		rewriteISA(b)
 		_, err := applyCodePatches(b)
 		return err
 	})
@@ -274,6 +277,7 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
+			rewriteISA(b)
 			_, err := applyCodePatches(b)
 			return err
 		}); err != nil {

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+// Pattern rewrites for ARMv8.3 PAuth/JSCVT instructions (and v8.4 LDAPUR/STLUR)
+// that the Kryo 585 (ARMv8.2, no jscvt/pauth) cannot execute, applied to every
+// executable mapping of a shared cache file. This generalizes the address
+// patches in codePatches: instead of a list of addresses, every word matching
+// a pattern is rewritten, wherever it appears.
+//
+// The ikernel runs arm64e code with the pointer-authentication keys off, so a
+// signed pointer is the plain pointer. With the keys off PAC/AUT is the identity
+// (ARM ARM DDI 0487 J1.2.373: AddPACIA returns x unchanged when the key is
+// disabled), which is why PAC/AUT rewrites to MOV when Rd != Rn and to NOP only
+// when Rd == Rn — a plain NOP would drop the register copy a PACIA x0, x1
+// performs. PACGA is different: it is always enabled (J1.2.372, D8.10.3) and
+// keyed, so there is no identity form; the rewrite to EOR is a deliberate
+// approximation — deterministic and consistent within a process, used as a
+// mix/hash and never verified — and the SIGILL emulator (kernel/isa_emulate.*)
+// must produce the same values as this file. LDAPR/LDAPUR/STLUR rewrite to the
+// stronger LDAR/STLR, which is always safe.
+//
+// The rewrite is idempotent: no rewritten word matches any pattern again, so
+// running it over a prepared cache changes nothing. Two classes are counted
+// but left unchanged here: fjcvtzs (needs a multi-instruction stub, Passo 3)
+// and ldraa/ldrab whose offset fits neither LDR nor LDUR (the SIGILL fallback
+// covers them until a stub exists).
+
+const nopWord = 0xD503201F
+
+type isaClass int
+
+const (
+	isaNone      isaClass = iota
+	isaRewritten          // word was rewritten 1:1
+	isaFJCvTZS            // fjcvtzs: counted, left for the Passo 3 stubs
+	isaLDRAAStub          // ldraa/ldrab offset fits no 1:1 form: left for SIGILL
+)
+
+type isaCounts struct {
+	pac, pacga, brAuth, ldraa, ldapr, ldapur, stlur int
+	fjcvtzs, ldraaStub                              int
+}
+
+func (c isaCounts) totalRewritten() int {
+	return c.pac + c.pacga + c.brAuth + c.ldraa + c.ldapr + c.ldapur + c.stlur
+}
+
+// rewriteISAWord rewrites one word, returning the replacement and its class.
+// A word that matches nothing returns itself with isaNone.
+func rewriteISAWord(w uint32) (uint32, isaClass) {
+	// PAC/AUT/XPAC, data-processing 1 source: sub-op in bits 14:10.
+	// The mask leaves bit 14 free so XPACI/XPACD (sub-op 16-17) match too.
+	if w&0xFFFF8000 == 0xDAC10000 {
+		rd, rn := w&0x1F, (w>>5)&0x1F
+		if subop := (w >> 10) & 0x1F; subop <= 7 {
+			if rd == rn {
+				return nopWord, isaRewritten
+			}
+			return 0xAA0003E0 | (rn << 16) | rd, isaRewritten // orr Rd, xzr, Rn
+		} else if subop <= 17 {
+			return nopWord, isaRewritten
+		}
+		return w, isaNone // sub-op 18-31 is unallocated: leave it alone
+	}
+	// PACGA -> EOR (deliberate approximation, see the file comment).
+	if w&0xFFE0FC00 == 0x9AC03000 {
+		rd, rn, rm := w&0x1F, (w>>5)&0x1F, (w>>16)&0x1F
+		return 0xCA000000 | (rm << 16) | (rn << 5) | rd, isaRewritten
+	}
+	// BRAA/BLRAA/RETAA (+B, +Z) -> BR/BLR/RET. opc is bits 22:21.
+	if w&0xFE9FF800 == 0xD61F0800 {
+		rn := (w >> 5) & 0x1F
+		switch (w >> 21) & 0x3 {
+		case 0:
+			return 0xD61F0000 | (rn << 5), isaRewritten
+		case 1:
+			return 0xD63F0000 | (rn << 5), isaRewritten
+		case 2:
+			return 0xD65F03C0, isaRewritten
+		}
+		return w, isaNone // opc 3 is ERET-like: not a branch-auth form
+	}
+	// LDRAA/LDRAB: signed 9-bit immediate in bits 20:12, scaled by 8;
+	// pre-index/writeback is bit 11, B key is bit 23. 64-bit only.
+	if w&0xFF200400 == 0xF8200400 {
+		rt, rn := w&0x1F, (w>>5)&0x1F
+		imm9 := int32((w >> 12) & 0x1FF)
+		if imm9&0x100 != 0 {
+			imm9 -= 0x200
+		}
+		offset := int(imm9) * 8
+		if w&0x800 != 0 { // pre-index: LDR pre-index takes simm9 -256..255
+			if offset >= -256 && offset <= 255 {
+				return 0xF8400C00 | (uint32(offset&0x1FF) << 12) | (rn << 5) | rt, isaRewritten
+			}
+			return w, isaLDRAAStub
+		}
+		if offset >= 0 && offset <= 32760 && offset%8 == 0 {
+			return 0xF9400000 | (uint32(offset/8) << 10) | (rn << 5) | rt, isaRewritten
+		}
+		if offset >= -256 && offset <= 255 {
+			return 0xF8400000 | (uint32(offset&0x1FF) << 12) | (rn << 5) | rt, isaRewritten
+		}
+		return w, isaLDRAAStub
+	}
+	// LDAPR -> LDAR (stronger ordering, safe). 64- and 32-bit.
+	if w&0xFFFFFC00 == 0xF8BFC000 || w&0xFFFFFC00 == 0xB8BFC000 {
+		rn, rt := (w>>5)&0x1F, w&0x1F
+		if w&0x40000000 != 0 {
+			return 0xC8DFFC20 | (rn << 5) | rt, isaRewritten
+		}
+		return 0x88DFFC20 | (rn << 5) | rt, isaRewritten
+	}
+	// LDAPUR -> LDAR, STLUR -> STLR (v8.4, base register only, no offset).
+	// Bit 30 is the size (64/32); the mask leaves it free.
+	if w&0xBFFFFC00 == 0x99400000 {
+		rn, rt := (w>>5)&0x1F, w&0x1F
+		if w&0x40000000 != 0 {
+			return 0xC8DFFC20 | (rn << 5) | rt, isaRewritten
+		}
+		return 0x88DFFC20 | (rn << 5) | rt, isaRewritten
+	}
+	if w&0xBFFFFC00 == 0x99000000 {
+		rn, rt := (w>>5)&0x1F, w&0x1F
+		if w&0x40000000 != 0 {
+			return 0xC89FFC20 | (rn << 5) | rt, isaRewritten
+		}
+		return 0x889FFC20 | (rn << 5) | rt, isaRewritten
+	}
+	// FJCVTZS: counted here, rewritten by the Passo 3 stub pass.
+	if w&0xFFFFFC00 == 0x1E7E0000 {
+		return w, isaFJCvTZS
+	}
+	return w, isaNone
+}
+
+// rewriteISA rewrites, in place, every pattern-rewritable instruction in the
+// executable mappings of the cache file b, and counts what it found. It
+// follows rewriteTpidrro's shape: one scan per mapping, word by word.
+func rewriteISA(b []byte) isaCounts {
+	var counts isaCounts
+	for _, m := range plainMappings(b) {
+		if m.initp&4 == 0 { // not VM_PROT_EXECUTE
+			continue
+		}
+		for off := m.foff; off+4 <= m.foff+m.size; off += 4 {
+			w := le.Uint32(b[off:])
+			rw, class := rewriteISAWord(w)
+			switch class {
+			case isaNone:
+			case isaFJCvTZS:
+				counts.fjcvtzs++
+			case isaLDRAAStub:
+				counts.ldraaStub++
+			case isaRewritten:
+				le.PutUint32(b[off:], rw)
+				switch {
+				case w&0xFFFF8000 == 0xDAC10000:
+					counts.pac++
+				case w&0xFFE0FC00 == 0x9AC03000:
+					counts.pacga++
+				case w&0xFE9FF800 == 0xD61F0800:
+					counts.brAuth++
+				case w&0xFF200400 == 0xF8200400:
+					counts.ldraa++
+				case w&0xFFFFFC00 == 0xF8BFC000 || w&0xFFFFFC00 == 0xB8BFC000:
+					counts.ldapr++
+				case w&0xBFFFFC00 == 0x99400000:
+					counts.ldapur++
+				case w&0xBFFFFC00 == 0x99000000:
+					counts.stlur++
+				}
+			}
+		}
+	}
+	return counts
+}

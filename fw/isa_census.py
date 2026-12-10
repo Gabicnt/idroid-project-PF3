@@ -26,7 +26,7 @@ CLASSES = {
     "LSE casp":            (0xBFA07C00, 0x08207C00, "needs LSE (v8.1)"),
     "ldapr":               (0x3FFFFC00, 0x38BFC000, "v8.3, 1:1 -> ldar"),
     "ldapur/stlur":        (0x3F200C00, 0x19000000, "v8.4"),
-    "pac/aut/xpac (dp1)":  (0xFFFFC000, 0xDAC10000, "v8.3, 1:1 -> nop"),
+    "pac/aut/xpac (dp1)":  (0xFFFF8000, 0xDAC10000, "v8.3, 1:1 -> mov/nop"),
     "pacga":               (0xFFE0FC00, 0x9AC03000, "v8.3, 1:1 -> eor"),
     "br/blr/ret *A*":      (0xFE9FF800, 0xD61F0800, "v8.3, 1:1 -> br/blr/ret"),
     "ldraa/ldrab":         (0xFF200400, 0xF8200400, "v8.3, ldr if offset fits"),
