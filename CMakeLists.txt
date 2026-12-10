@@ -34,6 +34,7 @@ add_executable(ikernel
   kernel/gpu.cpp
   kernel/shm.cpp
   kernel/proc.cpp
+  kernel/isa_emulate.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/hostlink.cpp

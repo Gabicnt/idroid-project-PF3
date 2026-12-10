@@ -61,7 +61,7 @@ func usage() {
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT
-       fwprep cache [-from SRC | -patch-only] DIR
+       fwprep cache [-from SRC | -patch-only] [-target-lrcpc] DIR
        fwprep registry DEVICETREE OUT.bin
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR`)

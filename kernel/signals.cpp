@@ -25,6 +25,9 @@
 
 #include "kevent.h"
 #include "guestmem.h"
+#include "isa_emulate.h"
+#include "isa_patch.h"
+#include "isa_ucontext.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -521,6 +524,60 @@ bool emulate_sysreg(ucontext_t* uc) {
   return true;
 }
 
+// Guest memory for the SIGILL emulator (kernel/isa_emulate.h): a load/store
+// only touches the guest's reservation, which is mapped in this process.
+bool isa_mem_load(uint64_t addr, unsigned size, uint64_t* out) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  // size is 1, 2, 4 or 8 (the LDAPUR/STLUR family loads bytes and
+  // halfwords too); copy exactly that many bytes into the low half.
+  uint64_t v = 0;
+  memcpy(&v, reinterpret_cast<void*>(addr), size);
+  *out = v;
+  return true;
+}
+
+bool isa_mem_store(uint64_t addr, unsigned size, uint64_t value) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  memcpy(reinterpret_cast<void*>(addr), &value, size);
+  return true;
+}
+
+// The SIGILL fallback (Passo 4): an ARMv8.3 PAuth/JSCVT instruction the
+// Kryo 585 cannot execute — the static rewrite covers the shared cache, this
+// covers code outside it (JIT). Emulates, resumes after the instruction,
+// and patches the site on the first trap (kernel/isa_patch.h) so later
+// executions run natively. Faults are counted per class + top-N by PC in
+// the patcher; the first fault of each class is logged (the JIT can fault
+// thousands of times a second, so it stays silent after that).
+bool emulate_sigill(ucontext_t* uc) {
+  uint64_t pc = uc->uc_mcontext.pc;
+  uint32_t insn;
+  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+  IsaRegs regs;
+  isa_regs_from_ucontext(uc, &regs);
+  static const IsaMem mem{isa_mem_load, isa_mem_store};
+  if (!isa_emulate_sigill(insn, &regs, &mem)) {
+    isa_patch_count(pc, insn, false);
+    return false;
+  }
+  isa_patch_count(pc, insn, true);
+  static std::atomic<bool> logged[static_cast<size_t>(IsaPatchClass::kCount)]{};
+  IsaPatchClass cls = isa_patch_classify(insn);
+  bool expect = false;
+  if (logged[static_cast<size_t>(cls)].compare_exchange_strong(expect, true)) {
+    logf("ikernel: SIGILL fallback emulated %#x at %#llx", insn,
+         (unsigned long long)pc);
+  }
+  isa_regs_to_ucontext(&regs, uc);
+  // Patch-on-first-trap (issue #5): best-effort, never fails the emulation.
+  if (isa_patch_site(pc, insn)) {
+    // A runtime patch modified guest code: keep the RO-cache dirty flag
+    // accurate (see vm.cpp: the prepared cache is known to have changed).
+    vm::note_ro_cache_write(pc, 4);
+  }
+  return true;
+}
+
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
@@ -557,6 +614,9 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
     log_guest_frames(m.regs[29]);
   }
+  // The SIGILL patch stats ride along with the thread dump: per-class
+  // fault counts, patched sites, and the top faulting PCs.
+  isa_patch_stats_log(logf);
   errno = saved;
 }
 
@@ -633,6 +693,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     }
     case SIGILL:
       if (emulate_sysreg(uc)) return;
+      if (emulate_sigill(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
     case SIGTRAP:
