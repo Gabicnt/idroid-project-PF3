@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// See isa_emulate.h. The decoder mirrors tools/fwprep/isa_rewrite.go's
+// patterns (same masks, same classes) so the static rewrite and this
+// fallback can never disagree about what an instruction means; the two are
+// checked against each other by tests/host/isa_emulate_test.cpp.
+
+#include "isa_emulate.h"
+
+namespace idroid {
+
+namespace {
+
+// x[n], with n == 31 reading the stack pointer: the rule for a register
+// used as an address (a branch target, a load/store base).
+uint64_t reg_sp(const IsaRegs* r, unsigned n) { return n == 31 ? r->sp : r->x[n]; }
+
+// x[n], with n == 31 reading zero: the rule for a register used as a value
+// (a PACGA source, a store source). A data-processing source never reads SP.
+uint64_t reg_zr(const IsaRegs* r, unsigned n) { return n == 31 ? 0 : r->x[n]; }
+
+}  // namespace
+
+uint32_t isa_fjcvtzs_bits(uint64_t bits) {
+  uint64_t exp = (bits >> 52) & 0x7FF;
+  if (exp == 0x7FF || exp == 0) return 0;  // NaN/Inf, subnormal (incl. -0.0)
+  int64_t e = static_cast<int64_t>(exp) - 1023;
+  if (e < 0 || e >= 84) return 0;  // |x| < 1, or a multiple of 2^32
+  uint64_t m = (bits & 0xFFFFFFFFFFFFFULL) | (1ULL << 52);
+  uint64_t low;
+  if (e <= 52)
+    low = (m >> (52 - e)) & 0xFFFFFFFFULL;
+  else
+    low = (m << (e - 52)) & 0xFFFFFFFFULL;  // shifts < 32: no 64-bit overflow
+  if (bits >> 63) low = (0ULL - low) & 0xFFFFFFFFULL;
+  return static_cast<uint32_t>(low);
+}
+
+bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
+  // PAC/AUT/XPAC, data-processing 1 source (sub-op in bits 14:10; the mask
+  // leaves bit 14 free so XPACI/XPACD match too). With the keys off the
+  // pointer in Xd is returned unchanged: NOP, whatever Rd and Rn are.
+  if ((insn & 0xFFFF8000) == 0xDAC10000) {
+    if (((insn >> 10) & 0x1F) <= 17) {
+      r->pc += 4;
+      return true;
+    }
+    return false;  // sub-op 18-31 is unallocated
+  }
+  // PACGA -> EOR (the same deliberate approximation as the static rewrite:
+  // deterministic mix, never verified). Rd is bits 4:0, Rn 9:5, Rm 20:16;
+  // a 31 there is XZR (0), and a write to Rd 31 is discarded.
+  if ((insn & 0xFFE0FC00) == 0x9AC03000) {
+    unsigned rd = insn & 0x1F, rn = (insn >> 5) & 0x1F, rm = (insn >> 16) & 0x1F;
+    if (rd != 31) r->x[rd] = reg_zr(r, rn) ^ reg_zr(r, rm);
+    r->pc += 4;
+    return true;
+  }
+  // BRAA/BLRAA/RETAA (+B, +Z): drop the authentication, keep the branch.
+  // opc is bits 22:21: 0 br, 1 blr, 2 ret (target LR), 3 is ERET-like.
+  if ((insn & 0xFE9FF800) == 0xD61F0800) {
+    unsigned rn = (insn >> 5) & 0x1F;
+    switch ((insn >> 21) & 0x3) {
+      case 0:
+        r->pc = reg_sp(r, rn);
+        return true;
+      case 1:
+        r->x[30] = r->pc + 4;
+        r->pc = reg_sp(r, rn);
+        return true;
+      case 2:
+        r->pc = r->x[30];
+        return true;
+      default:
+        return false;
+    }
+  }
+  // LDRAA/LDRAB: signed 10-bit immediate in bit 22 and bits 20:12, scaled
+  // by 8; pre-index/writeback is bit 11. With the keys off the loaded value
+  // is the plain pointer: a 64-bit load.
+  if ((insn & 0xFF200400) == 0xF8200400) {
+    unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
+    int32_t imm10 = static_cast<int32_t>(((insn >> 22) & 0x1) << 9) | static_cast<int32_t>((insn >> 12) & 0x1FF);
+    if (imm10 & 0x200) imm10 -= 0x400;
+    uint64_t addr = reg_sp(r, rn) + static_cast<uint64_t>(static_cast<int64_t>(imm10) * 8);
+    uint64_t value = 0;
+    if (!mem || !mem->load || !mem->load(addr, 8, &value)) return false;
+    if (rt != 31) r->x[rt] = value;
+    if (insn & 0x800) {  // pre-index: write the address back
+      if (rn == 31)
+        r->sp = addr;
+      else
+        r->x[rn] = addr;
+    }
+    r->pc += 4;
+    return true;
+  }
+  // LDAPR -> LDAR (64- and 32-bit). Present on the Kryo 585, so this should
+  // never fault there; emulated anyway for hosts without RCpc.
+  if ((insn & 0xFFFFFC00) == 0xF8BFC000 || (insn & 0xFFFFFC00) == 0xB8BFC000) {
+    unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
+    unsigned size = (insn & 0x40000000) ? 8 : 4;
+    uint64_t value = 0;
+    if (!mem || !mem->load || !mem->load(reg_sp(r, rn), size, &value)) return false;
+    if (rt != 31) r->x[rt] = size == 8 ? value : value & 0xFFFFFFFFULL;
+    r->pc += 4;
+    return true;
+  }
+  // LDAPUR -> LDAR, STLUR -> STLR (v8.4, base register only, no offset).
+  // Bit 30 is the size (64/32); the mask leaves it free.
+  if ((insn & 0xBFFFFC00) == 0x99400000) {
+    unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
+    unsigned size = (insn & 0x40000000) ? 8 : 4;
+    uint64_t value = 0;
+    if (!mem || !mem->load || !mem->load(reg_sp(r, rn), size, &value)) return false;
+    if (rt != 31) r->x[rt] = size == 8 ? value : value & 0xFFFFFFFFULL;
+    r->pc += 4;
+    return true;
+  }
+  if ((insn & 0xBFFFFC00) == 0x99000000) {
+    unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
+    unsigned size = (insn & 0x40000000) ? 8 : 4;
+    if (!mem || !mem->store || !mem->store(reg_sp(r, rn), size, reg_zr(r, rt))) return false;
+    r->pc += 4;
+    return true;
+  }
+  // FJCVTZS: bit-exact JS ToInt32 (see isa_fjcvtzs_bits). A write to W31
+  // (WZR) is discarded; any other Wd write zero-extends, as a W write does.
+  if ((insn & 0xFFFFFC00) == 0x1E7E0000) {
+    unsigned rd = insn & 0x1F, rn = (insn >> 5) & 0x1F;
+    uint32_t value = isa_fjcvtzs_bits(r->d[rn]);
+    if (rd != 31) r->x[rd] = value;
+    r->pc += 4;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace idroid
