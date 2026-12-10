@@ -199,6 +199,9 @@ public final class SetupActivity extends Activity {
         } else if (kernel) {
             kernelColor = GREEN;
             kernelText = getString(R.string.device_kernel_ok, shortRelease);
+        } else if (Boolean.TRUE.equals(cpu.pauth)) {
+            kernelColor = RED;
+            kernelText = getString(R.string.device_kernel_bad_pac);
         } else if (Setup.PF3_ADAPTED) {
             kernelColor = RED;
             kernelText = getString(R.string.device_kernel_bad_pf3, shortRelease);

@@ -34,6 +34,7 @@
     <string name="device_kernel_ok_pf3">%1$s, with the PF3 4.19 fallbacks (pidfd via /proc; PAuth off)</string>
     <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
     <string name="device_kernel_bad_pf3">%1$s: 4.19 or later is needed (with the PF3 fallbacks). A system update may bring one.</string>
+    <string name="device_kernel_bad_pac">A kernel with the required PAC features was not found.</string>
     <string name="device_memory">Memory</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
