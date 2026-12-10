@@ -216,26 +216,16 @@ func rewriteISAWord(w uint32, opts isaRewriteOptions) (uint32, isaClass) {
 	return w, isaNone
 }
 
-// inKeep reports whether the word at file offset off lies fully inside one of
-// the keep ranges (see keepRanges in cache.go).
-func inKeep(off uint64, keep [][2]uint64) bool {
-	for _, r := range keep {
-		if off >= r[0] && off+4 <= r[1] {
-			return true
-		}
-	}
-	return false
-}
-
 // rewriteISARange rewrites, in place, every pattern-rewritable instruction
 // in [start, end) of mapping m (file offsets), and counts what it found.
-// start and end are inside the mapping; a word is only touched when it
-// lies whole inside the range. This is the unit the parallel scan runs:
-// one chunk of one mapping. Chunks are independent — a rewrite reads and
-// writes exactly one word, and no rewrite looks at a neighbouring word —
-// so the counts of the chunks add up to the counts of the whole mapping
-// and the final bytes are identical to the single-thread scan.
-func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOptions, keep [][2]uint64) isaCounts {
+// start and end are inside an instruction section of the mapping; a word is
+// only touched when it lies whole inside the range. This is the unit the
+// parallel scan runs: one chunk of one section. Chunks are independent — a
+// rewrite reads and writes exactly one word, and no rewrite looks at a
+// neighbouring word — so the counts of the chunks add up to the counts of
+// the whole section and the final bytes are identical to the
+// single-thread scan.
+func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOptions) isaCounts {
 	var counts isaCounts
 	// Clamp the range to the file: a mapping whose range runs past the
 	// end of a truncated file scans only the bytes that exist.
@@ -246,9 +236,6 @@ func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOpti
 		end = uint64(len(b))
 	}
 	for off := start; off+4 <= end; off += 4 {
-		if inKeep(off, keep) {
-			continue
-			}
 		w := le.Uint32(b[off:])
 		rw, class := rewriteISAWord(w, opts)
 		switch class {
@@ -284,12 +271,15 @@ func rewriteISARange(b []byte, m mapping, start, end uint64, opts isaRewriteOpti
 	return counts
 }
 
-// rewriteISA rewrites, in place, every pattern-rewritable instruction in the
-// executable mappings of the cache file b, and counts what it found. It
-// follows rewriteTpidrro's shape: one scan per mapping, word by word.
-// Images in codeKeep (corecrypto: its FIPS self-test hashes its own __TEXT)
-// are left alone — their PAuth instructions trap to the SIGILL emulator
-// instead (see keepRanges in cache.go).
+// rewriteISA rewrites, in place, every pattern-rewritable instruction in
+// the instruction sections (isaSections in cache.go) of the executable
+// mappings of the cache file b, and counts what it found. It follows
+// rewriteTpidrro's shape: one scan per mapping, word by word, except the
+// scan is limited to sections flagged as instructions — words in strings,
+// constants and data that merely look like an instruction are left alone.
+// Images in codeKeep (corecrypto: its FIPS self-test hashes its own
+// __TEXT) contribute no sections, so they are left alone — their PAuth
+// instructions trap to the SIGILL emulator instead.
 // (The parallel scan in cache.go runs rewriteISARange per chunk; this
 // function is the single-thread reference — the two must agree exactly.)
 // A truncated or corrupted mapping table is an error, not a partial scan.
@@ -303,7 +293,9 @@ func rewriteISA(b []byte, opts isaRewriteOptions) (isaCounts, error) {
 		if m.initp&4 == 0 { // not VM_PROT_EXECUTE
 			continue
 		}
-		counts.add(rewriteISARange(b, m, m.foff, m.foff+m.size, opts, keepRanges(b, m)))
+		for _, s := range isaSections(b, m) {
+			counts.add(rewriteISARange(b, m, s[0], s[1], opts))
+		}
 	}
 	return counts, nil
 }

@@ -233,21 +233,57 @@ func TestRewriteISAWordLRCPC(t *testing.T) {
 	}
 }
 
+// isaSectionImage builds a minimal dyld_v1 file for the rewriteISA tests:
+// one executable mapping holding a Mach-O image (header at the mapping
+// start, one __TEXT segment with a single __text section of nwords words
+// at file offset exec.foff+0x1000), and one non-executable mapping. The
+// __text section is the only place rewriteISA looks: words under test go
+// there, at text = exec.foff+0x1000. The image is named libobjc, not a
+// codeKeep image.
+func isaSectionImage(nwords int) (b []byte, exec, noexec mapping) {
+	b = make([]byte, 0x3000)
+	copy(b, "dyld_v1 ")
+	le.PutUint32(b[0x10:], 0x200) // mappings offset
+	le.PutUint32(b[0x14:], 2)     // mapping count
+	exec = mapping{addr: 0x1000, size: 0x2000, foff: 0x400, initp: 4}
+	noexec = mapping{addr: 0x3000, size: 0x40, foff: 0x2400, initp: 0}
+	for i, m := range []mapping{exec, noexec} {
+		base := uint64(0x200 + i*0x20)
+		le.PutUint64(b[base:], m.addr)
+		le.PutUint64(b[base+8:], m.size)
+		le.PutUint64(b[base+16:], m.foff)
+		le.PutUint32(b[base+28:], m.initp)
+	}
+	// Mach-O header at the executable mapping start.
+	h := uint64(0x400)
+	le.PutUint32(b[h:], machMagic64)
+	le.PutUint32(b[h+4:], cpuTypeArm64)
+	le.PutUint32(b[h+16:], 2) // ncmds
+	le.PutUint32(b[h+20:], 152+88)
+	lc := h + 32
+	le.PutUint32(b[lc:], lcSegment64)
+	le.PutUint32(b[lc+4:], 152)
+	copy(b[lc+8:], "__TEXT")
+	le.PutUint32(b[lc+64:], 1) // nsects
+	sect := lc + 72
+	copy(b[sect:], "__text")
+	copy(b[sect+16:], "__TEXT")
+	le.PutUint64(b[sect+32:], exec.addr+0x1000)
+	le.PutUint64(b[sect+40:], uint64(nwords)*4)
+	le.PutUint32(b[sect+64:], sectInstrPure|sectInstrSome)
+	id := lc + 152
+	le.PutUint32(b[id:], lcIDDylib)
+	le.PutUint32(b[id+4:], 88)
+	le.PutUint32(b[id+8:], 24) // the name's offset
+	copy(b[id+24:], "/usr/lib/libobjc.A.dylib")
+	return b, exec, noexec
+}
+
 func TestRewriteISALRCPCBuffer(t *testing.T) {
 	// Same minimal dyld_v1 file as TestRewriteISABuffer, with LRCPC on:
 	// the two LDAPR words stay, everything else rewrites as before.
-	b := make([]byte, 0x1000)
-	copy(b, "dyld_v1 ")
-	le.PutUint32(b[0x10:], 0x200)
-	le.PutUint32(b[0x14:], 2)
-	le.PutUint64(b[0x200:], 0x1000)
-	le.PutUint64(b[0x208:], 0x40)
-	le.PutUint64(b[0x210:], 0x400)
-	le.PutUint32(b[0x21C:], 4)
-	le.PutUint64(b[0x220:], 0x2000)
-	le.PutUint64(b[0x228:], 0x40)
-	le.PutUint64(b[0x230:], 0x440)
-	le.PutUint32(b[0x23C:], 0)
+	b, exec, _ := isaSectionImage(6)
+	text := exec.foff + 0x1000
 
 	words := []uint32{
 		0xDAC10020, // pacia -> nop
@@ -258,7 +294,7 @@ func TestRewriteISALRCPCBuffer(t *testing.T) {
 		0x1E7E0009, // fjcvtzs: counted, unchanged
 	}
 	for i, w := range words {
-		le.PutUint32(b[0x400+i*4:], w)
+		le.PutUint32(b[text+uint64(i*4):], w)
 	}
 	counts, err := rewriteISA(b, isaRewriteOptions{hostLRCPC: true})
 	if err != nil {
@@ -273,27 +309,17 @@ func TestRewriteISALRCPCBuffer(t *testing.T) {
 	}
 	wantWords := []uint32{0xD503201F, 0xF8BFC020, 0xB8BFC020, 0xC8DFFC20, 0xC89FFC20, 0x1E7E0009}
 	for i, w := range wantWords {
-		if got := le.Uint32(b[0x400+i*4:]); got != w {
+		if got := le.Uint32(b[text+uint64(i*4):]); got != w {
 			t.Errorf("word %d = %#08x; want %#08x", i, got, w)
 		}
 	}
 }
 func TestRewriteISABuffer(t *testing.T) {
-	// A minimal dyld_v1 file: two mappings, one executable, one not.
-	b := make([]byte, 0x1000)
-	copy(b, "dyld_v1 ")
-	le.PutUint32(b[0x10:], 0x200) // mappings offset
-	le.PutUint32(b[0x14:], 2)     // mapping count
-	// mapping 0: executable, file offset 0x400, size 0x40
-	le.PutUint64(b[0x200:], 0x1000)
-	le.PutUint64(b[0x208:], 0x40)
-	le.PutUint64(b[0x210:], 0x400)
-	le.PutUint32(b[0x21C:], 4)
-	// mapping 1: not executable, file offset 0x440, size 0x40
-	le.PutUint64(b[0x220:], 0x2000)
-	le.PutUint64(b[0x228:], 0x40)
-	le.PutUint64(b[0x230:], 0x440)
-	le.PutUint32(b[0x23C:], 0)
+	// A minimal dyld_v1 file: one executable mapping holding a Mach-O
+	// image with a __text section, and one non-executable mapping with
+	// the same words. Only the __text section is scanned.
+	b, exec, noexec := isaSectionImage(11)
+	text := exec.foff + 0x1000
 
 	words := []uint32{
 		0xDAC10020, // pacia -> nop
@@ -309,9 +335,13 @@ func TestRewriteISABuffer(t *testing.T) {
 		0xD9408020, // ldapur x0,[x1,#8]: counted, unchanged
 	}
 	for i, w := range words {
-		le.PutUint32(b[0x400+i*4:], w)
-		le.PutUint32(b[0x440+i*4:], w)
+		le.PutUint32(b[text+uint64(i*4):], w)
+		le.PutUint32(b[noexec.foff+uint64(i*4):], w)
 	}
+	// A pacia-looking word in the same executable mapping but outside
+	// any instruction section (right after __text): it must stay, the
+	// scan only looks at instruction sections.
+	le.PutUint32(b[text+uint64(len(words)*4):], 0xDAC10020)
 
 	counts, err := rewriteISA(b, isaRewriteOptions{})
 	if err != nil {
@@ -329,13 +359,17 @@ func TestRewriteISABuffer(t *testing.T) {
 		0x1E7E0009, 0xF8700420, 0xD503201F, 0xD9408020,
 	}
 	for i, w := range wantWords {
-		if got := le.Uint32(b[0x400+i*4:]); got != w {
-			t.Errorf("executable mapping word %d = %#08x; want %#08x", i, got, w)
+		if got := le.Uint32(b[text+uint64(i*4):]); got != w {
+			t.Errorf("__text word %d = %#08x; want %#08x", i, got, w)
 		}
+	}
+	// The word outside any instruction section must be byte-identical.
+	if got := le.Uint32(b[text+uint64(len(words)*4):]); got != 0xDAC10020 {
+		t.Errorf("word past __text = %#08x; want %#08x (unchanged)", got, 0xDAC10020)
 	}
 	// The non-executable mapping must be byte-identical.
 	for i, w := range words {
-		if got := le.Uint32(b[0x440+i*4:]); got != w {
+		if got := le.Uint32(b[noexec.foff+uint64(i*4):]); got != w {
 			t.Errorf("non-executable mapping word %d = %#08x; want %#08x (unchanged)", i, got, w)
 		}
 	}
@@ -378,6 +412,10 @@ func TestRewriteISAKeepsCorecrypto(t *testing.T) {
 			}
 		} else if counts.totalRewritten() == 0 || slices.Equal(before, after) {
 			t.Errorf("control image: rewriteISA rewrote nothing, want the retab/pacia rewritten")
+		} else if after[2] != before[2] {
+			// The __const word looks like a pacia but lives in a data
+			// section: the section-scoped scan must leave it alone.
+			t.Errorf("control image: __const word changed %#08x -> %#08x; want unchanged", before[2], after[2])
 		}
 	}
 }

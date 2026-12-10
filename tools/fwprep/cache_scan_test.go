@@ -8,10 +8,10 @@ import (
 )
 
 func TestScanChunks(t *testing.T) {
-	// A mapping whose size is not a multiple of the chunk size, and whose
+	// A range whose size is not a multiple of the chunk size, and whose
 	// size is not a multiple of 4 either (trailing partial word).
-	m := mapping{addr: 0x1000, size: 0x103, foff: 0x400}
-	chunks := scanChunks(m, 64)
+	const start, end = 0x400, 0x400 + 0x103
+	chunks := scanChunks(start, end, 64)
 	if len(chunks) != 5 {
 		t.Fatalf("scanChunks(0x103, 64) = %d chunks; want 5", len(chunks))
 	}
@@ -21,16 +21,16 @@ func TestScanChunks(t *testing.T) {
 			t.Errorf("chunk %d = %#x; want %#x", i, chunks[i], w)
 		}
 	}
-	// Every chunk starts on a word boundary relative to the mapping start.
+	// Every chunk starts on a word boundary relative to the range start.
 	for i, c := range chunks {
-		if (c[0]-m.foff)%4 != 0 || (c[1]-m.foff)%4 != 0 && c[1] != m.foff+m.size {
-			t.Errorf("chunk %d [%#x, %#x) is not 4-aligned relative to the mapping start", i, c[0], c[1])
+		if (c[0]-start)%4 != 0 || (c[1]-start)%4 != 0 && c[1] != end {
+			t.Errorf("chunk %d [%#x, %#x) is not 4-aligned relative to the range start", i, c[0], c[1])
 		}
 	}
-	// The chunks tile the mapping exactly once: first start is the mapping
-	// start, last end is the mapping end, contiguous, no gaps or overlap.
-	if chunks[0][0] != m.foff || chunks[len(chunks)-1][1] != m.foff+m.size {
-		t.Errorf("chunks do not cover [%#x, %#x): first %#x, last %#x", m.foff, m.foff+m.size, chunks[0][0], chunks[len(chunks)-1][1])
+	// The chunks tile the range exactly once: first start is the range
+	// start, last end is the range end, contiguous, no gaps or overlap.
+	if chunks[0][0] != start || chunks[len(chunks)-1][1] != end {
+		t.Errorf("chunks do not cover [%#x, %#x): first %#x, last %#x", start, end, chunks[0][0], chunks[len(chunks)-1][1])
 	}
 	for i := 1; i < len(chunks); i++ {
 		if chunks[i][0] != chunks[i-1][1] {
@@ -39,31 +39,26 @@ func TestScanChunks(t *testing.T) {
 	}
 	// A chunk size that is not a multiple of 4 is rounded down (65 -> 64),
 	// and a size below one word becomes one word.
-	if got := scanChunks(mapping{size: 0x100, foff: 0}, 65); len(got) != 4 || got[0][1] != 64 {
+	if got := scanChunks(0, 0x100, 65); len(got) != 4 || got[0][1] != 64 {
 		t.Errorf("scanChunks(size 0x100, 65) = %v; want 4 chunks of 64", got)
 	}
-	if got := scanChunks(mapping{size: 0x10, foff: 0}, 3); len(got) != 4 || got[0][1] != 4 {
+	if got := scanChunks(0, 0x10, 3); len(got) != 4 || got[0][1] != 4 {
 		t.Errorf("scanChunks(size 0x10, 3) = %v; want 4 chunks of 4", got)
 	}
-	// An empty mapping has no chunks.
-	if got := scanChunks(mapping{size: 0, foff: 0x400}, 64); len(got) != 0 {
+	// An empty range has no chunks.
+	if got := scanChunks(0x400, 0x400, 64); len(got) != 0 {
 		t.Errorf("scanChunks(empty) = %v; want none", got)
 	}
 }
 
 func TestParallelScanMatchesSequential(t *testing.T) {
-	// A synthetic dyld_v1 file with one executable mapping of 0x400 bytes,
-	// scanned with a chunk size of 64 bytes (16 chunks). The words are a
-	// mix of every class, and the interesting ones sit exactly on chunk
-	// boundaries: the last word of a chunk and the first word of the next.
-	b := make([]byte, 0x1000)
-	copy(b, "dyld_v1 ")
-	le.PutUint32(b[0x10:], 0x200)
-	le.PutUint32(b[0x14:], 1)
-	le.PutUint64(b[0x200:], 0x1000)
-	le.PutUint64(b[0x208:], 0x400)
-	le.PutUint64(b[0x210:], 0x400)
-	le.PutUint32(b[0x21C:], 4)
+	// A synthetic dyld_v1 file with one executable mapping holding a
+	// Mach-O image whose __text section is 0x400 bytes, scanned with a
+	// chunk size of 64 bytes (16 chunks). The words are a mix of every
+	// class, and the interesting ones sit exactly on chunk boundaries:
+	// the last word of a chunk and the first word of the next.
+	b, exec, _ := isaSectionImage(0x100)
+	text := exec.foff + 0x1000
 
 	// One word per slot, 0x100 words in the mapping.
 	words := make([]uint32, 0x100)
@@ -93,36 +88,48 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 	words[95] = 0xD53BD061 // mrs x1, tpidrro_el0 -> mov x1, x18
 	words[96] = 0xDAC11020 // autia -> nop
 	for i, w := range words {
-		le.PutUint32(b[0x400+i*4:], w)
+		le.PutUint32(b[text+uint64(i*4):], w)
 	}
 
-	// Sequential reference: one pass over the whole mapping.
+	// Sequential reference: one pass over the __text section.
 	seq := append([]byte(nil), b...)
 	seqMappings, err := plainMappings(seq)
 	if err != nil {
 		t.Fatalf("plainMappings(seq): %v", err)
 	}
 	m := seqMappings[0]
-	seqTpidrro := rewriteTpidrro(seq, m)
+	sections := isaSections(seq, m)
+	if len(sections) != 1 {
+		t.Fatalf("isaSections(seq) = %v; want one __text section", sections)
+	}
+	seqTpidrro := 0
+	for _, s := range sections {
+		seqTpidrro += rewriteTpidrroRange(seq, m, s[0], s[1])
+	}
 	seqCounts, err := rewriteISA(seq, isaRewriteOptions{})
 	if err != nil {
 		t.Fatalf("rewriteISA(seq): %v", err)
 	}
 
-	// Parallel scan: the same mapping in 64-byte chunks, through the pool.
+	// Parallel scan: the same section in 64-byte chunks, through the pool.
 	par := append([]byte(nil), b...)
 	parMappings, err := plainMappings(par)
 	if err != nil {
 		t.Fatalf("plainMappings(par): %v", err)
 	}
 	m = parMappings[0]
-	chunks := scanChunks(m, 64)
-	if len(chunks) != 16 {
-		t.Fatalf("scanChunks(0x400, 64) = %d chunks; want 16", len(chunks))
+	parSections := isaSections(par, m)
+	if len(parSections) != 1 {
+		t.Fatalf("isaSections(par) = %v; want one __text section", parSections)
 	}
 	var jobs []scanJob
-	for _, c := range chunks {
-		jobs = append(jobs, scanJob{b: par, m: m, start: c[0], end: c[1], opts: isaRewriteOptions{}})
+	for _, s := range parSections {
+		for _, c := range scanChunks(s[0], s[1], 64) {
+			jobs = append(jobs, scanJob{b: par, m: m, start: c[0], end: c[1], opts: isaRewriteOptions{}})
+		}
+	}
+	if len(jobs) != 16 {
+		t.Fatalf("parallel jobs = %d; want 16", len(jobs))
 	}
 	// Result slots allocated up front: taking &results[i] after an append
 	// would break if the append reallocated the slice.

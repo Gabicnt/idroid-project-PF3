@@ -289,31 +289,31 @@ func rewriteTpidrro(b []byte, m mapping) int {
 }
 
 // scanChunkSize is the scan chunk: 64 MiB. A multiple of 4, so every chunk
-// boundary falls on a word boundary relative to the mapping start and no
+// boundary falls on a word boundary relative to the range start and no
 // 4-byte word is split across chunks — the parallel scan reads exactly the
 // same words as the single-thread scan.
 const scanChunkSize = 64 << 20
 
-// scanChunks splits a mapping's file range into chunks of at most
+// scanChunks splits the file range [start, end) into chunks of at most
 // chunkSize bytes. chunkSize is rounded down to a multiple of 4 (at least
-// 4), so every chunk starts on a word boundary relative to the mapping
-// start; the chunks tile the mapping exactly once, with no gaps and no
-// overlap, and the last chunk is clamped to the end of the mapping (a
-// trailing partial word, if the size is not a multiple of 4, is skipped
-// by the scan loop exactly as in the single-thread scan).
-func scanChunks(m mapping, chunkSize uint64) [][2]uint64 {
+// 4), so every chunk starts on a word boundary relative to the range start;
+// the chunks tile the range exactly once, with no gaps and no overlap, and
+// the last chunk is clamped to the end of the range (a trailing partial
+// word, if the size is not a multiple of 4, is skipped by the scan loop
+// exactly as in the single-thread scan).
+func scanChunks(start, end, chunkSize uint64) [][2]uint64 {
 	chunkSize &^= 3
 	if chunkSize == 0 {
 		chunkSize = 4
 	}
 	var out [][2]uint64
-	for start := m.foff; start < m.foff+m.size; {
-		end := start + chunkSize
-		if end > m.foff+m.size {
-			end = m.foff + m.size
+	for s := start; s < end; {
+		e := s + chunkSize
+		if e > end {
+			e = end
 		}
-		out = append(out, [2]uint64{start, end})
-		start = end
+		out = append(out, [2]uint64{s, e})
+		s = e
 	}
 	return out
 }
@@ -511,13 +511,18 @@ func installName(b []byte, cmds [][3]uint64) string {
 	return ""
 }
 
-// keepRanges returns the file-offset ranges of the images in mapping m that must not be
-// rewritten (codeKeep: corecrypto's FIPS self-test hashes its own __TEXT and fails on any
-// change). rewriteCode skips those images; the pattern rewrite (rewriteISA) scans whole
-// mappings and would otherwise rewrite them anyway, defeating the skip. A range runs from
-// the image's Mach-O header to the end of its last section in the mapping: the sections
-// tile the segment, so this covers the image's code. The header walk mirrors rewriteCode's.
-func keepRanges(b []byte, m mapping) [][2]uint64 {
+// isaSections returns the file-offset ranges of the instruction sections of
+// the images whose Mach-O header lies in the executable mapping m — the
+// ranges the pattern scan (rewriteISA, and the tpidrro pass with it) looks
+// at. The header walk mirrors rewriteCode's: only sections flagged
+// S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS count, and an image
+// in codeKeep (corecrypto: its FIPS self-test hashes its own __TEXT)
+// contributes no sections at all, so the scan never touches it. A mapping
+// with no Mach-O header (the stubs' own mappings, handled by rewriteStubs
+// in rewriteCode) contributes nothing: the scan used to walk the whole
+// mapping, which also rewrote pattern-matching words in strings, constants
+// and data — false positives the section walk does not produce.
+func isaSections(b []byte, m mapping) [][2]uint64 {
 	var out [][2]uint64
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
@@ -538,10 +543,9 @@ func keepRanges(b []byte, m mapping) [][2]uint64 {
 			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
 			lc += size
 		}
-		if !codeKeep[installName(b, cmds)] {
+		if codeKeep[installName(b, cmds)] {
 			continue
 		}
-		hi := cmdsEnd
 		for _, c := range cmds {
 			lc, size := c[0], c[2]
 			if c[1] != lcSegment64 || size < 72 {
@@ -549,30 +553,27 @@ func keepRanges(b []byte, m mapping) [][2]uint64 {
 			}
 			nsects := uint64(le.Uint32(b[lc+64:]))
 			for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
-				addr, ssize := le.Uint64(b[s+32:]), le.Uint64(b[s+40:])
-				if addr < m.addr || addr+ssize > m.addr+m.size {
+				addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
+				if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
 					continue
 				}
-				if e := m.foff + addr - m.addr + ssize; e > hi {
-					hi = e
-				}
+				from := m.foff + addr - m.addr
+				out = append(out, [2]uint64{from, from + ssize})
 			}
 		}
-		out = append(out, [2]uint64{h, hi})
 	}
 	return out
 }
 
-// scanJob is one chunk of one executable mapping of one mapped cache file:
-// the unit the scan pool runs. res is the job's own result slot (one slot
-// per job, written only by the worker that runs it), so no lock is needed
-// to collect the results.
+// scanJob is one chunk of one instruction section of one executable mapping
+// of one mapped cache file: the unit the scan pool runs. res is the job's
+// own result slot (one slot per job, written only by the worker that runs
+// it), so no lock is needed to collect the results.
 type scanJob struct {
 	b          []byte
 	m          mapping
 	start, end uint64
 	opts       isaRewriteOptions
-	keep       [][2]uint64 // corecrypto ranges (keepRanges): never rewritten
 	res        *scanResult
 }
 
@@ -600,7 +601,7 @@ func runScanJobs(jobs []scanJob) {
 			defer wg.Done()
 			for j := range next {
 				j.res.tpidrro = rewriteTpidrroRange(j.b, j.m, j.start, j.end)
-				j.res.counts = rewriteISARange(j.b, j.m, j.start, j.end, j.opts, j.keep)
+				j.res.counts = rewriteISARange(j.b, j.m, j.start, j.end, j.opts)
 			}
 		}()
 	}
@@ -856,11 +857,12 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 		}
 		open = append(open, mf)
 	}
-	// Phase 2: the scan, on the one pool. Every executable mapping of
-	// every open file, in 64 MiB chunks; each chunk writes only its own
-	// words, so the results add up to the single-thread scan. The result
-	// slots are allocated up front: taking &results[i] after an append
-	// would break if the append reallocated the slice.
+	// Phase 2: the scan, on the one pool. The instruction sections
+	// (isaSections) of every executable mapping of every open file, in
+	// 64 MiB chunks; each chunk writes only its own words, so the results
+	// add up to the single-thread scan. The result slots are allocated up
+	// front: taking &results[i] after an append would break if the append
+	// reallocated the slice.
 	var jobs []scanJob
 	for _, mf := range open {
 		mappings, err := plainMappings(mf.b)
@@ -874,9 +876,10 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 			if m.initp&4 == 0 { // not VM_PROT_EXECUTE
 				continue
 			}
-			keep := keepRanges(mf.b, m)
-			for _, c := range scanChunks(m, scanChunkSize) {
-				jobs = append(jobs, scanJob{b: mf.b, m: m, start: c[0], end: c[1], opts: opts, keep: keep})
+			for _, s := range isaSections(mf.b, m) {
+				for _, c := range scanChunks(s[0], s[1], scanChunkSize) {
+					jobs = append(jobs, scanJob{b: mf.b, m: m, start: c[0], end: c[1], opts: opts})
+				}
 			}
 		}
 	}
