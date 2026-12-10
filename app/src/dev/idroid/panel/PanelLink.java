@@ -33,7 +33,6 @@ final class PanelLink {
     private static final int TIME = 0x4D544449;   // 'IDTM'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     private static final int TAKES_TILES = 0x4C544449;  // 'IDTL'
-    private static final int TAKES_SHARED = 0x4D534449;  // 'IDSM'
     /** Tiles are 128x128 on a 128-pixel grid, clipped at the frame's edges. */
     static final int TILE = 128;
 
@@ -69,7 +68,10 @@ final class PanelLink {
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
     private volatile Socket socket;
-    private volatile boolean sharedMemory;  // the memfd path is up: the server sends no frame bytes
+    private volatile boolean sharedMemory;  // the memfd path is up: the same picture comes over
+    // the shm socket, so this link's frames are read and dropped (the socket stays open for
+    // input, and power still comes through here). There is no 'IDSM': the kernel has no such
+    // packet — its TCP reader closes the connection on any magic it does not know.
     private long touchTime;  // the time the server has for the touches that follow
     private Thread reader, writer;
 
@@ -111,24 +113,24 @@ final class PanelLink {
     }
 
     /**
-     * The shared-memory path is up (PanelShm holds the memfd): the server stops
-     * sending frame bytes over this link. Re-sent on every (re)connect.
+     * The shared-memory path is up (PanelShm holds the memfd): this link's
+     * frames are ignored from here on — the same picture arrives over the shm
+     * socket. The TCP socket stays open (input still goes over it), and the
+     * server keeps sending its frames; they are read and dropped. No packet:
+     * the kernel has no 'IDSM' (PROTOCOL.md).
      */
     void noteSharedMemory() {
         sharedMemory = true;
-        send(packet(TAKES_SHARED).putInt(1).putInt(0).putInt(0).putInt(0));
     }
 
     /**
-     * The shared-memory path tore: drop back to tiles over this link. The next
-     * connection starts with a full frame, which repairs any torn tile.
+     * The shared-memory path tore: this link's frames carry the picture again.
+     * The TCP stream never stopped, so its next tiles apply over the Bitmap
+     * the shm path kept — the same pixels, from the same picture — and the
+     * next (re)connect starts with a full frame, which repairs any torn tile.
      */
     void dropSharedMemory() {
         sharedMemory = false;
-        Socket s = socket;
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
-        }
     }
 
     private static ByteBuffer packet(int magic) {
@@ -159,7 +161,6 @@ final class PanelLink {
                 }
                 // Tiles instead of full frames, and none of the GPU's pictures.
                 send(packet(TAKES_TILES).putInt(1).putInt(0).putInt(0).putInt(0));
-                if (sharedMemory) send(packet(TAKES_SHARED).putInt(1).putInt(0).putInt(0).putInt(0));
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
                 listener.onConnection(this, true);
@@ -175,10 +176,14 @@ final class PanelLink {
                         int size = a * b * 4;
                         if (pixels == null || pixels.capacity() != size) pixels = ByteBuffer.allocate(size);
                         in.readFully(pixels.array(), 0, size);
-                        pixels.rewind();
-                        listener.onFrame(a, b, pixels);
+                        // The memfd path carries the same picture: read and drop.
+                        if (!sharedMemory) {
+                            pixels.rewind();
+                            listener.onFrame(a, b, pixels);
+                        }
                     } else if (magic == TILES && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
-                        listener.onTiles(a, b, readTiles(in, a, b));
+                        List<Tile> tiles = readTiles(in, a, b);
+                        if (!sharedMemory) listener.onTiles(a, b, tiles);
                     } else {
                         throw new IOException("unexpected message " + Integer.toHexString(magic));
                     }
