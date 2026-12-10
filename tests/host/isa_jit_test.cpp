@@ -15,7 +15,8 @@
 // hardware executes the instructions directly and the results must be
 // identical, with no emulation — except pacga, which is expected to differ:
 // the real PACGA is keyed (always enabled) and produces a real PAC, while
-// the emulator and the static rewrite deliberately produce EOR. On max the
+// the emulator deliberately produces the deterministic (low32 eor) << 32
+// value (the static rewrite leaves PACGA in place for the fallback).
 // authenticate instructions (autia, ldraa, blraa, retaa) still fault when
 // the pointer was never signed — qemu raises SIGILL on PAC auth failure —
 // and the handler emulates those too, so the control run exercises the
@@ -49,20 +50,13 @@ using idroid::IsaRegs;
 long g_emulated = 0;
 
 bool jit_mem_load(uint64_t addr, unsigned size, uint64_t* out) {
-  if (size == 8) memcpy(out, reinterpret_cast<void*>(addr), 8);
-  else {
-    uint32_t v = 0;
-    memcpy(&v, reinterpret_cast<void*>(addr), 4);
-    *out = v;
-  }
+  uint64_t v = 0;
+  memcpy(&v, reinterpret_cast<void*>(addr), size);
+  *out = v;
   return true;
 }
 bool jit_mem_store(uint64_t addr, unsigned size, uint64_t value) {
-  if (size == 8) memcpy(reinterpret_cast<void*>(addr), &value, 8);
-  else {
-    uint32_t v = static_cast<uint32_t>(value);
-    memcpy(reinterpret_cast<void*>(addr), &v, 4);
-  }
+  memcpy(reinterpret_cast<void*>(addr), &value, size);
   return true;
 }
 
@@ -230,6 +224,50 @@ void test_branch_auth_jit() {
   ok(got == 7, "jit blraa + retaa: call and return through auth branches");
 }
 
+struct LdapurArgs {
+  uint64_t base;   // points to buf[16]
+  uint32_t out_h;  // ldapurh result
+  uint32_t out_b;  // ldapurb result
+  uint64_t out_x;  // ldapur result
+  uint32_t out_b2; // stlurb/ldapurb round-trip result
+  uint64_t out_sw; // ldapursw result (sign-extended)
+  uint8_t buf[16];
+};
+
+void test_ldapur_jit() {
+  fprintf(stderr, "-- test_ldapur_jit (emulated=%ld)\n", g_emulated);
+  // Words assembled with the NDK (-march=armv8.4-a+rcpc) and verified by
+  // objdump; every LDAPUR/STLUR here faults on cortex-a76 and is emulated.
+  uint32_t code[] = {
+      0xF9400001,  // ldr x1, [x0]
+      0x59402022,  // ldapurh w2, [x1, #2]
+      0xB9000802,  // str w2, [x0, #8]
+      0x19401023,  // ldapurb w3, [x1, #1]
+      0xB9000C03,  // str w3, [x0, #12]
+      0xD9408024,  // ldapur x4, [x1, #8]
+      0xF9000804,  // str x4, [x0, #16]
+      0x19005022,  // stlurb w2, [x1, #5]
+      0x19405025,  // ldapurb w5, [x1, #5]
+      0xB9001805,  // str w5, [x0, #24]
+      0x9980C026,  // ldapursw x6, [x1, #12]
+      0xF9001006,  // str x6, [x0, #32]
+      0xD65F03C0,  // ret
+  };
+  emit(code, sizeof code / 4);
+  LdapurArgs a{};
+  a.base = reinterpret_cast<uint64_t>(a.buf);
+  uint64_t v = 0x1122334455667788ULL;
+  memcpy(a.buf, &v, 8);
+  v = 0x80000000AABBCCDDULL;
+  memcpy(a.buf + 8, &v, 8);
+  reinterpret_cast<JitFn>(g_code)(&a);
+  ok(a.out_h == 0x5566, "jit ldapurh: halfword at buf+2");
+  ok(a.out_b == 0x77, "jit ldapurb: byte at buf+1");
+  ok(a.out_x == 0x80000000AABBCCDDULL, "jit ldapur: 8 bytes at buf+8");
+  ok(a.out_b2 == 0x66, "jit stlurb + ldapurb: round-trip low byte of w2");
+  ok(a.out_sw == 0xFFFFFFFF80000000ULL, "jit ldapursw: word at buf+12, sign-extended");
+}
+
 // The fjcvtzs stub, exactly as tools/fwprep/fjcv_stub.go emits it for
 // fjcvtzs w18, d19 (scratches x16, x17, x15, x14); word 47 is recomputed for the
 // real addresses. Layout: site at word 0 (`b stub`), return code at word 1,
@@ -354,6 +392,7 @@ int main() {
   test_fjcvtzs_jit();
   test_ldraa_jit();
   test_branch_auth_jit();
+  test_ldapur_jit();
   test_fjcv_stub_jit();
   printf("isa_jit_test: %d passed, %d failed (SIGILL emulations: %ld)\n", g_passed, g_failed,
          g_emulated);

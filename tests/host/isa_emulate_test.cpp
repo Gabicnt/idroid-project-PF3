@@ -45,18 +45,21 @@ void ok(bool cond, const char* name) {
   }
 }
 
-// Fake guest memory for the load/store instructions: one 64-bit cell.
-uint64_t g_cell = 0x1122334455667788ULL;
+// Fake guest memory for the load/store instructions: 256 bytes at 0x1000.
+// g_cell is the 8-byte cell at 0x1000 (the LDRAA/LDAPR tests use it
+// directly); the LDAPUR/STLUR tests also poke individual bytes in it.
+alignas(8) uint8_t g_mem[0x100];
+uint64_t& g_cell = *reinterpret_cast<uint64_t*>(g_mem);
 bool mem_load(uint64_t addr, unsigned size, uint64_t* out) {
-  if (addr != 0x1000) return false;
-  if (size == 8) *out = g_cell;
-  else *out = g_cell & 0xFFFFFFFFULL;
+  if (addr < 0x1000 || addr + size > 0x1100) return false;
+  uint64_t v = 0;
+  memcpy(&v, g_mem + (addr - 0x1000), size);
+  *out = v;
   return true;
 }
 bool mem_store(uint64_t addr, unsigned size, uint64_t value) {
-  if (addr != 0x1000) return false;
-  if (size == 8) g_cell = value;
-  else g_cell = (g_cell & 0xFFFFFFFF00000000ULL) | (value & 0xFFFFFFFFULL);
+  if (addr < 0x1000 || addr + size > 0x1100) return false;
+  memcpy(g_mem + (addr - 0x1000), &value, size);
   return true;
 }
 const IsaMem kMem{mem_load, mem_store};
@@ -214,6 +217,96 @@ void check_ldapur() {
   r.x[1] = 0x1000;
   ok(idroid::isa_emulate_sigill(0xF8BFC020, &r, &kMem) && r.x[0] == g_cell && r.pc == 0x1004,
      "ldapr x0, [x1] -> loads");
+  // The rest of the family: narrow loads, signed loads, immediates, SP.
+  // g_cell bytes (little-endian) are 88 77 66 55 44 33 22 11.
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0x59400020, &r, &kMem) && r.x[0] == 0x7788ULL && r.pc == 0x1004,
+     "ldapurh w0, [x1] -> 16-bit load, zero-extended");
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0x19401020, &r, &kMem) && r.x[0] == 0x77ULL && r.pc == 0x1004,
+     "ldapurb w0, [x1, #1] -> 8-bit load");
+  r = fresh();
+  r.x[1] = 0x1002;
+  ok(idroid::isa_emulate_sigill(0x19DFE020, &r, &kMem) && r.x[0] == 0xFFFFFFFFFFFFFF88ULL &&
+         r.pc == 0x1004,
+     "ldapursb w0, [x1, #-2] -> 8-bit load, sign-extended");
+  g_mem[4] = 0x00;
+  g_mem[5] = 0x80;  // halfword 0x8000 at 0x1004
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0x59C04020, &r, &kMem) && r.x[0] == 0xFFFFFFFFFFFF8000ULL &&
+         r.pc == 0x1004,
+     "ldapursh w0, [x1, #4] -> 16-bit load, sign-extended");
+  g_mem[8] = 0x00;
+  g_mem[9] = 0x00;
+  g_mem[10] = 0x00;
+  g_mem[11] = 0x80;  // word 0x80000000 at 0x1008
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0x99808020, &r, &kMem) && r.x[0] == 0xFFFFFFFF80000000ULL &&
+         r.pc == 0x1004,
+     "ldapursw x0, [x1, #8] -> 32-bit load, sign-extended");
+  uint64_t v64 = 0xAABBCCDDEEFF0011ULL;
+  memcpy(g_mem + 8, &v64, 8);  // 8 bytes at 0x1008
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0xD9408020, &r, &kMem) && r.x[0] == 0xAABBCCDDEEFF0011ULL &&
+         r.pc == 0x1004,
+     "ldapur x0, [x1, #8] -> immediate offset");
+  r = fresh();
+  r.x[1] = 0x1010;
+  ok(idroid::isa_emulate_sigill(0x995F0020, &r, &kMem) && r.x[0] == 0x55667788ULL &&
+         r.pc == 0x1004,
+     "ldapur w0, [x1, #-16] -> negative immediate");
+  r = fresh();
+  r.sp = 0x1000;
+  ok(idroid::isa_emulate_sigill(0xD94083E0, &r, &kMem) && r.x[0] == 0xAABBCCDDEEFF0011ULL &&
+         r.pc == 0x1004,
+     "ldapur x0, [sp, #8] -> SP base");
+  // Narrow and SP stores.
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.x[1] = 0x1000;
+  r.x[0] = 0xDEADBEEFCAFEBABEULL;
+  ok(idroid::isa_emulate_sigill(0x59002020, &r, &kMem) && g_mem[2] == 0xBE && g_mem[3] == 0xBA &&
+         g_cell == 0x11223344BABE7788ULL && r.pc == 0x1004,
+     "stlurh w0, [x1, #2] -> stores low 16 bits only");
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.x[1] = 0x1000;
+  r.x[0] = 0xDEADBEEFCAFEBABEULL;
+  ok(idroid::isa_emulate_sigill(0x19003020, &r, &kMem) && g_mem[3] == 0xBE &&
+         g_cell == 0x11223344BE667788ULL && r.pc == 0x1004,
+     "stlurb w0, [x1, #3] -> stores low 8 bits only");
+  uint64_t stored = 0;
+  r = fresh();
+  r.x[1] = 0x1000;
+  r.x[0] = 0x0102030405060708ULL;
+  ok(idroid::isa_emulate_sigill(0xD9010020, &r, &kMem) &&
+         (memcpy(&stored, g_mem + 0x10, 8), stored) == 0x0102030405060708ULL && r.pc == 0x1004,
+     "stlur x0, [x1, #16] -> immediate offset store");
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.sp = 0x1008;
+  r.x[0] = 0xDEADBEEFCAFEBABEULL;
+  ok(idroid::isa_emulate_sigill(0xD91F83E0, &r, &kMem) && g_cell == 0xDEADBEEFCAFEBABEULL &&
+         r.pc == 0x1004,
+     "stlur x0, [sp, #-8] -> SP base, negative immediate");
+  // Unallocated opc/size combinations fault on real hardware too.
+  r = fresh();
+  ok(!idroid::isa_emulate_sigill(0x19800000, &r, &kMem) && r.pc == 0x1000,
+     "opc 10 size B -> unallocated, not emulated");
+  r = fresh();
+  ok(!idroid::isa_emulate_sigill(0xD9C00000, &r, &kMem) && r.pc == 0x1000,
+     "opc 11 size X -> unallocated, not emulated");
+  // Unmapped address: the emulator declines.
+  r = fresh();
+  r.x[1] = 0x2000;
+  ok(!idroid::isa_emulate_sigill(0xD9400020, &r, &kMem) && r.pc == 0x1000,
+     "ldapur to an unmapped address -> not emulated");
 }
 
 void check_fjcvtzs_emu() {
@@ -386,6 +479,7 @@ void check_fjcvtzs_bits() {
 }  // namespace
 
 int main() {
+  g_cell = 0x1122334455667788ULL;  // the cell the load tests read
   check_pac();
   check_pacga();
   check_branch_auth();

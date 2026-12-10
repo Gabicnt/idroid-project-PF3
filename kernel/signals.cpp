@@ -517,24 +517,17 @@ bool emulate_sysreg(ucontext_t* uc) {
 // only touches the guest's reservation, which is mapped in this process.
 bool isa_mem_load(uint64_t addr, unsigned size, uint64_t* out) {
   if (!vm::range_in_guest(addr, size)) return false;
-  if (size == 8) {
-    memcpy(out, reinterpret_cast<void*>(addr), 8);
-  } else {
-    uint32_t v = 0;
-    memcpy(&v, reinterpret_cast<void*>(addr), 4);
-    *out = v;
-  }
+  // size is 1, 2, 4 or 8 (the LDAPUR/STLUR family loads bytes and
+  // halfwords too); copy exactly that many bytes into the low half.
+  uint64_t v = 0;
+  memcpy(&v, reinterpret_cast<void*>(addr), size);
+  *out = v;
   return true;
 }
 
 bool isa_mem_store(uint64_t addr, unsigned size, uint64_t value) {
   if (!vm::range_in_guest(addr, size)) return false;
-  if (size == 8) {
-    memcpy(reinterpret_cast<void*>(addr), &value, 8);
-  } else {
-    uint32_t v = static_cast<uint32_t>(value);
-    memcpy(reinterpret_cast<void*>(addr), &v, 4);
-  }
+  memcpy(reinterpret_cast<void*>(addr), &value, size);
   return true;
 }
 

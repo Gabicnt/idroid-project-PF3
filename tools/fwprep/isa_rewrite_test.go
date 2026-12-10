@@ -94,6 +94,9 @@ func TestRewriteISAWordUnchanged(t *testing.T) {
 		{0x8B020020, "add x0, x1, x2"},
 		{0xDAC14800, "pac sub-op 18 (unallocated)"},
 		{0xD67F0800, "br-auth opc 3 (eret-like)"},
+		{0x19800000, "ldapur opc 10 size B (unallocated)"},
+		{0x59800000, "ldapur opc 10 size H (unallocated)"},
+		{0xD9C00000, "ldapur opc 11 size X (unallocated)"},
 	}
 	for _, u := range unchanged {
 		got, class := rewriteISAWord(u.w, isaRewriteOptions{})
@@ -143,6 +146,38 @@ func TestRewriteISAWordStubClasses(t *testing.T) {
 		if got != p.w || class != isaPACGA {
 			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaPACGA",
 				p.name, p.w, got, class)
+		}
+	}
+}
+
+func TestRewriteISAWordLDAPURStub(t *testing.T) {
+	// Every LDAPUR/STLUR form with no 1:1 form (immediate != 0, or a
+	// narrow/signed size) is counted and left for the SIGILL fallback /
+	// patch-on-first-trap stub. Only imm=0 plain W/X rewrite 1:1 (covered
+	// by the golden vectors above). Words verified with the NDK assembler.
+	stubs := []struct {
+		w    uint32
+		name string
+	}{
+		{0xD9408020, "ldapur x0,[x1,#8]"},
+		{0x995F0020, "ldapur w0,[x1,#-16]"},
+		{0x59400020, "ldapurh w0,[x1]"},
+		{0x59418020, "ldapurh w0,[x1,#24]"},
+		{0x59C04020, "ldapursh w0,[x1,#4]"},
+		{0x99808020, "ldapursw x0,[x1,#8]"},
+		{0x19401020, "ldapurb w0,[x1,#1]"},
+		{0x19DFE020, "ldapursb w0,[x1,#-2]"},
+		{0xD94083E0, "ldapur x0,[sp,#8]"},
+		{0xD9010020, "stlur x0,[x1,#16]"},
+		{0x59002020, "stlurh w0,[x1,#2]"},
+		{0x19003020, "stlurb w0,[x1,#3]"},
+		{0xD91F83E0, "stlur x0,[sp,#-8]"},
+	}
+	for _, s := range stubs {
+		got, class := rewriteISAWord(s.w, isaRewriteOptions{})
+		if got != s.w || class != isaLDAPURStub {
+			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaLDAPURStub",
+				s.name, s.w, got, class)
 		}
 	}
 }
@@ -258,7 +293,7 @@ func TestRewriteISABuffer(t *testing.T) {
 
 	words := []uint32{
 		0xDAC10020, // pacia -> nop
-		0x9AC23020, // pacga -> eor
+		0x9AC23020, // pacga -> counted, unchanged
 		0xD71F0801, // braa -> br
 		0xF8200420, // ldraa -> ldr
 		0xF8BFC020, // ldapr -> ldar
@@ -267,6 +302,7 @@ func TestRewriteISABuffer(t *testing.T) {
 		0x1E7E0009, // fjcvtzs: counted, unchanged
 		0xF8700420, // ldraa #-2048: counted, unchanged
 		0xD503201F, // nop: untouched
+		0xD9408020, // ldapur x0,[x1,#8]: counted, unchanged
 	}
 	for i, w := range words {
 		le.PutUint32(b[0x400+i*4:], w)
@@ -274,7 +310,7 @@ func TestRewriteISABuffer(t *testing.T) {
 	}
 
 	counts := rewriteISA(b, isaRewriteOptions{})
-	want := isaCounts{pac: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1, pacga: 1}
+	want := isaCounts{pac: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1, pacga: 1, ldapurStub: 1}
 	if counts != want {
 		t.Errorf("rewriteISA counts = %+v; want %+v", counts, want)
 	}
@@ -283,7 +319,7 @@ func TestRewriteISABuffer(t *testing.T) {
 	}
 	wantWords := []uint32{
 		0xD503201F, 0x9AC23020, 0xD61F0000, 0xF9400020, 0xC8DFFC20, 0xC8DFFC20, 0xC89FFC20,
-		0x1E7E0009, 0xF8700420, 0xD503201F,
+		0x1E7E0009, 0xF8700420, 0xD503201F, 0xD9408020,
 	}
 	for i, w := range wantWords {
 		if got := le.Uint32(b[0x400+i*4:]); got != w {
@@ -297,7 +333,7 @@ func TestRewriteISABuffer(t *testing.T) {
 		}
 	}
 	// Second pass: idempotent over the whole buffer.
-	if counts2 := rewriteISA(b, isaRewriteOptions{}); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 || counts2.pacga != 1 {
+	if counts2 := rewriteISA(b, isaRewriteOptions{}); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 || counts2.pacga != 1 || counts2.ldapurStub != 1 {
 		t.Errorf("second rewriteISA pass = %+v; want no rewrites, same counts", counts2)
 	}
 }
