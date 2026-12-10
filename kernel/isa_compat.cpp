@@ -216,6 +216,11 @@ bool emulate(ucontext_t* uc) {
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   auto& m = uc->uc_mcontext;
   uint32_t insn;
+  // The faulting instruction was fetched from this page, so a genuine
+  // SIGILL always has its PC inside the guest range; a PC outside it
+  // cannot be read safely — decline instead of faulting inside the
+  // handler, and let the caller crash-report the guest.
+  if (!vm::range_in_guest(m.pc, 4)) return false;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
