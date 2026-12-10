@@ -44,8 +44,10 @@ final class FirmwareDownload {
      */
     static final String SYSTEM = "141-10327-223.dmg.aea", CRYPTEX = "141-09773-235.dmg.aea",
             DEVICE_TREE = "Firmware/all_flash/DeviceTree.d27ap.im4p";
+    /** The cryptex member's size: the recache's source, fetched alone where it is missing. */
+    static final long CRYPTEX_SIZE = 2415919104L;
     private static final String[] MEMBERS = {DEVICE_TREE, CRYPTEX, SYSTEM};
-    private static final long[] SIZES = {51588L, 2415919104L, 8388608000L};
+    private static final long[] SIZES = {51588L, CRYPTEX_SIZE, 8388608000L};
     static final long TOTAL = SIZES[0] + SIZES[1] + SIZES[2];
 
     enum Phase { IDLE, CONNECTING, DOWNLOADING, WAITING, VERIFYING, PAUSED, DONE, FAILED }
@@ -66,6 +68,7 @@ final class FirmwareDownload {
     private volatile boolean stopped;
     private volatile HttpURLConnection current;
     private String etag;
+    private String onlyMember;  // runOnly: the one member to fetch, the rest left alone
 
     FirmwareDownload(Context c) {
         context = c.getApplicationContext();
@@ -87,6 +90,11 @@ final class FirmwareDownload {
     static boolean downloaded(Context c) {
         for (String m : MEMBERS) if (!file(c, m).exists()) return false;
         return true;
+    }
+
+    /** Is the cryptex member — the shared cache's source — on the device? */
+    static boolean hasCryptex(Context c) {
+        return file(c, CRYPTEX).exists();
     }
 
     /** How much is on the device: what the guide shows before a download starts again. */
@@ -129,6 +137,17 @@ final class FirmwareDownload {
         }
     }
 
+    /**
+     * Downloads just one member, what is missing of it, with the same resume and checksum
+     * as the whole download: the recache's source, where the install has already deleted
+     * the images. The other members are left alone — the system image is never fetched
+     * again for a re-prepare.
+     */
+    void runOnly(String member) {
+        onlyMember = member;
+        run();
+    }
+
     /** Downloads what is missing; returns when it is all there, paused, or failed for good. */
     void run() {
         status.error = null;
@@ -142,6 +161,7 @@ final class FirmwareDownload {
                 dir(context).mkdirs();
                 List<Member> plan = plan();
                 for (Member m : plan) {
+                    if (onlyMember != null && !onlyMember.equals(m.name)) continue;
                     if (file(context, m.name).exists()) continue;
                     fetch(m);
                     wait = 2;

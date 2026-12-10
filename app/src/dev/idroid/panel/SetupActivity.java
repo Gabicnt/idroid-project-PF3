@@ -386,6 +386,17 @@ public final class SetupActivity extends Activity {
         }
     }
 
+    /** The re-prepare's step, in words (the notification shows it too). */
+    static String recacheStep(android.content.Context c) {
+        String step = FirmwareRecache.stepName();
+        if (step == null) return c.getString(R.string.reprepare_download);
+        switch (step) {
+            case "extract": return c.getString(R.string.install_cryptex);
+            case "cache": return c.getString(R.string.install_cache);
+            default: return c.getString(R.string.reprepare_download);
+        }
+    }
+
     private void firmware() {
         title.setText(R.string.firmware_title);
         firmwareShape = firmwareShape();

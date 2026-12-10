@@ -60,6 +60,20 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
+7. **Cache format (`fwprep recache`).** A prepared cache carries its format version in
+   `.idroid-cache-format` beside its files (`tools/fwprep/cache.go`): the bytes a fwprep
+   produces change when its rewrite rules, code patches, or stub layout change, and a cache
+   from an older fwprep must not boot — the dry-merge's fwprep rewrote libcorecrypto, whose
+   FIPS self-test hashes its own `__TEXT`. On opening, the app checks the marker
+   (`CacheFormat`) and, where it is stale, prepares the cache again before booting
+   (`FirmwareRecache`, `DownloadService`): `fwprep recache` takes the pristine cache out of
+   the cryptex image alone and swaps only the cache directory into the installed root. The
+   System volume, the registry, the Data volume (`private/var`) and the disk image are never
+   touched — a full install removes the root, and with it the user's data. The install
+   deletes the downloaded images after its use, so where the cryptex member is gone the app
+   fetches only that member (2.4 GB, resumable, CRC-checked, unmetered connections only),
+   never the system image; a local IPSW works too (`fwprep recache -local-ipsw`). Bump
+   `cacheFormatVersion` (and `CacheFormat.CURRENT_FORMAT`) whenever the prepared bytes change.
 
 ## Hardware rendering
 

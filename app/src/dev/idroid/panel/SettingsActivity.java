@@ -140,6 +140,12 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
+        if (Kernel.hasFirmware(this)) {
+            g = group(null);
+            row(g, getString(R.string.settings_reprepare),
+                    getString(R.string.settings_reprepare_detail, CacheFormat.readFormat(this), CacheFormat.CURRENT_FORMAT),
+                    v -> DownloadService.startRecache(this));
+        }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());

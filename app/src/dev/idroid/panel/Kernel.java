@@ -35,11 +35,17 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
+    /** Is iOS running, from this app process's boot or an earlier one's? */
+    static boolean running() {
+        return (process != null && process.isAlive()) || panelAnswers();
+    }
+
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         if (panelAnswers()) return State.RUNNING;
+        if (liveYoungIkernel()) return State.RUNNING;  // a boot this app did not start, still starting up
         killAll();  // what is left of a boot that no longer serves the panel
         File home = home(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
@@ -96,6 +102,87 @@ final class Kernel {
             s.connect(new InetSocketAddress("127.0.0.1", PanelLink.PORT), 300);
             return true;
         } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * How young a boot still counts as starting up, for adopting it (below): a healthy
+     * boot answers the panel well within this (the first boot takes minutes to the Home
+     * Screen), and a boot older than this whose panel still does not answer is wedged.
+     */
+    private static final long BOOT_ADOPT_MS = 10 * 60 * 1000;
+
+    /**
+     * A boot still starting up, left by an app process that is gone: a live ikernel
+     * process younger than BOOT_ADOPT_MS. The panel does not answer until the guest's
+     * display stack is up, so without this a fresh app process in that window would
+     * killAll() a healthy boot — the app's process dying does not kill its children.
+     * A dead boot leaves no ikernel process (ikernel ends with launchd), so this does
+     * not mistake a boot that died for one in progress; and a boot older than the
+     * bound, whose panel still does not answer, is killed and rebooted as before.
+     */
+    private static boolean liveYoungIkernel() {
+        double uptime = uptime();
+        if (uptime < 0) return false;
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return false;
+        int self = android.os.Process.myPid();
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            try {
+                String exe = Os.readlink("/proc/" + pid + "/exe");
+                if (exe.endsWith("/libikernel.so") && isYoung(pid, uptime)) return true;
+            } catch (ErrnoException | RuntimeException x) {
+                // not ours, or gone
+            }
+        }
+        return false;
+    }
+
+    /** The seconds since the device booted, or -1 where /proc/uptime cannot be read. */
+    private static double uptime() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/uptime"))) {
+            String line = r.readLine();
+            if (line == null) return -1;
+            return Double.parseDouble(line.split(" ")[0]);
+        } catch (IOException | RuntimeException e) {
+            return -1;
+        }
+    }
+
+    private static boolean isYoung(int pid, double uptime) {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/" + pid + "/stat"))) {
+            String line = r.readLine();
+            return line != null && isYoung(line, uptime);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Is this process younger than BOOT_ADOPT_MS? Its start time is /proc/PID/stat's 22nd
+     * field, in clock ticks since the boot (USER_HZ is 100 on Android's arm64 kernels).
+     * Pure, for the host test: the stat line and the uptime in seconds. The comm field
+     * (in parentheses, and it may hold spaces and parentheses itself) is skipped by
+     * taking the last closing paren.
+     */
+    static boolean isYoung(String stat, double uptimeSecs) {
+        int close = stat.lastIndexOf(')');
+        if (close < 0) return false;
+        String[] f = stat.substring(close + 1).trim().split("\\s+");
+        // f[0] is field 3 (state); the start time is field 22.
+        if (f.length < 20) return false;
+        try {
+            double started = Long.parseLong(f[19]) / 100.0;
+            return (uptimeSecs - started) * 1000 < BOOT_ADOPT_MS;
+        } catch (RuntimeException e) {
             return false;
         }
     }

@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Host tests for the panel's tiles and shared memory (no Android, no device):
-# compiles the panel link's classes against android.jar and runs the two tests.
-# Exits 0 only when every check in both tests passes.
+# compiles the panel link's classes against android.jar and runs the tests.
+# Exits 0 only when every check in every test passes.
+# Not here: FirmwareDownload/FirmwareRecache/DownloadService (they need Setup and the
+# generated R, which this compile has not); they are covered by compiling the whole app
+# (scripts/build-apk.sh's javac step, with aapt2's R).
 set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
@@ -20,9 +23,13 @@ javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" \
   app/src/dev/idroid/panel/BootAnimation.java \
   app/src/dev/idroid/panel/HomeReady.java \
   app/src/dev/idroid/panel/GuestFiles.java \
-  tests/host/PanelLinkTest.java tests/host/PanelShmTest.java
+  app/src/dev/idroid/panel/CacheFormat.java \
+  tests/host/PanelLinkTest.java tests/host/PanelShmTest.java tests/host/KernelTest.java
 # The JVM's IPv6 dual-stack loopback is broken in this sandbox (a client
 # "connects" over IPv4-mapped IPv6 and the server never accepts); force IPv4,
-# the same family the panel link uses on the device (127.0.0.1).
-java -Djava.net.preferIPv4Stack=true -cp "$O/classes" dev.idroid.panel.PanelLinkTest
-java -Djava.net.preferIPv4Stack=true -cp "$O/classes" dev.idroid.panel.PanelShmTest
+# the same family the panel link uses on the device (127.0.0.1). android.jar is
+# on the run's classpath so the classes under test load (their Android calls are
+# stubs that throw, and the tests never call them).
+java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.PanelLinkTest
+java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.PanelShmTest
+java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.KernelTest

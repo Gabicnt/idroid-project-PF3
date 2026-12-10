@@ -5,6 +5,10 @@
     <string name="status_first_boot_detail">This takes about a minute. Later starts are faster.</string>
     <string name="status_failed">iOS did not start</string>
     <string name="status_failed_detail">Its log is files/ikernel.log</string>
+    <string name="status_reprepare">Preparing the shared cache again</string>
+    <string name="status_reprepare_detail">An update changed how the cache is prepared. Your apps and data are kept.</string>
+    <string name="status_reprepare_failed">The shared cache could not be prepared again</string>
+    <string name="status_reprepare_failed_detail">Its log is files/fwprep.log</string>
 
     <!-- The first-run guide (SetupActivity). -->
     <string name="setup_step">Step %1$d of %2$d</string>
@@ -106,7 +110,16 @@
     <string name="install_keep_open">Estimating the time left…</string>
     <string name="time_left">about %1$s left</string>
     <string name="notification_title_install">Preparing the iOS firmware</string>
+    <string name="notification_title_reprepare">Preparing the shared cache again</string>
     <string name="firmware_delete">Delete the download</string>
+
+    <!-- Preparing the installed shared cache again (FirmwareRecache). -->
+    <string name="reprepare_download">Getting the shared cache</string>
+    <string name="reprepare_running">iOS is running — the cache is prepared again at the next start</string>
+    <string name="reprepare_no_network">No connection — connect to a network to prepare the cache again.</string>
+    <string name="reprepare_metered">This is a metered connection (mobile data?). Connect to Wi-Fi to prepare the cache again.</string>
+    <string name="reprepare_paused">Paused — it runs again when the app is opened</string>
+    <string name="reprepare_download_failed">The shared cache\'s source could not be downloaded: %1$s</string>
 
     <string name="first_boot_title">The first start</string>
     <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
@@ -142,6 +155,8 @@
     <string name="settings_feedback_detail">On GitHub, with this device\'s details filled in</string>
     <string name="settings_logs">Share logs</string>
     <string name="settings_logs_detail">iOS\'s, the GPU\'s and the setup\'s logs, in a ZIP file</string>
+    <string name="settings_reprepare">Prepare the shared cache again</string>
+    <string name="settings_reprepare_detail">Cache format %1$d; this build wants %2$d</string>
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_about">About</string>
