@@ -231,17 +231,20 @@ void test_branch_auth_jit() {
 }
 
 // The fjcvtzs stub, exactly as tools/fwprep/fjcv_stub.go emits it for
-// fjcvtzs w18, d19 (scratches x16, x17, x15); word 35 is recomputed for the
+// fjcvtzs w18, d19 (scratches x16, x17, x15, x14); word 47 is recomputed for the
 // real addresses. Layout: site at word 0 (`b stub`), return code at word 1,
 // stub at word 64.
-const uint32_t kStubGolden[38] = {
-    0xA9BF47F0, 0xF81F0FEF, 0xD53B4210, 0xF81F0FF0, 0x9E660270, 0xD374FA11,
-    0xF11FFE3F, 0x540003A0, 0xB4000391, 0xD10FFE31, 0xF100023F, 0x5400032B,
-    0xF101523F, 0x540002EA, 0xD340CE0F, 0xEA10021F, 0x9A9F57F0, 0xB24C01EF,
-    0xF100D23F, 0x540000AC, 0xCB1103F1, 0x9100D231, 0x9AD125EF, 0x14000003,
-    0xD100D231, 0x9AD121EF, 0xB4000090, 0x2A0F03F2, 0x4B1203F2, 0x14000002,
-    0x2A0F03F2, 0xF84107F0, 0xD51B4210, 0xF84107EF, 0xA8C147F0, 0x17FFFBDE,
-    0x52800012, 0x17FFFFFA,
+const uint32_t kStubGolden[56] = {
+    0xA9BF47F0, 0xA9BF3BEF, 0x9E660270, 0xD374FA11, 0xF11FFE3F, 0x54000560,
+    0xB4000551, 0xD10FFE31, 0xF100023F, 0x540004EB, 0xF101523F, 0x540004AA,
+    0xD340CE0F, 0xEA10021F, 0x9A9F57F0, 0xB24C01EF, 0xF100D23F, 0x5400022C,
+    0xF100823F, 0x5400042A, 0xCB1103F1, 0x9100D231, 0xD280002E, 0x9AD121CE,
+    0xD10005CE, 0xEA0E01FF, 0x9A9F17EE, 0x9AD125EF, 0xF100563F, 0x54000121,
+    0xF24079FF, 0x9A9F01CE, 0x8A1001CE, 0x14000005, 0xD280000E, 0xD100D231,
+    0x9AD121EF, 0x14000001, 0xB4000090, 0x2A0F03F2, 0x4B1203F2, 0x14000002,
+    0x2A0F03F2, 0xD36285CE, 0xD51B420E, 0xA8C13BEF, 0xA8C147F0, 0x17FFFBD2,
+    0xF100021F, 0x9A9F17EE, 0x52800012, 0x17FFFFF8, 0xD280000E, 0xCB1103F1,
+    0x9100D231, 0x17FFFFE4,
 };
 
 struct StubArgs {
@@ -250,16 +253,17 @@ struct StubArgs {
   uint64_t nzcv_before, nzcv_after;
   uint64_t x16_after, x17_after, x15_after;
   uint64_t s16, s17, s15;
+  uint64_t x14_after, s14;
 };
 
 void test_fjcv_stub_jit() {
   fprintf(stderr, "-- test_fjcv_stub_jit (emulated=%ld)\n", g_emulated);
   uint64_t base = reinterpret_cast<uint64_t>(g_code);
   uint64_t site = base, stub = base + 64 * 4, ret = base + 4;
-  uint32_t stub_words[38];
+  uint32_t stub_words[56];
   memcpy(stub_words, kStubGolden, sizeof stub_words);
-  stub_words[35] = branch(stub + 35 * 4, ret);
-  emit(stub_words, 38, 64);
+  stub_words[47] = branch(stub + 47 * 4, ret);
+  emit(stub_words, 56, 64);
   // Site: `b stub`; return path: store w18, save NZCV and the scratches.
   uint32_t code[] = {
       branch(site, stub),  // 0: b stub
@@ -269,23 +273,25 @@ void test_fjcv_stub_jit() {
       0xF9001010,          // 4: str x16, [x0, #32]
       0xF9001411,          // 5: str x17, [x0, #40]
       0xF900180F,          // 6: str x15, [x0, #48]
-      0xD65F03C0,          // 7: ret
+      0xF900280E,          // 7: str x14, [x0, #80]  (x14_after)
+      0xD65F03C0,          // 8: ret
   };
-  emit(code, sizeof code / sizeof code[0], 0);  // words 0..7
+  emit(code, sizeof code / sizeof code[0], 0);  // words 0..8
   // The entry (words 8..): load d19, the sentinels, set a known NZCV, then
   // branch to the site at word 0. The JIT function starts at word 8.
   //  12: cmp x0, #0 sets NZCV to N=0 Z=0 C=1 V=0 (x0 is a valid pointer).
   uint32_t entry_words[] = {
-      0xFD400013,  // 8:  ldr d19, [x0]
-      0xF9401C10,  // 9:  ldr x16, [x0, #56]
-      0xF9402011,  // 10: ldr x17, [x0, #64]
-      0xF940240F,  // 11: ldr x15, [x0, #72]
-      0xF100001F,  // 12: cmp x0, #0
-      0xD53B4205,  // 13: mrs x5, nzcv
-      0xF9000805,  // 14: str x5, [x0, #16] (nzcv_before)
-      branch(base + 15 * 4, site),  // 15: b site
+      0xFD400013,  // 9:  ldr d19, [x0]
+      0xF9401C10,  // 10: ldr x16, [x0, #56]
+      0xF9402011,  // 11: ldr x17, [x0, #64]
+      0xF940240F,  // 12: ldr x15, [x0, #72]
+      0xF9402C0E,  // 13: ldr x14, [x0, #88]
+      0xF100001F,  // 14: cmp x0, #0
+      0xD53B4205,  // 15: mrs x5, nzcv
+      0xF9000805,  // 16: str x5, [x0, #16] (nzcv_before)
+      branch(base + 17 * 4, site),  // 17: b site
   };
-  emit(entry_words, sizeof entry_words / 4, 8);
+  emit(entry_words, sizeof entry_words / 4, 9);
 
   auto run = [&](double x) {
     StubArgs a{};
@@ -293,23 +299,37 @@ void test_fjcv_stub_jit() {
     a.s16 = 0x1111111111111111ULL;
     a.s17 = 0x2222222222222222ULL;
     a.s15 = 0x3333333333333333ULL;
-    reinterpret_cast<JitFn>(g_code + 8 * 4)(&a);
+    a.s14 = 0x4444444444444444ULL;
+    reinterpret_cast<JitFn>(g_code + 9 * 4)(&a);
     return a;
   };
-  StubArgs a = run(1.5);
-  ok(a.out == 1, "jit fjcvtzs stub: 1.5 -> 1");
-  ok(a.nzcv_before == a.nzcv_after, "jit fjcvtzs stub: NZCV preserved");
+  // NZCV: the entry sets it to 0x20000000 (cmp x0, #0: C=1); the stub must
+  // deliver 0::z::00 like the hardware (Z iff the conversion is exact).
+  auto check = [&](double x, int32_t want_out, uint64_t want_nzcv, const char* what) {
+    StubArgs a = run(x);
+    char buf[160];
+    snprintf(buf, sizeof buf, "jit fjcvtzs stub: %s -> %d", what, want_out);
+    ok(a.out == want_out, buf);
+    snprintf(buf, sizeof buf, "jit fjcvtzs stub: %s NZCV == %#llx", what,
+             (unsigned long long)want_nzcv);
+    ok(a.nzcv_after == want_nzcv, buf);
+    return a;
+  };
+  StubArgs a = check(1.5, 1, 0, "1.5");
   ok(a.x16_after == 0x1111111111111111ULL && a.x17_after == 0x2222222222222222ULL &&
-         a.x15_after == 0x3333333333333333ULL,
+         a.x15_after == 0x3333333333333333ULL && a.x14_after == 0x4444444444444444ULL,
      "jit fjcvtzs stub: scratch registers preserved");
-  a = run(NAN);
-  ok(a.out == 0, "jit fjcvtzs stub: NaN -> 0");
-  a = run(4294967297.0);
-  ok(a.out == 1, "jit fjcvtzs stub: 2^32+1 -> 1");
-  a = run(-2147483649.0);
-  ok(a.out == 2147483647, "jit fjcvtzs stub: -2^31-1 -> 2^31-1");
-  a = run(-0.0);
-  ok(a.out == 0, "jit fjcvtzs stub: -0.0 -> 0");
+  check(2.0, 2, 0x40000000, "2.0");
+  check(0.0, 0, 0x40000000, "+0.0");
+  check(-0.0, 0, 0, "-0.0");
+  check(NAN, 0, 0, "NaN");
+  check(INFINITY, 0, 0, "+Inf");
+  check(2147483647.0, 2147483647, 0x40000000, "2^31-1");
+  check(-2147483648.0, -2147483648, 0x40000000, "-2^31");
+  check(2147483648.0, -2147483648, 0, "2^31");
+  check(4294967297.0, 1, 0, "2^32+1");
+  check(-2147483649.0, 2147483647, 0, "-2^31-1");
+  check(9007199254740992.0, 0, 0, "2^53");
 }
 
 }  // namespace

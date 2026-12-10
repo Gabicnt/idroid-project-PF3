@@ -36,6 +36,18 @@ uint32_t isa_fjcvtzs_bits(uint64_t bits) {
   return static_cast<uint32_t>(low);
 }
 
+bool isa_fjcvtzs_exact(uint64_t bits) {
+  uint64_t exp = (bits >> 52) & 0x7FF;
+  if (exp == 0x7FF) return false;  // NaN/Inf: inexact, value 0
+  if (exp == 0) return bits == 0;  // +0.0 exact; -0.0 and subnormals not
+  int64_t e = static_cast<int64_t>(exp) - 1023;
+  if (e < 0 || e >= 32) return false;  // |x| < 1 (x != 0), or |x| >= 2^32
+  if (e == 31) return bits == 0xC1E0000000000000ULL;  // only -2^31 is exact
+  // 0 <= e <= 30: exact iff the low (52-e) bits of the significand are zero.
+  uint64_t m = (bits & 0xFFFFFFFFFFFFFULL) | (1ULL << 52);
+  return (m & ((1ULL << (52 - e)) - 1)) == 0;
+}
+
 bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
   // PAC/AUT/XPAC, data-processing 1 source (sub-op in bits 14:10; the mask
   // leaves bit 14 free so XPACI/XPACD match too). With the keys off the
@@ -126,10 +138,14 @@ bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
   }
   // FJCVTZS: bit-exact JS ToInt32 (see isa_fjcvtzs_bits). A write to W31
   // (WZR) is discarded; any other Wd write zero-extends, as a W write does.
+  // The hardware also sets PSTATE.NZCV to 0::z::00 (Z iff exact); the stub
+  // in tools/fwprep/fjcv_stub.go does the same, so the two paths agree.
   if ((insn & 0xFFFFFC00) == 0x1E7E0000) {
     unsigned rd = insn & 0x1F, rn = (insn >> 5) & 0x1F;
-    uint32_t value = isa_fjcvtzs_bits(r->d[rn]);
+    uint64_t dbits = r->d[rn];
+    uint32_t value = isa_fjcvtzs_bits(dbits);
     if (rd != 31) r->x[rd] = value;
+    r->nzcv = isa_fjcvtzs_exact(dbits) ? 0x40000000 : 0;
     r->pc += 4;
     return true;
   }

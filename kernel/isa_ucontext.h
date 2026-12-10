@@ -9,8 +9,9 @@
 // (fpsr/fpcr are 32-bit, not 64-bit: vregs start at 16, and the context size
 // is 528, which is how the offset was verified — d0..d3 read back at
 // +16/+32/+48/+64 from a faulting fjcvtzs under qemu.) The emulator only
-// reads d-registers, so the write-back covers x/sp/pc only. Both glibc and
-// Bionic expose the same UAPI sigcontext layout, so this header serves both.
+// reads d-registers, so the write-back covers x/sp/pc and the NZCV field of
+// pstate (bits 31:28, written only by fjcvtzs). Both glibc and Bionic expose
+// the same UAPI sigcontext layout, so this header serves both.
 
 #ifndef IDROID_ISA_UCONTEXT_H
 #define IDROID_ISA_UCONTEXT_H
@@ -29,6 +30,7 @@ inline void isa_regs_from_ucontext(const ucontext_t* uc, IsaRegs* regs) {
   for (int i = 0; i < 31; ++i) regs->x[i] = m.regs[i];
   regs->sp = m.sp;
   regs->pc = m.pc;
+  regs->nzcv = static_cast<uint32_t>(m.pstate & 0xF0000000ULL);
   for (int i = 0; i < 32; ++i) regs->d[i] = 0;
   // Walk the context list in __reserved: (magic u32, size u32, payload...).
   const uint8_t* p = m.__reserved;
@@ -51,6 +53,9 @@ inline void isa_regs_to_ucontext(const IsaRegs* regs, ucontext_t* uc) {
   for (int i = 0; i < 31; ++i) m.regs[i] = regs->x[i];
   m.sp = regs->sp;
   m.pc = regs->pc;
+  // NZCV is the only PSTATE field an emulated instruction writes (fjcvtzs);
+  // the other bits are preserved exactly.
+  m.pstate = (m.pstate & ~0xF0000000ULL) | (regs->nzcv & 0xF0000000U);
 }
 
 }  // namespace idroid
