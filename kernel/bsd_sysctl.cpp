@@ -9,6 +9,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "guestmem.h"
 #include "log.h"
 #include "trap.h"
 
@@ -256,7 +257,7 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   }
   if (!oldlenp) return Sys::ok();
   uint64_t cap;
-  memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+  if (!guestmem::copyin(&cap, oldlenp, 8)) return Sys::fail(d::EFAULT_);
   // XNU's sysctl_io_number: a 64-bit number read into an int when it fits in one
   // (getpagesize reads hw.pagesize that way).
   if (v.type == T::kI64 && oldp && cap == 4 && v.i == static_cast<int64_t>(i32v)) {
@@ -266,14 +267,15 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   if (oldp) {
     if (cap < len && v.type != T::kStr) return Sys::fail(d::ENOMEM_);
     size_t n = cap < len ? cap : len;
-    memcpy(reinterpret_cast<void*>(oldp), src, n);
+    if (!guestmem::copyout(oldp, src, n)) return Sys::fail(d::EFAULT_);
     if (cap < len) {
-      memcpy(reinterpret_cast<void*>(oldlenp), &n, 8);
+      uint64_t nn = n;
+      if (!guestmem::copyout(oldlenp, nn)) return Sys::fail(d::EFAULT_);
       return Sys::fail(d::ENOMEM_);
     }
   }
   uint64_t l = len;
-  memcpy(reinterpret_cast<void*>(oldlenp), &l, 8);
+  if (!guestmem::copyout(oldlenp, l)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -293,13 +295,13 @@ Dyn* dyn_find(const char* n, size_t len) {
 Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return Sys::ok();
   uint64_t cap;
-  memcpy(&cap, reinterpret_cast<void*>(oldlenp), 8);
+  if (!guestmem::copyin(&cap, oldlenp, 8)) return Sys::fail(d::EFAULT_);
   if (oldp) {
     if (cap < dv.len) return Sys::fail(d::ENOMEM_);
-    memcpy(reinterpret_cast<void*>(oldp), dv.val, dv.len);
+    if (!guestmem::copyout(oldp, dv.val, dv.len)) return Sys::fail(d::EFAULT_);
   }
   uint64_t l = dv.len;
-  memcpy(reinterpret_cast<void*>(oldlenp), &l, 8);
+  if (!guestmem::copyout(oldlenp, l)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
 }
 
@@ -308,50 +310,68 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
-  const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  // The MIB name: at most three ints are ever read (name2oid needs two,
+  // kern.proc three), so only those are copied in.
+  int name_buf[4] = {};
+  unsigned nn = n < 3 ? n : 3;
+  if (nn && !guestmem::copyin(name_buf, a[0], nn * 4)) return Sys::fail(d::EFAULT_);
+  const int* name = name_buf;
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
-    // sysctl.name2oid: newp = name, oldp = int[]
-    const char* nm = reinterpret_cast<const char*>(a[4]);
+    // sysctl.name2oid: newp = name, oldp = int[]. The name is length-based
+    // (a[5] bytes), not necessarily NUL-terminated, so it is copied in by
+    // length, not by copyinstr.
     size_t nl = a[5];
-    while (nl && nm[nl - 1] == 0) --nl;
-    const Entry* e = by_name(nm, nl);
-    ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
-    if (!e && nl < sizeof g_dyn[0].name) {
+    char nm_buf[512] = {};
+    if (nl > 0) {
+      if (!a[4]) return Sys::fail(d::EFAULT_);
+      size_t clen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+      if (!guestmem::copyin(nm_buf, a[4], clen)) return Sys::fail(d::EFAULT_);
+    }
+    // The length used for matching: the guest's length, but only the copied
+    // prefix is visible. A name longer than the buffer cannot match any
+    // entry (all are shorter) and cannot enter the dyn table (< 96 bytes),
+    // so it resolves to ENOENT.
+    size_t mlen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+    while (mlen && nm_buf[mlen - 1] == 0) --mlen;
+    const Entry* e = (nl <= sizeof nm_buf) ? by_name(nm_buf, mlen) : nullptr;
+    const char* nm = nm_buf;
+    ILOG(kTrap, "  name2oid %.*s", static_cast<int>(mlen), nm);
+    if (!e && mlen < sizeof g_dyn[0].name) {
       // Unknown: an OID that reads ENOENT until the guest writes a value.
-      Dyn* dv = dyn_find(nm, nl);
+      Dyn* dv = dyn_find(nm, mlen);
       if (!dv && g_ndyn < 64) {
         dv = &g_dyn[g_ndyn++];
-        memcpy(dv->name, nm, nl);
-        dv->name[nl] = 0;
+        memcpy(dv->name, nm, mlen);
+        dv->name[mlen] = 0;
       }
       if (dv) {
         int oid = kDynBase + static_cast<int>(dv - g_dyn);
-        memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
+        if (!guestmem::copyout(a[2], oid)) return Sys::fail(d::EFAULT_);
         uint64_t l = 4;
-        memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
-        ILOG(kMissing, "sysctl name2oid %.*s (unknown: settable)", static_cast<int>(nl), nm);
+        if (!guestmem::copyout(a[3], l)) return Sys::fail(d::EFAULT_);
+        ILOG(kMissing, "sysctl name2oid %.*s (unknown: settable)", static_cast<int>(mlen), nm);
         return Sys::ok();
       }
     }
     if (!e) {
-      ILOG(kMissing, "sysctl name2oid %.*s", static_cast<int>(nl), nm);
+      ILOG(kMissing, "sysctl name2oid %.*s", static_cast<int>(mlen), nm);
       return Sys::fail(d::ENOENT_);
     }
     int oid[2];
     unsigned on = e->oid[0] ? 2 : 1;
     if (e->oid[0]) { oid[0] = e->oid[0]; oid[1] = e->oid[1]; }
     else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
-    memcpy(reinterpret_cast<void*>(a[2]), oid, on * 4);
+    if (!guestmem::copyout(a[2], oid, on * 4)) return Sys::fail(d::EFAULT_);
     uint64_t l = on * 4;
-    memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
+    if (!guestmem::copyout(a[3], l)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
       dv.len = static_cast<uint32_t>(a[5] < sizeof dv.val ? a[5] : sizeof dv.val);
-      memcpy(dv.val, reinterpret_cast<void*>(a[4]), dv.len);
+      if (dv.len && !guestmem::copyin(dv.val, a[4], dv.len)) return Sys::fail(d::EFAULT_);
       dv.set = true;
       return Sys::ok();
     }
@@ -362,7 +382,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!e) {
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
-      if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
+      if (a[3]) {
+        uint64_t z = 0;
+        if (!guestmem::copyout(a[3], z)) return Sys::fail(d::EFAULT_);
+      }
       return Sys::ok();
     }
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
@@ -375,10 +398,19 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
-  const char* nm = reinterpret_cast<const char*>(a[0]);
-  const Entry* e = by_name(nm, a[1]);
+  // The name is length-based (a[1] bytes), not necessarily NUL-terminated.
+  size_t nl = a[1];
+  char nm_buf[512] = {};
+  if (nl > 0) {
+    if (!a[0]) return Sys::fail(d::EFAULT_);
+    size_t clen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+    if (!guestmem::copyin(nm_buf, a[0], clen)) return Sys::fail(d::EFAULT_);
+  }
+  const char* nm = nm_buf;
+  size_t mlen = nl < sizeof nm_buf ? nl : sizeof nm_buf;
+  const Entry* e = (nl <= sizeof nm_buf) ? by_name(nm, mlen) : nullptr;
   if (!e) {
-    Dyn* dv = dyn_find(nm, a[1]);
+    Dyn* dv = dyn_find(nm, mlen);
     if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it
       if (!dv && g_ndyn < 64) {
         dv = &g_dyn[g_ndyn++];
@@ -387,14 +419,14 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
       }
       if (dv) {
         dv->len = static_cast<uint32_t>(a[5] < sizeof dv->val ? a[5] : sizeof dv->val);
-        memcpy(dv->val, reinterpret_cast<void*>(a[4]), dv->len);
+        if (dv->len && !guestmem::copyin(dv->val, a[4], dv->len)) return Sys::fail(d::EFAULT_);
         dv->set = true;
       }
-      ILOG(kMissing, "sysctlbyname %.*s set (kept)", static_cast<int>(a[1]), nm);
+      ILOG(kMissing, "sysctlbyname %.*s set (kept)", static_cast<int>(mlen), nm);
       return Sys::ok();
     }
     if (dv && dv->set) return dyn_read(*dv, a[2], a[3]);
-    ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
+    ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(mlen), nm);
     return Sys::fail(d::ENOENT_);
   }
   if (a[4]) return Sys::ok();
