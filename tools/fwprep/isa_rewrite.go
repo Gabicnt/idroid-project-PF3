@@ -18,19 +18,28 @@ package main
 // x0's low bits and only changes the top bits, proving the pointer is Xd —
 // MOV would have copied the modifier over the pointer. Otto's harness
 // (tests/host/isa_rewrite_test.cpp) already expects NOP here.)
-// PACGA is different: it is always enabled (J1.2.372, D8.10.3) and keyed, so
-// there is no identity form; the rewrite to EOR is a deliberate
-// approximation — deterministic and consistent within a process, used as a
-// mix/hash and never verified — and the SIGILL emulator (kernel/isa_emulate.*)
-// must produce the same values as this file. LDAPR rewrites to the stronger
-// LDAR only on hosts without RCpc (isaRewriteOptions.hostLRCPC leaves it
-// native); LDAPUR/STLUR rewrite to LDAR/STLR, which is always safe.
+// PACGA is different: it is always enabled (J1.2.372, D8.10.3) and keyed,
+// so there is no identity form. The exact hardware form (ARM ARM C6.2.305)
+// puts the PAC of the low 32 bits in bits 63:32 and zeroes bits 31:0 —
+// `eor wd, wn, wm; lsl xd, xd, #32` — two instructions, which do not fit a
+// one-word rewrite. PACGA is therefore counted (isaPACGA) and left in
+// place, like fjcvtzs: the SIGILL emulator (kernel/isa_emulate.*) computes
+// the exact value, and the patch-on-first-trap stub emits the two
+// instructions. (An earlier version rewrote PACGA to a 64-bit EOR; that
+// was an approximation that let the low 32 bits of the modifier leak into
+// the result. Verified against qemu -cpu max: the low 32 bits of a real
+// PACGA result are zero, and `pacga x0, x1, sp` reads SP — Rm=31 is SP,
+// Rn=31 is XZR; the assembler rejects `sp` as Rn.) LDAPR rewrites to the
+// stronger LDAR only on hosts without RCpc (isaRewriteOptions.hostLRCPC
+// leaves it native); LDAPUR/STLUR rewrite to LDAR/STLR, which is always
+// safe.
 //
-// The rewrite is idempotent: no rewritten word matches any pattern again, so
-// running it over a prepared cache changes nothing. Two classes are counted
-// but left unchanged here: fjcvtzs (needs a multi-instruction stub, Passo 3)
-// and ldraa/ldrab whose offset fits neither LDR nor LDUR (the SIGILL fallback
-// covers them until a stub exists).
+// The rewrite is idempotent: no rewritten word matches any pattern again,
+// so running it over a prepared cache changes nothing. Three classes are
+// counted but left unchanged here: fjcvtzs (needs a multi-instruction
+// stub, Passo 3), ldraa/ldrab whose offset fits neither LDR nor LDUR (the
+// SIGILL fallback covers them until a stub exists), and pacga (exact form
+// needs two instructions; SIGILL + patch-on-first-trap cover it).
 //
 // LDAPR is gated on the target host: the Kryo 585 has RCpc (p0probe measures
 // `ldapr` passing on the POCO F3), so on that host LDAPR executes natively
@@ -58,18 +67,19 @@ const (
 	isaFJCvTZS            // fjcvtzs: counted, left for the Passo 3 stubs
 	isaLDRAAStub          // ldraa/ldrab offset fits no 1:1 form: left for SIGILL
 	isaLDAPRKept          // ldapr: left untouched, the target host has RCpc
+	isaPACGA              // pacga: exact form needs 2 instructions: left for SIGILL
 )
 
 type isaCounts struct {
-	pac, pacga, brAuth, ldraa, ldapr, ldapur, stlur int
-	fjcvtzs, ldraaStub                              int
+	pac, brAuth, ldraa, ldapr, ldapur, stlur int
+	fjcvtzs, ldraaStub, pacga               int
 	// ldaprKept: LDAPR words left untouched because the target host has
 	// RCpc (isaRewriteOptions.hostLRCPC). Not a rewrite, just observed.
 	ldaprKept int
 }
 
 func (c isaCounts) totalRewritten() int {
-	return c.pac + c.pacga + c.brAuth + c.ldraa + c.ldapr + c.ldapur + c.stlur
+	return c.pac + c.brAuth + c.ldraa + c.ldapr + c.ldapur + c.stlur
 }
 
 // rewriteISAWord rewrites one word, returning the replacement and its class.
@@ -86,10 +96,11 @@ func rewriteISAWord(w uint32, opts isaRewriteOptions) (uint32, isaClass) {
 		}
 		return w, isaNone // sub-op 18-31 is unallocated: leave it alone
 	}
-	// PACGA -> EOR (deliberate approximation, see the file comment).
+	// PACGA: exact form needs two instructions (`eor wd, wn, wm; lsl xd,
+	// xd, #32`), so it cannot be rewritten 1:1. Count it and leave it in
+	// place for the SIGILL fallback / patch-on-first-trap stub.
 	if w&0xFFE0FC00 == 0x9AC03000 {
-		rd, rn, rm := w&0x1F, (w>>5)&0x1F, (w>>16)&0x1F
-		return 0xCA000000 | (rm << 16) | (rn << 5) | rd, isaRewritten
+		return w, isaPACGA
 	}
 	// BRAA/BLRAA/RETAA (+B, +Z) -> BR/BLR/RET. opc is bits 22:21.
 	if w&0xFE9FF800 == 0xD61F0800 {
@@ -202,6 +213,8 @@ func rewriteISA(b []byte, opts isaRewriteOptions) isaCounts {
 				counts.fjcvtzs++
 			case isaLDRAAStub:
 				counts.ldraaStub++
+			case isaPACGA:
+				counts.pacga++
 			case isaLDAPRKept:
 				counts.ldaprKept++
 			case isaRewritten:
@@ -209,8 +222,6 @@ func rewriteISA(b []byte, opts isaRewriteOptions) isaCounts {
 				switch {
 				case w&0xFFFF8000 == 0xDAC10000:
 					counts.pac++
-				case w&0xFFE0FC00 == 0x9AC03000:
-					counts.pacga++
 				case w&0xFE9FF800 == 0xD61F0800:
 					counts.brAuth++
 				case w&0xFF200400 == 0xF8200400:

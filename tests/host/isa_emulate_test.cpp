@@ -99,18 +99,34 @@ void check_pac() {
 }
 
 void check_pacga() {
+  // Exact hardware form: `eor wd, wn, wm; lsl xd, xd, #32` — the PAC of
+  // the low 32 bits lands in bits 63:32, low 32 bits zeroed (verified on
+  // qemu -cpu max: a real PACGA result has zero low 32 bits).
   IsaRegs r = fresh();
   r.x[1] = 0x1111111111111111ULL;
   r.x[2] = 0x2222222222222222ULL;
-  ok(idroid::isa_emulate_sigill(0x9AC23020, &r, &kMem) && r.x[0] == 0x3333333333333333ULL &&
+  ok(idroid::isa_emulate_sigill(0x9AC23020, &r, &kMem) && r.x[0] == 0x3333333300000000ULL &&
          r.pc == 0x1004,
-     "pacga x0, x1, x2 -> eor (same as static rewrite)");
+     "pacga x0, x1, x2 -> (low32 eor) << 32, low half zeroed");
   r = fresh();
   r.x[8] = 0xFF00FF00FF00FF00ULL;
   r.x[9] = 0x0F0F0F0F0F0F0F0FULL;
-  ok(idroid::isa_emulate_sigill(0x9AC93107, &r, &kMem) && r.x[7] == 0xF00FF00FF00FF00FULL &&
+  ok(idroid::isa_emulate_sigill(0x9AC93107, &r, &kMem) && r.x[7] == 0xF00FF00F00000000ULL &&
          r.pc == 0x1004,
-     "pacga x7, x8, x9 -> eor");
+     "pacga x7, x8, x9 -> (low32 eor) << 32");
+  // Rm=31 reads SP (verified on qemu -cpu max: the result changes with
+  // SP). fresh() sets sp = 0x8000.
+  r = fresh();
+  r.x[1] = 0x1111111111111111ULL;
+  ok(idroid::isa_emulate_sigill(0x9ADF3020, &r, &kMem) && r.x[0] == 0x1111911100000000ULL &&
+         r.pc == 0x1004,
+     "pacga x0, x1, sp -> modifier is SP, not XZR");
+  // Rn=31 reads XZR (the assembler rejects `sp` as Rn); Rd=31 discards.
+  r = fresh();
+  r.x[2] = 0x2222222222222222ULL;
+  ok(idroid::isa_emulate_sigill(0x9AC2303F, &r, &kMem) && r.x[0] == 0x100000000ULL &&
+         r.pc == 0x1004,
+     "pacga x31, x1, x2 -> write to XZR discarded");
 }
 
 void check_branch_auth() {

@@ -16,7 +16,8 @@ namespace {
 uint64_t reg_sp(const IsaRegs* r, unsigned n) { return n == 31 ? r->sp : r->x[n]; }
 
 // x[n], with n == 31 reading zero: the rule for a register used as a value
-// (a PACGA source, a store source). A data-processing source never reads SP.
+// (a PACGA Rn source, a store source). A data-processing source never reads
+// SP — except PACGA's Rm, which does (see the PACGA case below).
 uint64_t reg_zr(const IsaRegs* r, unsigned n) { return n == 31 ? 0 : r->x[n]; }
 
 }  // namespace
@@ -59,12 +60,22 @@ bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
     }
     return false;  // sub-op 18-31 is unallocated
   }
-  // PACGA -> EOR (the same deliberate approximation as the static rewrite:
-  // deterministic mix, never verified). Rd is bits 4:0, Rn 9:5, Rm 20:16;
-  // a 31 there is XZR (0), and a write to Rd 31 is discarded.
+  // PACGA, exact form (ARM ARM C6.2.305): `eor wd, wn, wm; lsl xd, xd,
+  // #32` — the PAC of the low 32 bits lands in bits 63:32 and the low 32
+  // bits are zeroed. Rd is bits 4:0, Rn 9:5, Rm 20:16. Rn=31 reads XZR
+  // (the assembler rejects `sp` as Rn); Rm=31 reads SP — verified on
+  // qemu -cpu max (result changes with SP; low 32 bits of a real PACGA
+  // result are zero). A write to Rd 31 is discarded. The keyed PAC value
+  // itself is not reproducible (keys off in the ikernel), so the
+  // deterministic low-32 EOR is the guest-visible value: a stable mix of
+  // the two 32-bit inputs, never verified against the hardware PAC.
   if ((insn & 0xFFE0FC00) == 0x9AC03000) {
     unsigned rd = insn & 0x1F, rn = (insn >> 5) & 0x1F, rm = (insn >> 16) & 0x1F;
-    if (rd != 31) r->x[rd] = reg_zr(r, rn) ^ reg_zr(r, rm);
+    if (rd != 31) {
+      uint32_t a = (uint32_t)reg_zr(r, rn);
+      uint32_t b = (uint32_t)reg_sp(r, rm);
+      r->x[rd] = (uint64_t)(a ^ b) << 32;
+    }
     r->pc += 4;
     return true;
   }

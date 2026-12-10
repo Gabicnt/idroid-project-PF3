@@ -26,7 +26,6 @@ var rewriteVectors = []struct {
 	{0xDAC147E0, 0xD503201F, isaRewritten, "xpacd x0"},
 	{0xDAC14000, 0xD503201F, isaRewritten, "xpac form, sub-op 16"},
 	{0xDAC13FE6, 0xD503201F, isaRewritten, "autdzb x6"},
-	{0x9AC23020, 0xCA020020, isaRewritten, "pacga x0,x1,x2"},
 	{0xD71F0801, 0xD61F0000, isaRewritten, "braa x0,x1"},
 	{0xD73F0801, 0xD63F0000, isaRewritten, "blraa x0,x1"},
 	{0xD65F0BFF, 0xD65F03C0, isaRewritten, "retaa"},
@@ -106,7 +105,7 @@ func TestRewriteISAWordUnchanged(t *testing.T) {
 	}
 }
 
-func TestRewriteISAWordStubAndFJCvTZS(t *testing.T) {
+func TestRewriteISAWordStubClasses(t *testing.T) {
 	// LDRAA offsets no 1:1 form fits: left for the SIGILL fallback.
 	stubs := []struct {
 		w    uint32
@@ -128,6 +127,24 @@ func TestRewriteISAWordStubAndFJCvTZS(t *testing.T) {
 	got, class := rewriteISAWord(0x1E7E0009, isaRewriteOptions{}) // fjcvtzs w0, d1
 	if got != 0x1E7E0009 || class != isaFJCvTZS {
 		t.Errorf("fjcvtzs: rewriteISAWord = %#08x, class %d; want unchanged, isaFJCvTZS", got, class)
+	}
+	// PACGA: exact form needs two instructions, so it is counted and left
+	// in place (SIGILL fallback + patch-on-first-trap stub), not rewritten
+	// to a 64-bit EOR.
+	pacgas := []struct {
+		w    uint32
+		name string
+	}{
+		{0x9AC23020, "pacga x0,x1,x2"},
+		{0x9ADF3020, "pacga x0,x1,sp"},
+		{0x9AC2303F, "pacga x31,x1,x2"},
+	}
+	for _, p := range pacgas {
+		got, class := rewriteISAWord(p.w, isaRewriteOptions{})
+		if got != p.w || class != isaPACGA {
+			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaPACGA",
+				p.name, p.w, got, class)
+		}
 	}
 }
 
@@ -171,7 +188,6 @@ func TestRewriteISAWordLRCPC(t *testing.T) {
 		{0x99400020, 0x88DFFC20, "ldapur w0,[x1]"},
 		{0xD9000020, 0xC89FFC20, "stlur x0,[x1]"},
 		{0xDAC10020, 0xD503201F, "pacia x0,x1"},
-		{0x9AC23020, 0xCA020020, "pacga x0,x1,x2"},
 	}
 	for _, v := range stillRewritten {
 		got, class := rewriteISAWord(v.in, opts)
@@ -259,15 +275,15 @@ func TestRewriteISABuffer(t *testing.T) {
 	}
 
 	counts := rewriteISA(b, isaRewriteOptions{})
-	want := isaCounts{pac: 1, pacga: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1}
+	want := isaCounts{pac: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1, pacga: 1}
 	if counts != want {
 		t.Errorf("rewriteISA counts = %+v; want %+v", counts, want)
 	}
-	if counts.totalRewritten() != 7 {
-		t.Errorf("totalRewritten = %d; want 7", counts.totalRewritten())
+	if counts.totalRewritten() != 6 {
+		t.Errorf("totalRewritten = %d; want 6", counts.totalRewritten())
 	}
 	wantWords := []uint32{
-		0xD503201F, 0xCA020020, 0xD61F0000, 0xF9400020, 0xC8DFFC20, 0xC8DFFC20, 0xC89FFC20,
+		0xD503201F, 0x9AC23020, 0xD61F0000, 0xF9400020, 0xC8DFFC20, 0xC8DFFC20, 0xC89FFC20,
 		0x1E7E0009, 0xF8700420, 0xD503201F,
 	}
 	for i, w := range wantWords {
@@ -282,7 +298,7 @@ func TestRewriteISABuffer(t *testing.T) {
 		}
 	}
 	// Second pass: idempotent over the whole buffer.
-	if counts2 := rewriteISA(b, isaRewriteOptions{}); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 {
+	if counts2 := rewriteISA(b, isaRewriteOptions{}); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 || counts2.pacga != 1 {
 		t.Errorf("second rewriteISA pass = %+v; want no rewrites, same counts", counts2)
 	}
 }

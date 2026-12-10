@@ -12,8 +12,10 @@
 // suite (tests/host/isa_emulate_test.cpp) can compile it on x86_64: the
 // only inputs are the instruction word, the registers, and two memory
 // callbacks the caller supplies. The semantics match isa_rewrite.go exactly:
-// PAC/AUT/XPAC are NOPs (keys off), PACGA is EOR, LDRAA/LDRAB load the plain
-// pointer, fjcvtzs is the bit-exact JS ToInt32 of tools/fwprep/fjcv_stub.go.
+// PAC/AUT/XPAC are NOPs (keys off), PACGA is the exact two-instruction
+// form `eor wd, wn, wm; lsl xd, xd, #32` (low 32 bits zeroed, Rm=31 reads
+// SP), LDRAA/LDRAB load the plain pointer, fjcvtzs is the bit-exact JS
+// ToInt32 of tools/fwprep/fjcv_stub.go.
 
 #ifndef IDROID_ISA_EMULATE_H
 #define IDROID_ISA_EMULATE_H
