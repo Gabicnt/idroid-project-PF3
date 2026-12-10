@@ -115,7 +115,7 @@ void check_one_to_one() {
 void check_stub(uint32_t insn, uint64_t site, uint64_t stub, const uint32_t* want,
                 int nwant, const char* name) {
   uint32_t got[64];
-  int n = idroid::isa_patch_emit_stub(insn, site, stub, got, 64);
+  int n = idroid::isa_patch_emit_stub(insn, site, stub, got, 64, false);
   char buf[128];
   snprintf(buf, sizeof buf, "emit_stub %s: %d words", name, nwant);
   bool match = n == nwant;
@@ -177,9 +177,9 @@ void check_emit_stubs() {
   }
   // Out of B range: no stub.
   uint32_t out[64];
-  ok(idroid::isa_patch_emit_stub(0x9AC23020, 0x1000, 0x1000 + (200 << 20), out, 64) == 0,
+  ok(idroid::isa_patch_emit_stub(0x9AC23020, 0x1000, 0x1000 + (200 << 20), out, 64, false) == 0,
      "emit_stub: stub out of B range -> 0");
-  ok(idroid::isa_patch_emit_stub(0xDAC10020, 0x10000, 0x10100, out, 64) == 0,
+  ok(idroid::isa_patch_emit_stub(0xDAC10020, 0x10000, 0x10100, out, 64, false) == 0,
      "emit_stub: 1:1 form -> 0");
 }
 
@@ -187,7 +187,7 @@ void check_emit_stubs() {
 // (tools/fwprep/fjcv_stub.go, ret=0x1000, stub=0x2000).
 void check_fjcv_golden(unsigned rd, unsigned rn, const uint32_t* want, const char* name) {
   uint32_t got[64];
-  int n = idroid::isa_emit_fjcv_stub(rd, rn, 0x1000, 0x2000, got);
+  int n = idroid::isa_emit_fjcv_stub(rd, rn, 0x1000, 0x2000, got, false);
   char buf[96];
   snprintf(buf, sizeof buf, "fjcv stub %s: 56 words", name);
   bool match = n == 56;
@@ -197,6 +197,63 @@ void check_fjcv_golden(unsigned rd, unsigned rn, const uint32_t* want, const cha
     snprintf(buf, sizeof buf, "fjcv stub %s: final branch -> ret", name);
     ok(branch_target(0x2000 + 47 * 4, got[47]) == 0x1000, buf);
   }
+}
+
+// The fast-entry stub: the same slow body shifted by 4 words, with the
+// 4-word JSC fast entry first. Verified against the Go golden
+// (fjcvStubFastGolden, rd=18, rn=19) and the assembler encodings.
+void check_fjcv_fast_golden() {
+  uint32_t got[64];
+  int n = idroid::isa_emit_fjcv_stub(18, 19, 0x1000, 0x2000, got, true);
+  ok(n == 60, "fjcv fast stub: 60 words");
+  ok(got[0] == 0x9E780272 && got[1] == 0xEB32C25F && got[2] == 0x54000041,
+     "fjcv fast stub: fcvtzs + cmp + b.ne");
+  ok(branch_target(0x2000 + 3 * 4, got[3]) == 0x1000,
+     "fjcv fast stub: entry branch -> ret");
+  ok(branch_target(0x2000 + 51 * 4, got[51]) == 0x1000,
+     "fjcv fast stub: slow final branch -> ret");
+  // Slow body is the plain golden shifted by 4 (spot-check the prologue
+  // and the NZCV delivery).
+  ok(got[4] == 0xA9BF47F0 && got[5] == 0xA9BF3BEF && got[6] == 0x9E660270,
+     "fjcv fast stub: slow body follows the entry");
+  ok(got[48] == 0xD51B420E, "fjcv fast stub: msr nzcv still there");
+  ok(idroid::isa_emit_fjcv_stub(0, 0, 0x1000, 0x1000 + (200 << 20), got, true) == 0,
+     "fjcv fast stub: ret out of B range -> 0");
+}
+
+// NZCV gating: the fast entry is only safe where no guest code consumes
+// NZCV after the site (audit: 583/1186 sites have a consumer next).
+void check_fjcv_gate() {
+  using idroid::isa_patch_fjcv_fast_ok;
+  uint32_t csel = 0x1A9F17E9;   // csinc w9, w20, wzr, ne (the JSC idiom)
+  uint32_t csel0 = 0x1A9F1022;  // csel w2, w1, wzr, ne (op2 == 00)
+  uint32_t ccmp = 0x7A510000;   // ccmp w17, #0, #0, ne (from the audit)
+  uint32_t bcond = 0x54000001;  // b.ne
+  uint32_t setter = 0xF100023F; // cmp w1, #0
+  uint32_t other = 0xF9400001;  // ldr x1, [x0]
+  uint32_t ret = 0xD65F03C0;    // ret
+  ok(!isa_patch_fjcv_fast_ok(&csel, 1), "gate: csinc next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&csel0, 1), "gate: csel next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&ccmp, 1), "gate: ccmp next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&bcond, 1), "gate: b.cond next -> no fast entry");
+  ok(isa_patch_fjcv_fast_ok(&setter, 1), "gate: setter next -> fast entry ok");
+  ok(isa_patch_fjcv_fast_ok(&ret, 1), "gate: ret next -> fast entry ok");
+  uint32_t seq1[] = {other, csel};
+  ok(!isa_patch_fjcv_fast_ok(seq1, 2), "gate: consumer at +2 -> no fast entry");
+  uint32_t seq2[] = {other, setter};
+  ok(isa_patch_fjcv_fast_ok(seq2, 2), "gate: setter at +2 -> fast entry ok");
+  uint32_t seq3[] = {other, other, other, other};
+  ok(!isa_patch_fjcv_fast_ok(seq3, 4), "gate: neither in window -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(nullptr, 0), "gate: no words -> no fast entry");
+  // The classifier itself, spot checks.
+  ok(idroid::isa_patch_nzcv_consumer(csel), "gate: csinc is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(csel0), "gate: csel is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(0x1A000000), "gate: adc is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(0xD53B4200), "gate: mrs nzcv is a consumer");
+  ok(!idroid::isa_patch_nzcv_consumer(other), "gate: ldr is not a consumer");
+  ok(idroid::isa_patch_nzcv_setter(setter), "gate: cmp is a setter");
+  ok(idroid::isa_patch_nzcv_setter(0xD51B4200), "gate: msr nzcv is a setter");
+  ok(!idroid::isa_patch_nzcv_setter(other), "gate: ldr is not a setter");
 }
 
 void check_fjcv_stubs() {
@@ -239,8 +296,10 @@ void check_fjcv_stubs() {
   check_fjcv_golden(0, 0, kRd0Rn0, "w0,d0");
   check_fjcv_golden(5, 3, kRd5Rn3, "w5,d3");
   check_fjcv_golden(31, 7, kRd31Rn7, "w31,d7");
+  check_fjcv_fast_golden();
+  check_fjcv_gate();
   uint32_t out[64];
-  ok(idroid::isa_emit_fjcv_stub(0, 0, 0x1000, 0x1000 + (200 << 20), out) == 0,
+  ok(idroid::isa_emit_fjcv_stub(0, 0, 0x1000, 0x1000 + (200 << 20), out, false) == 0,
      "fjcv stub: ret out of B range -> 0");
 }
 
@@ -264,7 +323,7 @@ void check_patch_site() {
              PROT_READ | PROT_WRITE | PROT_EXEC);
   };
   uint8_t* code = static_cast<uint8_t*>(
-      mmap(nullptr, 16384, PROT_READ | PROT_WRITE | PROT_EXEC,
+      mmap(nullptr, 24576, PROT_READ | PROT_WRITE | PROT_EXEC,
            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (code == MAP_FAILED) {
     ok(false, "patch_site: mmap code");
@@ -309,7 +368,32 @@ void check_patch_site() {
   uint32_t nop = 0xD503201F;
   memcpy(reinterpret_cast<void*>(site3), &nop, 4);
   ok(!idroid::isa_patch_site(site3, nop), "patch_site nop: not patched");
-  munmap(code, 16384);
+  // fjcvtzs gating: a CSEL right after the site means the plain stub
+  // (correct NZCV); a setter after it means the fast-entry stub. Each on
+  // its own page (the earlier sites left their pages RX).
+  uint64_t site4 = reinterpret_cast<uint64_t>(code) + 0x4000;
+  uint32_t fjcv = 0x1E7E0001;  // fjcvtzs w1, d0
+  uint32_t csel = 0x1A9F17E9;  // csel w9, w23, wzr, ne
+  memcpy(reinterpret_cast<void*>(site4), &fjcv, 4);
+  memcpy(reinterpret_cast<void*>(site4 + 4), &csel, 4);
+  ok(idroid::isa_patch_site(site4, fjcv), "patch_site fjcvtzs+csel -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site4), 4);
+  uint64_t stub4 = branch_target(site4, live);
+  ok(stub4 != 0, "patch_site fjcvtzs+csel: site is now a branch");
+  uint32_t head[1];
+  memcpy(head, reinterpret_cast<void*>(stub4), sizeof head);
+  ok(head[0] == 0xA9BF47F0, "patch_site fjcvtzs+csel: plain stub (no fast entry)");
+  uint64_t site5 = reinterpret_cast<uint64_t>(code) + 0x5000;
+  uint32_t setter = 0xF100023F;  // cmp w1, #0
+  memcpy(reinterpret_cast<void*>(site5), &fjcv, 4);
+  memcpy(reinterpret_cast<void*>(site5 + 4), &setter, 4);
+  ok(idroid::isa_patch_site(site5, fjcv), "patch_site fjcvtzs+cmp -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site5), 4);
+  uint64_t stub5 = branch_target(site5, live);
+  ok(stub5 != 0, "patch_site fjcvtzs+cmp: site is now a branch");
+  memcpy(head, reinterpret_cast<void*>(stub5), sizeof head);
+  ok(head[0] == 0x9E780001, "patch_site fjcvtzs+cmp: fast entry (fcvtzs x1, d0)");
+  munmap(code, 24576);
 }
 
 void check_counters() {

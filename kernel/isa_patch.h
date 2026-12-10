@@ -55,7 +55,7 @@ enum class IsaPatchClass : uint8_t {
   kLdraaStub,    // LDRAA/LDRAB with no 1:1 form
   kLdapur,       // LDAPUR (any load form)
   kStlur,        // STLUR (any store form)
-  kFjcvtzs,      // fjcvtzs (56-word stub)
+  kFjcvtzs,      // fjcvtzs (56-word stub, 60 with the fast entry)
   kLdapr,        // LDAPR -> LDAR
   kOther,        // not one of the emulated classes
   kCount,
@@ -77,9 +77,33 @@ bool isa_patch_one_to_one(uint32_t insn, uint32_t* out);
 // instruction after the site). Writes at most `max_words` words into
 // `out` and returns the count, or 0 when the instruction has a 1:1 form
 // (use isa_patch_one_to_one), is not emulated, or the return branch is
-// out of the B instruction's +-128 MiB range.
+// out of the B instruction's +-128 MiB range. `fjcv_fast` only matters
+// for fjcvtzs: it selects the 60-word stub with the JSC fast entry
+// (see isa_emit_fjcv_stub); the caller (isa_patch_site) decides it from
+// the NZCV gating rule below.
 int isa_patch_emit_stub(uint32_t insn, uint64_t site, uint64_t stub, uint32_t* out,
-                        int max_words);
+                        int max_words, bool fjcv_fast);
+
+// NZCV gating for the fjcvtzs fast entry (Passo 3 / issue #3, gargalo #4).
+// The fast entry does NOT reproduce the hardware NZCV (its CMP gives Z=1
+// for in-range fractions, hardware gives Z=0, and C=1 vs 0), so it may
+// only be installed where no guest code consumes NZCV after the site.
+// The audit (fw/fjcv_nzcv_audit.py, cache 27.2.1, 1,186 sites) found 583
+// sites (49%) with an NZCV consumer as the next instruction — 582 CSEL
+// family (the JSC's exactness-check idiom) and 1 CCMP — and 631 (53%)
+// within 4 instructions. A blanket fast entry would corrupt those sites.
+//   - isa_patch_nzcv_consumer(w): w reads NZCV (B.cond, CSEL/CSINC/
+//     CSINV/CSNEG, ADC/SBC/ADCS/SBCS, CCMP/CCMN, MRS NZCV).
+//   - isa_patch_nzcv_setter(w): w writes NZCV (MSR NZCV, fjcvtzs, any
+//     flag-setting ALU op) — after it the flags from the stub are dead.
+//   - isa_patch_fjcv_fast_ok(after, nwords): scan the `nwords` words
+//     after the site (straight-line); true only when a setter or an
+//     unconditional control transfer is found BEFORE any consumer; false
+//     when a consumer comes first or the window ends with neither
+//     (conservative — a consumer further out is not ruled out).
+bool isa_patch_nzcv_consumer(uint32_t insn);
+bool isa_patch_nzcv_setter(uint32_t insn);
+bool isa_patch_fjcv_fast_ok(const uint32_t* after, int nwords);
 
 // Record one SIGILL fault, emulated or not (per-class counter + top-N
 // by PC). Call once per fault, from the handler.
@@ -104,11 +128,15 @@ using IsaPatchLogFn = void (*)(const char* fmt, ...);
 void isa_patch_stats_log(IsaPatchLogFn emit);
 
 // The fjcvtzs stub generator (a port of tools/fwprep/fjcv_stub.go):
-// emit the 56-word stub for `fjcvtzs Wd, Dn` at `stub_addr`, returning to
-// `ret_addr`. Returns the word count (56) or 0 when ret_addr is out of
-// the B instruction's +-128 MiB range from the stub.
+// emit the stub for `fjcvtzs Wd, Dn` at `stub_addr`, returning to
+// `ret_addr`. With fast_entry=false the plain 56-word stub (correct NZCV
+// everywhere); with fast_entry=true the 60-word stub with the 4-word JSC
+// fast entry prepended (FCVTZS + CMP SXTW + B.NE + B ret; the MOV is
+// elided because the int64 temporary is Xd itself). Returns the word
+// count (56 or 60) or 0 when ret_addr is out of the B instruction's
+// +-128 MiB range from the stub.
 int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stub_addr,
-                       uint32_t* out);
+                       uint32_t* out, bool fast_entry);
 
 }  // namespace idroid
 

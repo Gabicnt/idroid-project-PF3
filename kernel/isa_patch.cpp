@@ -292,7 +292,7 @@ int emit_ldraa_stub(uint32_t w, uint64_t site, uint64_t stub, uint32_t* out) {
 }  // namespace
 
 int isa_patch_emit_stub(uint32_t w, uint64_t site, uint64_t stub, uint32_t* out,
-                        int max_words) {
+                        int max_words, bool fjcv_fast) {
   if (out == nullptr || max_words < 8) return 0;
   IsaPatchClass cls = isa_patch_classify(w);
   switch (cls) {
@@ -304,22 +304,67 @@ int isa_patch_emit_stub(uint32_t w, uint64_t site, uint64_t stub, uint32_t* out,
     case IsaPatchClass::kLdraaStub:
       return emit_ldraa_stub(w, site, stub, out);
     case IsaPatchClass::kFjcvtzs:
-      return isa_emit_fjcv_stub(w & 0x1F, (w >> 5) & 0x1F, site + 4, stub, out);
+      return isa_emit_fjcv_stub(w & 0x1F, (w >> 5) & 0x1F, site + 4, stub, out, fjcv_fast);
     default:
       return 0;  // 1:1 form, or not emulated
   }
+}
+
+// ---- NZCV gating for the fjcvtzs fast entry ----
+// Same masks as fw/fjcv_nzcv_audit.py (the audit and the patcher must agree
+// on what consumes NZCV, or the gate is meaningless).
+
+bool isa_patch_nzcv_consumer(uint32_t w) {
+  if ((w & 0xFF000010) == 0x54000000) return true;  // B.cond
+  // CSEL/CSINC/CSINV/CSNEG: bits 28:21 = 11010100. (Do NOT also require
+  // bits 11:10 == 01: that only matches CSINC/CSNEG; CSEL/CSINV have
+  // op2 == 00 — the assembler proves csel w2, w1, wzr, ne = 0x1A9F1022.)
+  if (((w >> 21) & 0xFF) == 0xD4) return true;  // CSEL family
+  if (((w >> 21) & 0xFF) == 0xD0) return true;      // ADC/SBC/ADCS/SBCS (read C)
+  if (((w >> 21) & 0xFF) == 0xD2) return true;      // CCMP/CCMN
+  if ((w & 0xFFFFFFE0) == 0xD53B4200) return true;   // MRS NZCV
+  return false;
+}
+
+bool isa_patch_nzcv_setter(uint32_t w) {
+  if ((w & 0xFFFFFFE0) == 0xD51B4200) return true;   // MSR NZCV
+  if ((w & 0xFFFFFC00) == 0x1E7E0000) return true;   // fjcvtzs (sets NZCV)
+  // ADDS/SUBS/CMP/CMN, immediate or shifted register: S is bit 29, and
+  // bits 28:24 are 10001 (immediate) or 01011 (shifted register).
+  unsigned grp = (w >> 24) & 0x1F;
+  if ((grp == 0x11 || grp == 0x0B) && (w & 0x20000000)) return true;
+  // ANDS/TST, immediate (top byte F2/72) or shifted register (EA/6A).
+  unsigned top = (w >> 24) & 0xFF;
+  if (top == 0xF2 || top == 0x72 || top == 0xEA || top == 0x6A) return true;
+  return false;
+}
+
+bool isa_patch_fjcv_fast_ok(const uint32_t* after, int nwords) {
+  if (after == nullptr || nwords <= 0) return false;
+  for (int i = 0; i < nwords; ++i) {
+    uint32_t w = after[i];
+    if (isa_patch_nzcv_consumer(w)) return false;
+    if (isa_patch_nzcv_setter(w)) return true;
+    // Unconditional control transfer: straight-line flow ends here, the
+    // flags are not consumed on this path. B/BL share bits 30:26, so the
+    // mask must include bit 31 to tell them apart.
+    if ((w & 0xFC000000) == 0x14000000) return true;  // B
+    if ((w & 0xFC000000) == 0x94000000) return true;  // BL
+    if ((w & 0xFFFFFC1F) == 0xD65F0000) return true;  // RET
+  }
+  return false;  // window ended with neither: conservative, no fast entry
 }
 
 namespace {
 
 // ---- fjcvtzs stub generator (a port of tools/fwprep/fjcv_stub.go) ----
 
-enum FjcvLabel { L_ZERO = 0, L_SHL, L_SIGN, L_PUT, L_DONE, L_SHIFT, L_DOLSR, L_BIGE };
+enum FjcvLabel { L_ZERO = 0, L_SHL, L_SIGN, L_PUT, L_DONE, L_SHIFT, L_DOLSR, L_BIGE, L_SLOWBODY };
 
 struct FjcvBuilder {
   uint32_t words[64];
   int n = 0;
-  int labels[8];
+  int labels[9];
   struct Fixup {
     int at, label, kind;  // kind 0: `b` (26-bit); kind 1: `b.cond`/`cbz` (19-bit)
   } fixups[16];
@@ -358,7 +403,7 @@ struct FjcvBuilder {
 }  // namespace
 
 int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stub_addr,
-                       uint32_t* out) {
+                       uint32_t* out, bool fast_entry) {
   if (out == nullptr) return 0;
   unsigned scr[4];
   int nscr = 0;
@@ -369,7 +414,21 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   unsigned a = scr[0], b = scr[1], c = scr[2], d = scr[3];
   uint32_t rd32 = rd;
   FjcvBuilder w;
-  for (int i = 0; i < 8; ++i) w.labels[i] = -1;
+  for (int i = 0; i < 9; ++i) w.labels[i] = -1;
+  if (fast_entry) {
+    // JSC fast entry (a port of fjcvFastEntry in tools/fwprep/fjcv_stub.go):
+    // fcvtzs Xd, Dn; cmp Xd, Wd, sxtw; b.ne LslowBody; b retAddr. The MOV
+    // is elided (the int64 temporary is Xd itself). The b.ne target is
+    // the slow body, marked below; the b retAddr is computed from the
+    // entry's position, like the slow body's final branch.
+    w.emit(0x9E780000 | (rn << 5) | rd32);               // fcvtzs Xd, Dn
+    w.emit(0xEB20C000 | (rd32 << 16) | (rd32 << 5) | 31);  // cmp Xd, Wd, sxtw
+    w.branch_cond(0x1, L_SLOWBODY);                        // b.ne LslowBody
+    uint32_t br = branch(stub_addr + 3 * 4, ret_addr);
+    if (br == 0) return 0;
+    w.emit(br);                                            // b retAddr
+  }
+  w.mark(L_SLOWBODY);
   w.emit(0xA9BF0000 | (b << 10) | (31 << 5) | a);              // stp a, b, [sp, #-16]!
   w.emit(0xA9BF0000 | (d << 10) | (31 << 5) | c);              // stp c, d, [sp, #-16]!
   w.emit(0x9E660000 | (rn << 5) | a);                          // fmov a, Dn
@@ -438,7 +497,7 @@ int isa_emit_fjcv_stub(unsigned rd, unsigned rn, uint64_t ret_addr, uint64_t stu
   w.emit(0x91000000 | (52 << 10) | (b << 5) | b);               // add b, b, #52
   w.branch(L_DOLSR);
   if (!w.build()) return 0;
-  if (w.n != 56) return 0;  // layout drift: the stub must stay 56 words
+  if (w.n != (fast_entry ? 60 : 56)) return 0;  // layout drift
   memcpy(out, w.words, (size_t)w.n * 4);
   return w.n;
 }
@@ -677,11 +736,26 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
   } else {
     // Stub form: reserve the worst case (64 words) in an arena, emit the
     // stub there, flush it, then patch the site to branch to it. The
-    // unused tail of the reservation is wasted, not reused.
+    // unused tail of the reservation is wasted, not reused. For fjcvtzs
+    // the stub gets the fast entry only when the NZCV gate allows it:
+    // scan the words after the site (same page only, up to 4) for an
+    // NZCV consumer before any setter — a consumer means the plain stub
+    // (correct NZCV); unreadable words mean the plain stub too.
+    bool fjcv_fast = false;
+    if (cls == IsaPatchClass::kFjcvtzs) {
+      uint64_t page_end = (pc & ~0xFFFULL) + 0x1000;
+      int avail = (int)((page_end - (pc + 4)) / 4);
+      if (avail > 4) avail = 4;
+      if (avail > 0) {
+        uint32_t after[4];
+        memcpy(after, reinterpret_cast<void*>(pc + 4), (size_t)avail * 4);
+        fjcv_fast = isa_patch_fjcv_fast_ok(after, avail);
+      }
+    }
     uint64_t stub = arena_alloc(pc, 64 * 4);
     if (stub != 0) {
       uint32_t words[64];
-      int n = isa_patch_emit_stub(insn, pc, stub, words, 64);
+      int n = isa_patch_emit_stub(insn, pc, stub, words, 64, fjcv_fast);
       if (n > 0) {
         memcpy(reinterpret_cast<void*>(stub), words, (size_t)n * 4);
         __builtin___clear_cache(reinterpret_cast<char*>(stub),
