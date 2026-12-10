@@ -300,22 +300,20 @@ public final class SetupActivity extends Activity {
             case ON: item(R.string.phantom_item, getString(R.string.phantom_on), RED); break;
         }
         if (p == Setup.Phantom.ON) {
-            // Android 14 has a switch for it in Developer options (some 13s too); 12 only ADB.
-            if (Build.VERSION.SDK_INT >= 33) {
-                if (!Setup.developerOptions(this)) {
-                    text(body, getText(R.string.phantom_how_devoptions), 15, WHITE);
-                    button(body, getString(R.string.phantom_open_about), v -> open(Settings.ACTION_DEVICE_INFO_SETTINGS));
-                } else {
-                    text(body, getText(R.string.phantom_how_settings), 15, WHITE);
-                    button(body, getString(R.string.phantom_open_devoptions),
-                            v -> open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
-                }
+            String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
+            boolean xiaomi = maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco");
+            // Android 14 has a switch for it in Developer options; on 13 only some phones
+            // have it, so ADB is the reliable way there; 12 only ADB.
+            if (Build.VERSION.SDK_INT >= 34) {
+                developerOptionsHelp(xiaomi, R.string.phantom_how_settings);
                 text(body, getString(R.string.phantom_how_adb_fallback), 15, GREY);
+            } else if (Build.VERSION.SDK_INT == 33) {
+                text(body, getString(R.string.phantom_how_adb_13), 15, WHITE);
+                developerOptionsHelp(xiaomi, R.string.phantom_how_settings_13);
             } else {
                 text(body, getString(R.string.phantom_how_adb), 15, WHITE);
             }
-            String maker = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
-            if (maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco"))
+            if (xiaomi)
                 text(body, getText(R.string.phantom_adb_xiaomi), 15, AMBER);
             code(Setup.PHANTOM_ADB_COMMANDS);
             LinearLayout row = new LinearLayout(this);
@@ -350,6 +348,18 @@ public final class SetupActivity extends Activity {
                 break;
             }
         next.setEnabled(p != Setup.Phantom.ON);
+    }
+
+    /** The way to Developer options, in this phone's words (Xiaomi puts them elsewhere). */
+    private void developerOptionsHelp(boolean xiaomi, int settingsText) {
+        if (!Setup.developerOptions(this)) {
+            text(body, getText(xiaomi ? R.string.phantom_how_devoptions_xiaomi : R.string.phantom_how_devoptions), 15, WHITE);
+            button(body, getString(R.string.phantom_open_about), v -> open(Settings.ACTION_DEVICE_INFO_SETTINGS));
+        } else {
+            text(body, getText(settingsText), 15, WHITE);
+            button(body, getString(R.string.phantom_open_devoptions),
+                    v -> open(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        }
     }
 
     /** What the firmware step looks like, other than its numbers: rebuilt when this changes. */
