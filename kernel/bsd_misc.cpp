@@ -28,19 +28,6 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
-// Zeroes n guest bytes through copyout, in 4 KiB pieces. False (EFAULT)
-// when the range is outside the guest or unmapped.
-bool guest_zero(uint64_t addr, uint64_t n) {
-  static const uint8_t kZeros[4096] = {};
-  while (n > 0) {
-    uint64_t chunk = n < sizeof kZeros ? n : sizeof kZeros;
-    if (!guestmem::copyout(addr, kZeros, static_cast<size_t>(chunk))) return false;
-    addr += chunk;
-    n -= chunk;
-  }
-  return true;
-}
-
 std::atomic<uint64_t> g_next_coalition{100};
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
@@ -401,7 +388,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions
       return true;
     case B_getaudit_addr:
-      if (a[0] && a[1] && !guest_zero(a[0], a[1])) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[0] && a[1] && !guestmem::guest_zero(a[0], a[1])) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_kas_info:
@@ -416,7 +403,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     case B_thread_selfcounts:
-      if (a[1] && a[2] && !guest_zero(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[1] && a[2] && !guestmem::guest_zero(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_os_fault_with_payload: {
@@ -437,14 +424,14 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_getrusage:
-      if (a[1] && !guest_zero(a[1], 144)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[1] && !guestmem::guest_zero(a[1], 144)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_setrlimit:
       *out = Sys::ok();
       return true;
     case B_sigpending:
-      if (a[0] && !guest_zero(a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[0] && !guestmem::guest_zero(a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_task_read_for_pid:
