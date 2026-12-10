@@ -22,8 +22,13 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 
 #include "darwin.h"
+#include "dircount.h"
+#include "fsync_coalesce.h"
+#include "guestmem.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -33,15 +38,74 @@
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
+
+// The fsync family's one coalescer for this guest process (see
+// fsync_coalesce.h), plus its call counters. Same pattern as the SIGSYS
+// trap counters in trap.cpp: relaxed atomics, no locking, a one-line summary
+// in the log every 1024 fsync-family calls so the boot log shows the flush
+// rate without a line per call.
+namespace idroid::fsync_coalesce {
+Coalescer g_fsync_coalescer;
+namespace {
+std::atomic<uint64_t> g_fsync_calls{0};
+std::atomic<uint64_t> g_fsync_ok{0};
+std::atomic<uint64_t> g_sync_calls{0};
+std::atomic<uint64_t> g_fsync_start_ns{0};
+std::atomic<uint64_t> g_fsync_last_ns{0};
+
+uint64_t now_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+}  // namespace
+
+void count_fsync(bool ok) {
+  uint64_t total = g_fsync_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (ok) g_fsync_ok.fetch_add(1, std::memory_order_relaxed);
+  uint64_t start = g_fsync_start_ns.load(std::memory_order_relaxed);
+  if (start == 0) {
+    uint64_t now = now_ns();
+    g_fsync_start_ns.compare_exchange_strong(start, now, std::memory_order_relaxed);
+    g_fsync_last_ns.store(now, std::memory_order_relaxed);
+  }
+  if ((total & 1023) == 0) {
+    uint64_t now = now_ns();
+    uint64_t last = g_fsync_last_ns.load(std::memory_order_relaxed);
+    if (now - last >= 5ull * 1000000000ull &&
+        g_fsync_last_ns.compare_exchange_strong(last, now, std::memory_order_relaxed))
+      log_fsync_counts();
+  }
+}
+
+void count_sync() { g_sync_calls.fetch_add(1, std::memory_order_relaxed); }
+
+void log_fsync_counts() {
+  uint64_t calls = g_fsync_calls.load(std::memory_order_relaxed);
+  uint64_t ok = g_fsync_ok.load(std::memory_order_relaxed);
+  uint64_t syncs = g_sync_calls.load(std::memory_order_relaxed);
+  uint64_t start = g_fsync_start_ns.load(std::memory_order_relaxed);
+  double elapsed = start ? static_cast<double>(now_ns() - start) / 1e9 : 0.0;
+  double rate = elapsed > 0 ? static_cast<double>(calls) / elapsed : 0.0;
+  logf("ikernel: fsync: %llu calls (%llu ok, %llu flushes run, %llu sync) in %.1fs (%.0f fsync/s)",
+       (unsigned long long)calls, (unsigned long long)ok,
+       (unsigned long long)g_fsync_coalescer.flushes_run(), (unsigned long long)syncs, elapsed,
+       rate);
+}
+}  // namespace idroid::fsync_coalesce
+
 namespace idroid::trap {
 namespace {
 
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
-template <typename T>
-T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
+// Copies a guest path string into a kernel buffer (path::kMax); false
+// (EFAULT) when the pointer is outside the guest, unmapped, or the string
+// does not end within the buffer. Replaces the old gstr() cast, which
+// dereferenced the guest pointer directly.
+bool guest_path(uint64_t p, char* out) { return guestmem::copyinstr(out, p, path::kMax); }
+
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 // ---- mounts ---------------------------------------------------------------------------
@@ -76,7 +140,11 @@ const Mount& mount_of(const char* guest) {
   return *best;
 }
 
-void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
+// Builds the 2168-byte statfs64 record in a kernel buffer and copies it out
+// to the guest. False (EFAULT) when the guest buffer is outside the guest
+// or unmapped; the record is fixed-size, so staging it costs one copy.
+bool fill_statfs(const Mount& m, const char* host_path, uint64_t guest_out) {
+  uint8_t out[2168];
   memset(out, 0, 2168);
   struct statfs hs{};
   statfs(host_path, &hs);
@@ -99,6 +167,7 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 72), m.type, 15);
   strncpy(reinterpret_cast<char*>(out + 88), m.on, 1023);
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
+  return guestmem::copyout(guest_out, out, 2168);
 }
 
 int fd_guest_path(int fd, char* out) {
@@ -115,8 +184,8 @@ int fd_guest_path(int fd, char* out) {
 
 // (dirfd, path) -> host path, guest path.
 int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr) {
-  const char* g = gstr(p);
-  if (!g) return d::EFAULT_;
+  char g[path::kMax];
+  if (!guest_path(p, g)) return d::EFAULT_;
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
     return path::resolve(g, follow, host_out, guest_out);
   char base[path::kMax];
@@ -124,17 +193,81 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
   return path::resolve(g, follow, host_out, guest_out, base);
 }
 
+// ---- directory entry-count cache (#13) --------------------------------------------
+// The getattrlist count attribute used to readdir-scan the whole directory on
+// every call. The cache below holds the count per (st_dev, st_ino), validated
+// by the directory's mtime on read: a mutation the ikernel misses (a file
+// created by open, the host changing a directory) makes the mtime differ and
+// the next read rescans. Mutations the ikernel intercepts adjust the cached
+// count in O(1) (note) or invalidate it (rename, clonefile).
+dircount::Cache g_dircount;
+std::mutex g_dircount_mu;
+
+// The parent directory of a host path, into out (a path::kMax buffer).
+void parent_dir(const char* host_path, char* out) {
+  size_t len = strlen(host_path);
+  while (len > 1 && host_path[len - 1] == '/') --len;  // strip trailing slashes
+  size_t i = len;
+  while (i > 0 && host_path[i - 1] != '/') --i;  // i-1 is the last '/'
+  if (i <= 1) {  // parent is the root
+    strcpy(out, "/");
+    return;
+  }
+  size_t plen = i - 1;
+  if (plen >= path::kMax) plen = path::kMax - 1;
+  memcpy(out, host_path, plen);
+  out[plen] = 0;
+}
+
+// Notes that one entry was added to (+1) or removed from (-1) the directory
+// `parent_host_path`. Stats the parent for its new mtime and adjusts the
+// cached count (if present) in O(1). Called after a successful mutation.
+void dircount_note(const char* parent_host_path, int64_t delta) {
+  struct stat pst;
+  if (stat(parent_host_path, &pst) != 0) return;
+  std::lock_guard<std::mutex> lk(g_dircount_mu);
+  g_dircount.adjust(static_cast<uint64_t>(pst.st_dev), static_cast<uint64_t>(pst.st_ino), delta,
+                    pst.st_mtim.tv_sec, pst.st_mtim.tv_nsec);
+}
+
+// Invalidates the cached count for the directory `parent_host_path`.
+void dircount_invalidate_parent(const char* parent_host_path) {
+  struct stat pst;
+  if (stat(parent_host_path, &pst) != 0) return;
+  std::lock_guard<std::mutex> lk(g_dircount_mu);
+  g_dircount.invalidate(static_cast<uint64_t>(pst.st_dev), static_cast<uint64_t>(pst.st_ino));
+}
+
 // ---- getattrlist ------------------------------------------------------------------------
 
+// Packs getattrlist output. In guest mode (gaddr) every write goes through
+// guestmem::copyout, so a bad guest buffer is EFAULT instead of a crash; in
+// host mode (buf) it writes straight into the caller's buffer — used by
+// getattrlistbulk, which packs one record aside and only then copies it to
+// the guest. A failed copyout sets efault and stops writing, but the
+// positions keep advancing so the total size stays right.
 struct AttrOut {
-  uint8_t* buf;
+  uint8_t* buf = nullptr;  // host mode
+  uint64_t gaddr = 0;      // guest mode (0: host mode)
   uint32_t cap;
-  uint32_t fixed;  // write position of fixed-size attributes
-  uint32_t var;    // write position of variable data (after all fixed ones)
-  bool overflow;
+  uint32_t fixed = 4;  // write position of fixed-size attributes
+  uint32_t var;        // write position of variable data (after all fixed ones)
+  bool overflow = false;
+  bool efault = false;
+  AttrOut(uint64_t guest_addr, uint32_t capacity, uint32_t var_start)
+      : gaddr(guest_addr), cap(capacity), var(var_start) {}
+  AttrOut(uint8_t* host_buf, uint32_t capacity, uint32_t var_start)
+      : buf(host_buf), cap(capacity), var(var_start) {}
   void put(const void* p, uint32_t n) {
-    if (fixed + n <= cap) memcpy(buf + fixed, p, n);
-    else overflow = true;
+    if (fixed + n <= cap) {
+      if (gaddr) {
+        if (!efault && !guestmem::copyout(gaddr + fixed, p, n)) efault = true;
+      } else {
+        memcpy(buf + fixed, p, n);
+      }
+    } else {
+      overflow = true;
+    }
     fixed += (n + 3) & ~3u;
   }
   void put32(uint32_t v) { put(&v, 4); }
@@ -144,8 +277,15 @@ struct AttrOut {
     uint32_t len = n;
     uint32_t pair[2] = {static_cast<uint32_t>(off), len};
     put(pair, 8);
-    if (var + n <= cap) memcpy(buf + var, p, n);
-    else overflow = true;
+    if (var + n <= cap) {
+      if (gaddr) {
+        if (!efault && !guestmem::copyout(gaddr + var, p, n)) efault = true;
+      } else {
+        memcpy(buf + var, p, n);
+      }
+    } else {
+      overflow = true;
+    }
     var += (n + 3) & ~3u;
   }
 };
@@ -253,9 +393,9 @@ uint32_t vnode_type(mode_t m) {
 }
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1) {
+                   uint64_t size, uint64_t options, int fd = -1, bool buf_is_guest = true) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
-  memcpy(al, gp<uint8_t>(alist), 24);
+  if (!guestmem::copyin(al, alist, 24)) return Sys::fail(d::EFAULT_);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
@@ -296,7 +436,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   for (int b = 0; b < 14; ++b)
     if (rf & (1u << b)) fixed += kFile[b];
 
-  AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
+  AttrOut o = buf_is_guest ? AttrOut{buf, static_cast<uint32_t>(size), fixed}
+                           : AttrOut{reinterpret_cast<uint8_t*>(buf), static_cast<uint32_t>(size), fixed};
   // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
   // the caller cannot tell from the returned set what is there (no returned set asked
   // for, or FSOPT_PACK_INVAL_ATTRS): otherwise it is neither packed nor reported, though
@@ -408,11 +549,27 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       switch (1u << b) {
         case 0x1: o.put32(static_cast<uint32_t>(st.st_nlink)); break;
         case 0x2: {
+          // Entry count (#13): O(1) from the cache while the directory's
+          // mtime is unchanged; one full scan the first time (or after a
+          // mutation the cache did not see), then cached. Never returns a
+          // stale count: a lookup returns -1 when the mtime differs.
           uint32_t n = 0;
-          if (DIR* dd = opendir(host_path)) {
-            while (dirent* e = readdir(dd))
-              if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
-            closedir(dd);
+          {
+            std::lock_guard<std::mutex> lk(g_dircount_mu);
+            int64_t cached = g_dircount.lookup(static_cast<uint64_t>(st.st_dev),
+                                               static_cast<uint64_t>(st.st_ino),
+                                               st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+            if (cached >= 0) {
+              n = static_cast<uint32_t>(cached);
+            } else {
+              if (DIR* dd = opendir(host_path)) {
+                while (dirent* e = readdir(dd))
+                  if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
+                closedir(dd);
+              }
+              g_dircount.store(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                               n, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+            }
           }
           o.put32(n);
           break;
@@ -442,7 +599,14 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x8 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
-  if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
+  if (o.efault) return Sys::fail(d::EFAULT_);
+  if (size >= 4) {
+    if (buf_is_guest) {
+      if (!guestmem::copyout(buf, &total, 4)) return Sys::fail(d::EFAULT_);
+    } else {
+      memcpy(reinterpret_cast<uint8_t*>(buf), &total, 4);
+    }
+  }
   return Sys::ok();
 }
 
@@ -485,12 +649,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
     case B_statfs64: case B_fstatfs64: {
       if (n == B_statfs64) {
-        if ((e = path::resolve(gstr(a[0]), true, hp, gpath))) { *out = Sys::fail(e); return true; }
+        char gp0[path::kMax];
+        if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if ((e = path::resolve(gp0, true, hp, gpath))) { *out = Sys::fail(e); return true; }
       } else {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
         path::resolve(gpath, true, hp);
       }
-      fill_statfs(mount_of(gpath), hp, gp<uint8_t>(a[1]));
+      if (!fill_statfs(mount_of(gpath), hp, a[1])) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     }
@@ -500,7 +666,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int max = static_cast<int>(a[1] / 2168), k = 0;
       for (; k < kCount && k < max; ++k) {
         path::resolve(kMounts[k].on, true, hp);
-        fill_statfs(kMounts[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+        if (!fill_statfs(kMounts[k], hp, a[0] + k * 2168ull)) { *out = Sys::fail(d::EFAULT_); return true; }
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -512,6 +678,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, 1); }
       *out = Sys::ok();
       return true;
     }
@@ -533,20 +700,30 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // Only root keeps the source's owners; anyone else owns the copy.
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      // A whole tree was copied: invalidate the destination parent's count
+      // (counting the tree is not O(1)); the next read rescans it once.
+      if (!e) { char parent[path::kMax]; parent_dir(hp2, parent); dircount_invalidate_parent(parent); }
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
-    case B_rmdir:
-      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+    case B_rmdir: {
+      char gp0[path::kMax];
+      if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = path::resolve(gp0, false, hp))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmdir(hp));
+      if (rmdir(hp) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, -1); }
+      *out = Sys::ok();
       return true;
+    }
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = host(rmd ? rmdir(hp) : unlink(hp));
+      if ((rmd ? rmdir(hp) : unlink(hp)) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, -1); }
+      *out = Sys::ok();
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -557,21 +734,33 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
-      *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
+      long rr = lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2);
+      if (rr != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      // A rename can replace the destination or swap entries: invalidate
+      // both parents' counts (the next read rescans each once).
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_invalidate_parent(parent); parent_dir(hp2, parent); dircount_invalidate_parent(parent); }
+      *out = Sys::ok();
       return true;
     }
     case B_symlink: case B_symlinkat: {
       uint64_t target = a[0], lp = n == B_symlink ? a[1] : a[2];
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
-      *out = host(symlink(gstr(target), hp));
+      char tgt[path::kMax];
+      if (!guest_path(target, tgt)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (symlink(tgt, hp) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, 1); }
+      *out = Sys::ok();
       return true;
     }
     case B_link: case B_linkat: {
       bool isat = n == B_linkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      *out = host(link(hp, hp2));
+      if (link(hp, hp2) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      // The new entry is hp2, in hp2's parent.
+      { char parent[path::kMax]; parent_dir(hp2, parent); dircount_note(parent, 1); }
+      *out = Sys::ok();
       return true;
     }
     case B_chmod_extended: {
@@ -601,7 +790,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool follow = n != B_lchown && !(n == B_fchownat && (a[4] & 0x20 /*AT_SYMLINK_NOFOLLOW*/));
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
       if (fd < 0) {
-        e = n == B_fchownat ? at(static_cast<int64_t>(a[0]), a[1], follow, hp) : path::resolve(gstr(a[0]), follow, hp);
+        if (n == B_fchownat) e = at(static_cast<int64_t>(a[0]), a[1], follow, hp);
+        else {
+          char gp0[path::kMax];
+          if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+          e = path::resolve(gp0, follow, hp);
+        }
         if (e) { *out = Sys::fail(e); return true; }
       }
       int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
@@ -619,7 +813,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_chflags: {
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      char gp0[path::kMax];
+      if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = path::resolve(gp0, true, hp))) { *out = Sys::fail(e); return true; }
       int r = d::set_guest_flags(hp, -1, static_cast<uint32_t>(a[1]), true);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
@@ -633,20 +829,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
         int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
+        if (!guestmem::copyin(v, a[1], 32)) { *out = Sys::fail(d::EFAULT_); return true; }
         tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
         tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
         tp = tv;
       }
       if (n == B_futimes) { *out = host(futimes(static_cast<int>(a[0]), tp)); return true; }
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+      char gp0[path::kMax];
+      if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = path::resolve(gp0, true, hp))) { *out = Sys::fail(e); return true; }
       *out = host(utimes(hp, tp));
       return true;
     }
-    case B_truncate:
-      if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+    case B_truncate: {
+      char gp0[path::kMax];
+      if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = path::resolve(gp0, true, hp))) { *out = Sys::fail(e); return true; }
       *out = host(truncate(hp, static_cast<off_t>(a[1])));
       return true;
+    }
     case B_ftruncate:
       if (is_log_file(static_cast<int>(a[0]))) {
         logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path,
@@ -656,15 +857,31 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
-    case B_fsync: case B_fsync_nocancel:
-      *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
+    // fsync is real now (#14): fdatasync of the host, coalesced per file,
+    // directory fsync for the rename case, and the error returned to the
+    // guest instead of a fake success. The old no-op ("keep SQLite from
+    // stalling on host flushes during boot") is replaced by writeback
+    // semantics: ordinary writes stay in the page cache and only the flush
+    // the guest asked for pays for a flush, shared with concurrent fsyncs
+    // of the same file.
+    case B_fsync: case B_fsync_nocancel: {
+      int fd = static_cast<int>(a[0]);
+      int e = fsync_coalesce::fsync_fd(fd, fsync_coalesce::g_fsync_coalescer);
+      fsync_coalesce::count_fsync(e == 0);
+      *out = e == 0 ? Sys::ok() : Sys::fail(d::err(e));
       return true;
-    case B_sync: *out = Sys::ok(); return true;
-    case B_chdir:
-      *out = (e = path::chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
+    }
+    case B_sync:
+      sync();
+      fsync_coalesce::count_sync();
+      *out = Sys::ok();
       return true;
+    case B_chdir: {
+      char gp0[path::kMax];
+      if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      *out = (e = path::chdir(gp0)) ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
     case B_fchdir:
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
       *out = (e = path::chdir(gpath)) ? Sys::fail(e) : Sys::ok();
@@ -679,27 +896,41 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
-      struct pollfd* gfds = gp<struct pollfd>(a[0]);
-      std::vector<struct pollfd> fds(gfds, gfds + nfds);
+      std::vector<struct pollfd> fds(nfds);
+      if (nfds && !guestmem::copyin(fds.data(), a[0], nfds * sizeof(struct pollfd))) { *out = Sys::fail(d::EFAULT_); return true; }
+      std::vector<short> orig_events(nfds);
+      for (uint32_t i = 0; i < nfds; ++i) orig_events[i] = fds[i].events;
       for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
       int r = poll(fds.data(), nfds, static_cast<int>(a[2]));
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
-        if ((ev & POLLIN) && (gfds[i].events & 0x40)) ev |= 0x40;  // POLLRDNORM
-        gfds[i].revents = ev;
+        if ((ev & POLLIN) && (orig_events[i] & 0x40)) ev |= 0x40;  // POLLRDNORM
+        fds[i].revents = ev;
       }
+      if (nfds && !guestmem::copyout(a[0], fds.data(), nfds * sizeof(struct pollfd))) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
     }
     case B_select: case B_select_nocancel: case B_pselect: case B_pselect_nocancel: {
       // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
       // mask, not applied) for pselect. The sets are bit arrays in both systems.
+      // The sets live in kernel buffers here: the guest's bits are copied in,
+      // the result bits are set, and the sets are copied back out.
       int nd = static_cast<int>(a[0]);
       if (nd < 0 || nd > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       bool ps = n == B_pselect || n == B_pselect_nocancel;
-      uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
-                          a[3] ? gp<uint8_t>(a[3]) : nullptr};
+      size_t bitlen = (static_cast<size_t>(nd) + 7) / 8;   // bytes the bits cover
+      size_t setlen = (static_cast<size_t>(nd) + 31) / 32 * 4;  // bytes written back
+      uint8_t in[520] = {}, ou[520] = {}, ex[520] = {};
+      uint8_t* sets[3] = {nullptr, nullptr, nullptr};
+      uint64_t set_addr[3] = {a[1], a[2], a[3]};
+      uint8_t* set_buf[3] = {in, ou, ex};
+      for (int k = 0; k < 3; ++k) {
+        if (!set_addr[k]) continue;
+        if (!guestmem::copyin(set_buf[k], set_addr[k], bitlen)) { *out = Sys::fail(d::EFAULT_); return true; }
+        sets[k] = set_buf[k];
+      }
       static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
       std::vector<struct pollfd> fds;
       for (int fd = 0; fd < nd; ++fd) {
@@ -711,20 +942,34 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int timeout = -1;
       if (a[4]) {
         int64_t sec;
-        memcpy(&sec, gp<uint8_t>(a[4]), 8);
+        if (!guestmem::copyin(&sec, a[4], 8)) { *out = Sys::fail(d::EFAULT_); return true; }
         int64_t sub = 0;
-        if (ps) memcpy(&sub, gp<uint8_t>(a[4]) + 8, 8);
-        else { int32_t us; memcpy(&us, gp<uint8_t>(a[4]) + 8, 4); sub = int64_t{us} * 1000; }
+        if (ps) {
+          if (!guestmem::copyin(&sub, a[4] + 8, 8)) { *out = Sys::fail(d::EFAULT_); return true; }
+        } else {
+          int32_t us;
+          if (!guestmem::copyin(&us, a[4] + 8, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+          sub = int64_t{us} * 1000;
+        }
         int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
         timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
       }
       int r = poll(fds.data(), fds.size(), timeout);
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
-        if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
+        if (sets[k]) memset(sets[k], 0, setlen);
+      auto flush_sets = [&]() {
+        for (int k = 0; k < 3; ++k)
+          if (sets[k] && !guestmem::copyout(set_addr[k], sets[k], setlen)) return false;
+        return true;
+      };
       int ready = 0;
       for (auto& f : fds) {
-        if (f.revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
+        if (f.revents & POLLNVAL) {
+          if (!flush_sets()) { *out = Sys::fail(d::EFAULT_); return true; }
+          *out = Sys::fail(d::EBADF_);
+          return true;
+        }
         for (int k = 0; k < 3; ++k) {
           // An error or hangup makes the descriptor readable and writable, as select reports it.
           short hit = k == 2 ? POLLPRI : static_cast<short>(kEv[k] | POLLERR | POLLHUP);
@@ -734,16 +979,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           }
         }
       }
+      if (!flush_sets()) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok(static_cast<uint64_t>(ready));
       return true;
     }
     case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
     case B_getdtablesize: *out = Sys::ok(1000); return true;
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo:
-      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+    case B_mkfifo: {
+      char gp0[path::kMax];
+      if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = path::resolve(gp0, false, hp))) { *out = Sys::fail(e); return true; }
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
+    }
     case B_pathconf: case B_fpathconf: {
       // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
       static const int64_t kVals[] = {0, 32767, 255, 255, 255, 1024, 512, 1, 0, 0, 0, 1, 1, 64};
@@ -768,7 +1017,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_shm_open: case B_shm_unlink: {
       // POSIX shared memory objects: files shared by every process through the host
       // file system.
-      const char* nm = gstr(a[0]);
+      char nm[path::kMax];
+      if (!guest_path(a[0], nm)) { *out = Sys::fail(d::EFAULT_); return true; }
       char safe[256];
       size_t k = 0;
       for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
@@ -785,7 +1035,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // POSIX named semaphores: a counter in a file every process can map, kept beside
       // the shared memory objects (so they too last until the next boot). The guest's
       // sem_t* is the descriptor.
-      const char* nm = gstr(a[0]);
+      char nm[path::kMax];
+      if (!guest_path(a[0], nm)) { *out = Sys::fail(d::EFAULT_); return true; }
       char safe[256];
       size_t k = 0;
       for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
@@ -873,10 +1124,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
+          // The record is packed into a host buffer (do_getattrlist in host mode)
+          // and only then copied out to the guest.
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false);
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
@@ -887,7 +1140,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
           memcpy(rec, &l32, 4);
-          memcpy(gp<uint8_t>(a[2] + used), rec, adv);
+          if (!guestmem::copyout(a[2] + used, rec, adv)) { *out = Sys::fail(d::EFAULT_); return true; }
           used += adv;
           ++count;
           pos = de->d_off;
@@ -901,36 +1154,60 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getxattr: case B_fgetxattr: {
       // (path|fd, name, value, size, position, options)
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      char dname[path::kMax];
+      if (!guest_path(a[1], dname)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = xattr_name(dname, nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      // The value is staged in a kernel buffer: the host caps xattr values at
+      // 64 KiB, so a guest size above that is clamped (the value itself is
+      // never larger, and a smaller guest buffer still gets ERANGE).
+      size_t want = a[3] < 65536 ? static_cast<size_t>(a[3]) : 65536;
+      std::vector<uint8_t> val(want);
       ssize_t r;
-      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
+      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, val.data(), want);
       else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+        char gp0[path::kMax];
+        if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if ((e = path::resolve(gp0, !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        r = (a[5] & 1) ? lgetxattr(hp, nm, val.data(), want) : getxattr(hp, nm, val.data(), want);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
-      *out = host(r);
+      if (r < 0) { *out = host(r); return true; }
+      if (a[3] > 0 && !guestmem::copyout(a[2], val.data(), static_cast<size_t>(r))) { *out = Sys::fail(d::EFAULT_); return true; }
+      *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
     }
     case B_setxattr: case B_fsetxattr: {
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      char dname[path::kMax];
+      if (!guest_path(a[1], dname)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = xattr_name(dname, nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      // The host caps xattr values at 64 KiB; a larger guest value is E2BIG
+      // without touching the guest buffer.
+      if (a[3] > 65536) { *out = Sys::fail(d::err(E2BIG)); return true; }
+      std::vector<uint8_t> val(static_cast<size_t>(a[3]));
+      if (a[3] && !guestmem::copyin(val.data(), a[2], static_cast<size_t>(a[3]))) { *out = Sys::fail(d::EFAULT_); return true; }
       int r;
-      if (n == B_fsetxattr) r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
+      if (n == B_fsetxattr) r = fsetxattr(static_cast<int>(a[0]), nm, val.data(), static_cast<size_t>(a[3]), 0);
       else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
-        r = setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        char gp0[path::kMax];
+        if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if ((e = path::resolve(gp0, !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        r = setxattr(hp, nm, val.data(), static_cast<size_t>(a[3]), 0);
       }
       *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      char dname[path::kMax];
+      if (!guest_path(a[1], dname)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if ((e = xattr_name(dname, nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
       if (n == B_fremovexattr) r = fremovexattr(static_cast<int>(a[0]), nm);
       else {
-        if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
+        char gp0[path::kMax];
+        if (!guest_path(a[0], gp0)) { *out = Sys::fail(d::EFAULT_); return true; }
+        if ((e = path::resolve(gp0, true, hp))) { *out = Sys::fail(e); return true; }
         r = removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
@@ -999,19 +1276,27 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_getgroups:
-      if (a[0] && a[1]) { uint32_t g0 = proc::cred().egid; memcpy(gp<uint8_t>(a[1]), &g0, 4); }
+      if (a[0] && a[1]) {
+        uint32_t g0 = proc::cred().egid;
+        if (!guestmem::copyout(a[1], g0)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
       *out = Sys::ok(1);
       return true;
     case B_getlogin:
-      if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
+      if (a[0] && a[1] >= 5) {
+        if (!guestmem::copyout(a[0], "root", 5)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
       *out = Sys::ok();
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
     case B_setpriority: *out = Sys::ok(); return true;
-    case B_mount: case B_unmount:
-      ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+    case B_mount: case B_unmount: {
+      char gp0[path::kMax];
+      const char* what = guest_path(n == B_mount ? a[1] : a[0], gp0) ? gp0 : "(bad path)";
+      ILOG(kMissing, "%s %s: pretended", bsd_name(n), what);
       *out = Sys::ok();
       return true;
+    }
     default:
       return false;
   }

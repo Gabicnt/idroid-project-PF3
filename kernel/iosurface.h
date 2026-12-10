@@ -31,6 +31,12 @@ struct Props {
   Plane planes[4];
 };
 
+// Fills in what the creator left out, the way IOSurface derives it.
+// Exported (not file-local) so the host test can call it: it is a pure
+// function of Props. Rejects a surface whose stride cannot hold a row
+// (#21) and any size that overflows.
+bool layout(Props& p);
+
 // Creates the shared table (first process, before any fork).
 void init();
 // Forgets this process's mappings (exec: the address space is gone).

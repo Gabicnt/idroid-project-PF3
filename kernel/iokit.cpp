@@ -685,33 +685,52 @@ uint32_t iterator_port(std::vector<int> items) {
 
 class Reader {
  public:
-  explicit Reader(const Request& rq) : p_(rq.data) {}
-  uint32_t u32() { uint32_t v; memcpy(&v, p_, 4); p_ += 4; return v; }
-  uint64_t u64() { uint64_t v; memcpy(&v, p_, 8); p_ += 8; return v; }
+  // Reads the inline data of a MIG request, never past its end (#19). A
+  // field that is not in the message reads as zero / empty, so a short
+  // message cannot make a handler act on bytes past the buffer. A count
+  // the sender chose is clamped to the bytes that are actually there, so a
+  // huge count cannot ask for a huge allocation or a huge copy either.
+  explicit Reader(const Request& rq) : p_(rq.data), end_(rq.data + rq.data_len) {}
+  uint32_t u32() {
+    uint32_t v = 0;
+    if (avail() >= 4) { memcpy(&v, p_, 4); p_ += 4; }
+    return v;
+  }
+  uint64_t u64() {
+    uint64_t v = 0;
+    if (avail() >= 8) { memcpy(&v, p_, 8); p_ += 8; }
+    return v;
+  }
   std::string cstr() {  // c_string[*:N]: offset, count, bytes (count includes the NUL)
     u32();
     uint32_t n = u32();
+    if (n > avail()) n = static_cast<uint32_t>(avail());
     std::string s(reinterpret_cast<const char*>(p_), n);
-    p_ += (n + 3) & ~3u;
+    advance((n + 3) & ~3u);
     while (!s.empty() && s.back() == 0) s.pop_back();
     return s;
   }
   std::string inband() {
     uint32_t n = u32();
+    if (n > avail()) n = static_cast<uint32_t>(avail());
     std::string s(reinterpret_cast<const char*>(p_), n);
-    p_ += (n + 3) & ~3u;
+    advance((n + 3) & ~3u);
     return s;
   }
   std::vector<uint64_t> scalars() {
     uint32_t n = u32();
+    if (n > avail() / 8) n = static_cast<uint32_t>(avail() / 8);
     std::vector<uint64_t> v(n);
     if (n) memcpy(v.data(), p_, n * 8ull);
-    p_ += n * 8ull;
+    advance(n * 8ull);
     return v;
   }
 
  private:
+  size_t avail() const { return p_ && end_ && p_ < end_ ? static_cast<size_t>(end_ - p_) : 0; }
+  void advance(size_t n) { p_ += n < avail() ? n : avail(); }
   const uint8_t* p_;
+  const uint8_t* end_;
 };
 
 bool parse_matching(const std::string& s, Value* m) {
@@ -799,9 +818,13 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4) {
-      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
-           lay.bytes_per_element);
+    // The stride must hold a full row of pixels (#21): a surface whose
+    // creation let an impossible stride through is barred here, before the
+    // panel link ever reads it. layout() is the first net; this is the second.
+    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4 ||
+        lay.bytes_per_row < static_cast<uint64_t>(w) * 4) {
+      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element, stride %llu", swap_id,
+           surface_id, w, h, lay.bytes_per_element, (unsigned long long)lay.bytes_per_row);
       iosurface::unhold(surface_id);
       return;
     }
@@ -810,7 +833,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, lay.alloc_size};
     }
     if (old) iosurface::unhold(old);
   }

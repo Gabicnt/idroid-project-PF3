@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "guestmem.h"
 #include "ipc.h"
 #include "log.h"
 #include "proc.h"
@@ -26,9 +27,6 @@ namespace {
 
 using namespace idroid::gen;
 namespace d = idroid::darwin;
-
-template <typename T>
-T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 
 std::atomic<uint64_t> g_next_coalition{100};
 
@@ -71,8 +69,9 @@ PersonaTable* personas() {
 }
 
 // Fileports: a descriptor sent in a Mach message (xpc_fd_create). The sender keeps a
-// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or, if
-// that is refused, reopens it through /proc, which works for files).
+// duplicate at a high descriptor; another process takes it over with pidfd_getfd (or,
+// on a kernel without pidfd (Linux 4.19), reopens it through /proc, which works for
+// regular files only — see fileport_makefd).
 struct Fileport { int32_t host_pid; int32_t fd; };
 struct FileportTable {
   shm::Lock lock;
@@ -97,8 +96,41 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
     t->f[idx] = {static_cast<int32_t>(getpid()), keep};
   }
   uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, idx);
-  memcpy(gp<uint8_t>(name_out), &name, 4);
+  if (!guestmem::copyout(name_out, name)) return Sys::fail(d::EFAULT_);
   return Sys::ok(0);
+}
+
+// pidfd availability, probed once: 0 unknown, 1 works, -1 absent. A kernel without
+// pidfd (Linux 4.19: pidfd_open is 5.3, pidfd_getfd 5.6) never gets the syscalls
+// retried — every cross-process fileport goes straight to the /proc fallback.
+std::atomic<int> g_pidfd_state{0};
+
+// Takes over descriptor `fd` of process `pid` with pidfd_getfd. Returns the new fd,
+// or -1 (errno set). Marks pidfd unavailable on ENOSYS so the caller stops trying.
+int pidfd_take(int pid, int fd) {
+  if (g_pidfd_state.load(std::memory_order_relaxed) < 0) {
+    errno = ENOSYS;
+    return -1;
+  }
+  int pfd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+  if (pfd < 0) {
+    int e = errno;
+    if (e == ENOSYS && g_pidfd_state.exchange(-1, std::memory_order_relaxed) == 0)
+      ILOG(kLoad, "pidfd_open unavailable (kernel < 5.3): fileports use /proc");
+    errno = e;
+    return -1;
+  }
+  int got = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fd, 0));
+  int e = errno;
+  close(pfd);
+  if (got < 0) {
+    if (e == ENOSYS && g_pidfd_state.exchange(-1, std::memory_order_relaxed) == 0)
+      ILOG(kLoad, "pidfd_getfd unavailable (kernel < 5.6): fileports use /proc");
+    errno = e;
+    return -1;
+  }
+  g_pidfd_state.store(1, std::memory_order_relaxed);
+  return got;
 }
 
 Sys fileport_makefd(uint32_t name) {
@@ -114,11 +146,14 @@ Sys fileport_makefd(uint32_t name) {
   if (fp.host_pid == getpid()) {
     fd = fcntl(fp.fd, F_DUPFD, 0);
   } else {
-    int pfd = static_cast<int>(syscall(SYS_pidfd_open, fp.host_pid, 0));
-    if (pfd >= 0) {
-      fd = static_cast<int>(syscall(SYS_pidfd_getfd, pfd, fp.fd, 0));
-      close(pfd);
-    }
+    // pidfd_getfd (Linux 5.6) retakes any descriptor with its rights. Without it
+    // (Linux 4.19) the fallback reopens through /proc, which works for regular
+    // files but not for memfd, pipes, sockets or eventfd: those cannot be reopened
+    // there (the same decision as memobj.cpp for memory entries, which live as
+    // files beside the root instead of memfd), so such a fileport fails cleanly
+    // here instead of killing the process. The failed kind is logged with the
+    // link's target, so a run's log measures how often each kind is asked for.
+    fd = pidfd_take(fp.host_pid, fp.fd);
     if (fd < 0) {
       char p[64];
       snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
@@ -127,8 +162,15 @@ Sys fileport_makefd(uint32_t name) {
     }
   }
   if (fd < 0) {
-    ILOG(kMissing, "fileport_makefd: pid %d fd %d: %s", fp.host_pid, fp.fd, strerror(errno));
-    return Sys::fail(d::err(errno));
+    int e = errno;
+    char target[128];
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/fd/%d", fp.host_pid, fp.fd);
+    ssize_t n = readlink(p, target, sizeof target - 1);
+    if (n >= 0) target[n] = 0;
+    ILOG(kMissing, "fileport_makefd: pid %d fd %d (%s): %s", fp.host_pid, fp.fd,
+         n >= 0 ? target : "?", strerror(e));
+    return Sys::fail(d::err(e));
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
@@ -140,8 +182,8 @@ Sys persona_call(const uint64_t* a) {
   if (!t) return Sys::fail(d::ENOMEM_);
   // The process an operation is about: the caller, a pid (PIDINFO) or an audit token's.
   int32_t about = proc::self_pid();
-  if (op == 6 && a[3]) memcpy(&about, gp<uint8_t>(a[3]), 4);
-  if (op == 10 && a[3]) memcpy(&about, gp<uint8_t>(a[3]) + 20, 4);
+  if (op == 6 && a[3] && !guestmem::copyin(&about, a[3], 4)) return Sys::fail(d::EFAULT_);
+  if (op == 10 && a[3] && !guestmem::copyin(&about, a[3] + 20, 4)) return Sys::fail(d::EFAULT_);
   uint32_t current = proc::persona_of_pid(about);
   shm::Hold h(t->lock);
   auto id_of = [&](int i) { uint32_t v; memcpy(&v, t->info[i] + 4, 4); return v; };
@@ -150,19 +192,19 @@ Sys persona_call(const uint64_t* a) {
     case 1: case 2: {  // ALLOC, PALLOC
       if (!a[2] || t->n >= 64) return Sys::fail(d::EINVAL_);
       uint8_t info[348];
-      memcpy(info, gp<uint8_t>(a[2]), sizeof info);
+      if (!guestmem::copyin(info, a[2], sizeof info)) return Sys::fail(d::EFAULT_);
       uint32_t id;
       memcpy(&id, info + 4, 4);
       if (id == 0 || id == 0xffffffffu) id = 1000 + t->next_id++;  // PERSONA_ID_NONE: kernel picks
       memcpy(info + 4, &id, 4);
       memcpy(t->info[t->n++], info, sizeof info);
-      if (a[3]) memcpy(gp<uint8_t>(a[3]), &id, 4);
+      if (a[3] && !guestmem::copyout(a[3], id)) return Sys::fail(d::EFAULT_);
       ILOG(kLoad, "persona alloc id %u type %d", id, type_of(t->n - 1));
       return Sys::ok(0);
     }
     case 3: {  // DEALLOC (id*)
       uint32_t id = 0;
-      if (a[3]) memcpy(&id, gp<uint8_t>(a[3]), 4);
+      if (a[3] && !guestmem::copyin(&id, a[3], 4)) return Sys::fail(d::EFAULT_);
       for (int i = 0; i < t->n; ++i)
         if (id_of(i) == id) { memmove(t->info[i], t->info[i + 1], 348 * (t->n - i - 1)); --t->n; return Sys::ok(0); }
       return Sys::fail(d::ESRCH_);
@@ -170,32 +212,35 @@ Sys persona_call(const uint64_t* a) {
     case 4: case 6: case 10: {  // GET (own id), PIDINFO (pid*), PIDINFO by audit token
       for (int i = 0; i < t->n; ++i) {
         if (id_of(i) != current) continue;
-        if (op == 4 && a[3]) memcpy(gp<uint8_t>(a[3]), &current, 4);
-        if (op != 4 && a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348);
+        if (op == 4 && a[3] && !guestmem::copyout(a[3], current)) return Sys::fail(d::EFAULT_);
+        if (op != 4 && a[2] && !guestmem::copyout(a[2], t->info[i], 348)) return Sys::fail(d::EFAULT_);
         return Sys::ok(0);
       }
       return Sys::fail(d::ESRCH_);  // no persona, or it is gone
     }
     case 5: {  // INFO (id*, 0: the caller's) -> info
       uint32_t id = 0;
-      if (a[3]) memcpy(&id, gp<uint8_t>(a[3]), 4);
+      if (a[3] && !guestmem::copyin(&id, a[3], 4)) return Sys::fail(d::EFAULT_);
       if (!id) id = current;
       for (int i = 0; i < t->n; ++i)
-        if (id_of(i) == id) { if (a[2]) memcpy(gp<uint8_t>(a[2]), t->info[i], 348); return Sys::ok(0); }
+        if (id_of(i) == id) { if (a[2] && !guestmem::copyout(a[2], t->info[i], 348)) return Sys::fail(d::EFAULT_); return Sys::ok(0); }
       return Sys::fail(d::ESRCH_);
     }
     case 7: case 9: {  // FIND (by name/uid in info), FIND_BY_TYPE (info->persona_type)
       int32_t want_type = -1;
-      if (op == 9 && a[2]) memcpy(&want_type, gp<uint8_t>(a[2]) + 8, 4);
+      if (op == 9 && a[2] && !guestmem::copyin(&want_type, a[2] + 8, 4)) return Sys::fail(d::EFAULT_);
       uint64_t cap = 0;
-      if (a[4]) memcpy(&cap, gp<uint8_t>(a[4]), 8);
+      if (a[4] && !guestmem::copyin(&cap, a[4], 8)) return Sys::fail(d::EFAULT_);
       uint64_t found = 0;
       for (int i = 0; i < t->n; ++i) {
         if (op == 9 && type_of(i) != want_type) continue;
-        if (a[3] && found < cap) { uint32_t id = id_of(i); memcpy(gp<uint8_t>(a[3]) + 4 * found, &id, 4); }
+        if (a[3] && found < cap) {
+          uint32_t id = id_of(i);
+          if (!guestmem::copyout(a[3] + 4 * found, id)) return Sys::fail(d::EFAULT_);
+        }
         ++found;
       }
-      if (a[4]) memcpy(gp<uint8_t>(a[4]), &found, 8);
+      if (a[4] && !guestmem::copyout(a[4], found)) return Sys::fail(d::EFAULT_);
       return Sys::ok(0);
     }
     default:
@@ -225,10 +270,14 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           return true;
       }
     }
-    case B_memorystatus_get_level:
-      if (a[0]) { int32_t lvl = 80; memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
+    case B_memorystatus_get_level: {
+      if (a[0]) {
+        int32_t lvl = 80;
+        if (!guestmem::copyout(a[0], lvl)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
       *out = Sys::ok();
       return true;
+    }
     case B_proc_rlimit_control:
     case B_process_policy:
     case B_proc_uuid_policy:
@@ -261,11 +310,11 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         case 4: {  // CREATE2: struct work_interval_create_params, in/out
           if (!a[2] || a[3] < sizeof(CreateParams)) { *out = Sys::fail(d::EINVAL_); return true; }
           CreateParams p;
-          memcpy(&p, gp<uint8_t>(a[2]), sizeof p);
+          if (!guestmem::copyin(&p, a[2], sizeof p)) { *out = Sys::fail(d::EFAULT_); return true; }
           static std::atomic<uint32_t> next{1};
           p.id = static_cast<uint64_t>(getpid()) << 32 | next.fetch_add(1);
           p.port = (p.flags & 0x1 /*JOINABLE*/) ? ipc::kobject_port(mig::Kobj::kWorkInterval, p.flags) : 0;
-          memcpy(gp<uint8_t>(a[2]), &p, sizeof p);
+          if (!guestmem::copyout(a[2], p)) { *out = Sys::fail(d::EFAULT_); return true; }
           *out = Sys::ok(0);
           return true;
         }
@@ -277,7 +326,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
             return true;
           }
           CreateParams p{0, static_cast<uint32_t>(a[1]), static_cast<uint32_t>(flags)};
-          memcpy(gp<uint8_t>(a[2]), &p, sizeof p);
+          if (!guestmem::copyout(a[2], p)) { *out = Sys::fail(d::EFAULT_); return true; }
           *out = Sys::ok(0);
           return true;
         }
@@ -295,7 +344,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       thread_local int32_t t_iopol[32]{};
       if (!a[1]) { *out = Sys::fail(d::EFAULT_); return true; }
       int32_t p[3];
-      memcpy(p, gp<uint8_t>(a[1]), sizeof p);
+      if (!guestmem::copyin(p, a[1], sizeof p)) { *out = Sys::fail(d::EFAULT_); return true; }
       int32_t scope = p[0], type = p[1], policy = p[2];
       if (scope < 0 || scope > 2 || type < 0 || type >= 32) { *out = Sys::fail(d::EINVAL_); return true; }
       if (a[0] == 2) {
@@ -303,7 +352,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         else g_iopol[scope][type].store(policy, std::memory_order_relaxed);
       } else if (a[0] == 1) {
         int32_t v = scope == 1 ? t_iopol[type] : g_iopol[scope][type].load(std::memory_order_relaxed);
-        memcpy(gp<uint8_t>(a[1]) + 8, &v, 4);
+        if (!guestmem::copyout(a[1] + 8, v)) { *out = Sys::fail(d::EFAULT_); return true; }
       } else {
         *out = Sys::fail(d::EINVAL_);
         return true;
@@ -315,7 +364,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (operation, uint64_t* cid, flags): CREATE 1 returns a new id
       if (a[0] == 1 && a[1]) {
         uint64_t id = g_next_coalition.fetch_add(1);
-        memcpy(gp<uint8_t>(a[1]), &id, 8);
+        if (!guestmem::copyout(a[1], id)) { *out = Sys::fail(d::EFAULT_); return true; }
       }
       *out = Sys::ok(0);
       return true;
@@ -339,7 +388,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions
       return true;
     case B_getaudit_addr:
-      if (a[0] && a[1]) memset(gp<uint8_t>(a[0]), 0, a[1]);
+      if (a[0] && a[1] && !guestmem::guest_zero(a[0], a[1])) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_kas_info:
@@ -354,31 +403,35 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(0);
       return true;
     case B_thread_selfcounts:
-      if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
+      if (a[1] && a[2] && !guestmem::guest_zero(a[1], a[2])) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
-    case B_os_fault_with_payload:
+    case B_os_fault_with_payload: {
+      // The payload is a guest string, read only for the log.
+      char payload[256] = {};
+      if (a[4]) guestmem::copyinstr(payload, a[4], sizeof payload);
       logf("ikernel: os_fault_with_payload ns %llu code %#llx: %s", (unsigned long long)a[0],
-           (unsigned long long)a[1], a[4] ? reinterpret_cast<const char*>(a[4]) : "");
+           (unsigned long long)a[1], a[4] ? payload : "");
       *out = Sys::ok();
       return true;
+    }
     case B_gethostuuid: {
       // (uuid_t, timespec*): the platform UUID (IOPlatformUUID)
       static const uint8_t kUuid[16] = {0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A,
                                         0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01};
-      memcpy(gp<uint8_t>(a[0]), kUuid, 16);
+      if (!guestmem::copyout(a[0], kUuid, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     }
     case B_getrusage:
-      if (a[1]) memset(gp<uint8_t>(a[1]), 0, 144);
+      if (a[1] && !guestmem::guest_zero(a[1], 144)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_setrlimit:
       *out = Sys::ok();
       return true;
     case B_sigpending:
-      if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
+      if (a[0] && !guestmem::guest_zero(a[0], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
     case B_task_read_for_pid:

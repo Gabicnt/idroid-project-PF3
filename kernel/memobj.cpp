@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "cow_map.h"
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
@@ -51,20 +52,12 @@ struct Table {
 
 Table* g;
 
-// Per-process cache of memory-entry mappings and write-protected CoW snapshot ranges.
-// Protected by an async-signal-safe spinlock that is NEVER held across guest memory
-// dereferences, so on_write_fault() can safely acquire it from SIGSEGV context.
-struct LocalMap {
-  uint64_t lo, hi;
-  int entry_id;       // > 0: mem-<entry_id>; 0: transient write-guard during snapshot copy
-  uint64_t file_off;  // offset into mem-<entry_id>
-  int orig_prot;      // logical guest protection
-  bool cow_ro;        // true => host mapping is write-protected (orig_prot & ~PROT_WRITE)
-  bool shared;        // true => MAP_SHARED on mutable mem-<entry_id>
-  bool immutable;     // true => entry_id is an immutable CoW snapshot
-};
+// The sorted CoW map (kernel/cow_map.h): ranges are kept sorted by `lo` and
+// looked up by binary search, so a fault costs O(log 512) instead of O(512).
+// The array is only ever touched under LocalGuard.
+using LocalMap = cow_map::Range;
 
-constexpr int kLocalMaps = 512;
+constexpr int kLocalMaps = cow_map::kMax;
 LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
 std::atomic_flag g_local_lock = ATOMIC_FLAG_INIT;
@@ -76,51 +69,86 @@ struct LocalGuard {
   ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
 };
 
+// Index of the LocalMap covering `addr`, or -1 (binary search; caller holds
+// LocalGuard).
+inline int find_covering_locked(uint64_t addr) {
+  return cow_map::find_covering(g_local, g_local_used, addr);
+}
+
+// Index of the first LocalMap that can overlap [lo, hi), or -1 (binary
+// search; caller holds LocalGuard). Scan forward while g_local[i].lo < hi.
+inline int find_first_overlap_locked(uint64_t lo, uint64_t hi) {
+  return cow_map::find_first_overlap(g_local, g_local_used, lo, hi);
+}
+
 inline void erase_slot_locked(int i) {
   if (i < 0 || i >= g_local_used) return;
   if (g_local[i].cow_ro) g_cow_count.fetch_sub(1, std::memory_order_relaxed);
-  --g_local_used;
-  if (i < g_local_used) g_local[i] = g_local[g_local_used];
-  g_local[g_local_used] = {};
+  cow_map::erase(g_local, &g_local_used, i);
   g_local_count.store(static_cast<uint32_t>(g_local_used), std::memory_order_relaxed);
 }
 
 bool insert_slot_locked(const LocalMap& m) {
-  if (g_local_used >= kLocalMaps) {
-    // Evict a non-write-protected entry (safe: only loses fast-path reuse hint).
-    int victim = -1;
-    for (int i = 0; i < g_local_used; ++i) {
-      if (!g_local[i].cow_ro) {
-        victim = i;
-        break;
-      }
-    }
-    if (victim < 0) return false;
-    erase_slot_locked(victim);
-  }
-  g_local[g_local_used++] = m;
+  if (!cow_map::insert(g_local, &g_local_used, m)) return false;
   g_local_count.store(static_cast<uint32_t>(g_local_used), std::memory_order_relaxed);
   if (m.cow_ro) g_cow_count.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
+// Removes [lo, hi) from the map at index i (which must be identical to
+// `expected` and cover the range), keeping the still-protected remainders.
+// The split happens only when the map is unchanged since the caller snapshotted
+// it (revalidation after an mprotect done outside the lock); otherwise the
+// range was already handled by another thread and nothing is changed.
+// Caller holds LocalGuard.
+bool split_out_locked(int i, const LocalMap& expected, uint64_t lo, uint64_t hi) {
+  if (i < 0 || i >= g_local_used) return false;
+  LocalMap m = g_local[i];
+  if (!cow_map::same(m, expected)) return false;
+  if (m.lo > lo || m.hi < hi) return false;
+  erase_slot_locked(i);
+  if (m.lo < lo) {
+    LocalMap left = m;
+    left.hi = lo;
+    if (!insert_slot_locked(left) && left.cow_ro && (left.orig_prot & PROT_WRITE)) {
+      // Unreachable (a slot just freed); last resort so no writable page is
+      // ever left write-protected without a LocalMap entry.
+      mprotect(reinterpret_cast<void*>(left.lo), left.hi - left.lo, left.orig_prot);
+    }
+  }
+  if (hi < m.hi) {
+    LocalMap right = m;
+    right.lo = hi;
+    right.file_off += (hi - m.lo);
+    if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
+      // Unreachable (a slot just freed); last resort so no writable page is
+      // ever left write-protected without a LocalMap entry.
+      mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+    }
+  }
+  return true;
+}
+
 // Removes or splits any LocalMap overlapping [lo, hi). If splitting a cow_ro entry cannot
 // allocate a slot for the surviving right tail, unprotects that tail so no writable page
-// is ever left write-protected without a LocalMap entry.
+// is ever left write-protected without a LocalMap entry. Caller holds LocalGuard.
 void remove_overlap_locked(uint64_t lo, uint64_t hi) {
   if (hi <= lo || g_local_used == 0) return;
-  for (int i = g_local_used - 1; i >= 0; --i) {
-    if (i >= g_local_used) continue;
+  // The array is sorted, so every overlap follows the first one; erasing one
+  // shifts the next into its place, so the same index is re-examined.
+  int i = find_first_overlap_locked(lo, hi);
+  while (i >= 0 && i < g_local_used && g_local[i].lo < hi) {
     LocalMap& m = g_local[i];
-    if (m.hi <= lo || m.lo >= hi) continue;
     if (lo <= m.lo && hi >= m.hi) {
       erase_slot_locked(i);
     } else if (lo <= m.lo) {
       uint64_t delta = hi - m.lo;
       m.lo = hi;
       m.file_off += delta;
+      ++i;
     } else if (hi >= m.hi) {
       m.hi = lo;
+      ++i;
     } else {
       LocalMap right = m;
       right.lo = hi;
@@ -129,6 +157,7 @@ void remove_overlap_locked(uint64_t lo, uint64_t hi) {
       if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
         mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
       }
+      ++i;
     }
   }
 }
@@ -373,14 +402,13 @@ bool map_info(uint64_t addr, MapInfo* out) {
 
 // Fast lookup of a local memory-entry mapping covering [addr, addr + len).
 bool find_local_covering(uint64_t addr, uint64_t len, LocalMap* out) {
-  if (g_local_count.load(std::memory_order_relaxed) == 0) return false;
   LocalGuard lg;
-  for (int i = 0; i < g_local_used; ++i) {
-    const LocalMap& m = g_local[i];
-    if (m.entry_id > 0 && m.lo <= addr && addr + len <= m.hi) {
-      *out = m;
-      return true;
-    }
+  int i = find_covering_locked(addr);
+  if (i < 0) return false;
+  const LocalMap& m = g_local[i];
+  if (m.entry_id > 0 && addr + len <= m.hi) {
+    *out = m;
+    return true;
   }
   return false;
 }
@@ -581,14 +609,10 @@ bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
 // concurrent write invalidated the guard during the snapshot copy.
 void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_prot) {
   LocalGuard lg;
-  int slot = -1;
-  for (int i = 0; i < g_local_used; ++i) {
-    if (g_local[i].lo == addr && g_local[i].hi == addr + len && g_local[i].entry_id == 0 && g_local[i].cow_ro) {
-      slot = i;
-      break;
-    }
-  }
-  if (slot < 0) return;  // Concurrent writer already dirtied and unprotected the range.
+  int slot = find_covering_locked(addr);
+  if (slot < 0 || g_local[slot].lo != addr || g_local[slot].hi != addr + len ||
+      g_local[slot].entry_id != 0 || !g_local[slot].cow_ro)
+    return;  // Concurrent writer already dirtied and unprotected the range.
   int ro_prot = orig_prot & ~PROT_WRITE;
   void* r = mmap(reinterpret_cast<void*>(addr), len, ro_prot, MAP_PRIVATE | MAP_FIXED, fd, 0);
   if (r == MAP_FAILED) {
@@ -603,13 +627,12 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
 
 void abort_cow_guard(uint64_t addr, uint64_t len) {
   LocalGuard lg;
-  for (int i = 0; i < g_local_used; ++i) {
-    if (g_local[i].lo == addr && g_local[i].hi == addr + len && g_local[i].entry_id == 0 && g_local[i].cow_ro) {
-      int orig = g_local[i].orig_prot;
-      erase_slot_locked(i);
-      if (orig & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig);
-      return;
-    }
+  int slot = find_covering_locked(addr);
+  if (slot >= 0 && g_local[slot].lo == addr && g_local[slot].hi == addr + len &&
+      g_local[slot].entry_id == 0 && g_local[slot].cow_ro) {
+    int orig = g_local[slot].orig_prot;
+    erase_slot_locked(slot);
+    if (orig & PROT_WRITE) mprotect(reinterpret_cast<void*>(addr), len, orig);
   }
 }
 
@@ -634,49 +657,106 @@ void port_gone(uint64_t index) {
 }
 
 bool on_write_fault(uint64_t addr) {
-  if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
-  LocalGuard lg;
-  for (int i = 0; i < g_local_used; ++i) {
-    LocalMap& m = g_local[i];
-    if (m.cow_ro && addr >= m.lo && addr < m.hi) {
-      if (!(m.orig_prot & PROT_WRITE)) return false;
-      uint64_t lo = m.lo, hi = m.hi;
-      int prot = m.orig_prot;
-      erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(lo), hi - lo, prot);
-      return true;
+  uint64_t page = addr & ~(kHostPage - 1);
+  // Resolve against the map as it is now; if another thread changed it while
+  // the mprotect was in flight, discard the snapshot and try again against
+  // the new map (Linux "discard and restart"). The page is made writable by
+  // the mprotect below, so returning true after the bounded retries is safe:
+  // the retry succeeds. Never re-protect the page here: a re-protect can race
+  // another thread's split and leave the page read-only with no map tracking
+  // it, which no later fault can resolve (the next fault finds no map and the
+  // page is still read-only).
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    LocalMap snap;
+    {
+      LocalGuard lg;
+      int i = find_covering_locked(addr);
+      if (i < 0 || !g_local[i].cow_ro) {
+        // No CoW map covers the address. Either another thread already resolved
+        // this page (it is writable now) or the guest wrote to a page that was
+        // never a CoW snapshot (a genuine segfault). Tell them apart by the
+        // page's actual host protection: writable => already resolved, so the
+        // retry succeeds; otherwise the fault is real. (Reading /proc/self/maps
+        // here is the rare fallback path, not the hot fault path; open/read are
+        // async-signal-safe and the parse works on stack buffers.)
+        MapInfo mi;
+        if (map_info(addr, &mi) && (mi.prot & PROT_WRITE)) return true;
+        return false;
+      }
+      if (!(g_local[i].orig_prot & PROT_WRITE)) return false;  // Genuinely read-only page.
+      snap = g_local[i];
+    }
+    // Unprotect only the faulting page, outside the lock, so a concurrent fault
+    // on another page of the same range does not serialize behind this mprotect
+    // (which is a syscall with a TLB shootdown).
+    mprotect(reinterpret_cast<void*>(page), kHostPage, snap.orig_prot);
+    {
+      LocalGuard lg;
+      int i = find_covering_locked(addr);
+      if (i < 0) return true;  // Gone: another thread resolved it, or it was unmapped.
+      if (cow_map::same(g_local[i], snap)) {
+        split_out_locked(i, snap, page, page + kHostPage);
+        return true;
+      }
+      // A different map covers the page now (another thread split a different
+      // page out of the same range). Loop and resolve against the new map.
     }
   }
-  return false;
+  // The map kept changing under us; the page is writable from the mprotect
+  // above, so the retry succeeds. (The map may still claim the page is
+  // protected; the next fault or prepare_write on it re-resolves it.)
+  return true;
 }
 
 bool prepare_write(uint64_t addr, uint64_t len) {
-  if (!len || g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+  if (!len) return false;
   uint64_t hi = addr + len;
   if (hi < addr) return false;
   bool changed = false;
-  LocalGuard lg;
-  for (int i = g_local_used - 1; i >= 0; --i) {
-    LocalMap& m = g_local[i];
-    if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
-      uint64_t mlo = m.lo, mhi = m.hi;
-      int prot = m.orig_prot;
-      erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot);
-      changed = true;
+  // One map at a time: snapshot it, unprotect only the part that will be written
+  // (outside the lock), then revalidate and split out just that part. Repeat
+  // until no overlapping cow_ro map remains. A map that changed under us is left
+  // alone: the host write is imminent and unconditional, so re-protecting it here
+  // would make the host write itself fault; the next prepare_write (or fault) on
+  // that page finds the new map and resolves it. The window is a concurrent
+  // unmap/remap of the exact pages being written (a race in the guest itself).
+  for (;;) {
+    LocalMap snap;
+    uint64_t ulo, uhi;
+    bool found = false;
+    {
+      LocalGuard lg;
+      // Scan forward from the first overlap; skip maps that are not writable
+      // CoW ranges (a plain shared mapping does not write-protect).
+      for (int i = find_first_overlap_locked(addr, hi);
+           i >= 0 && i < g_local_used && g_local[i].lo < hi; ++i) {
+        const LocalMap& m = g_local[i];
+        if (!m.cow_ro || !(m.orig_prot & PROT_WRITE)) continue;
+        snap = m;
+        ulo = std::max(m.lo, addr);
+        uhi = std::min(m.hi, hi);
+        found = true;
+        break;
+      }
     }
+    if (!found) break;
+    mprotect(reinterpret_cast<void*>(ulo), uhi - ulo, snap.orig_prot);
+    changed = true;
+    LocalGuard lg;
+    int i = find_covering_locked(ulo);
+    if (i >= 0 && cow_map::same(g_local[i], snap)) split_out_locked(i, snap, ulo, uhi);
   }
   return changed;
 }
 
 void on_unmap(uint64_t addr, uint64_t len) {
-  if (!len || g_local_count.load(std::memory_order_relaxed) == 0) return;
+  if (!len) return;
   LocalGuard lg;
   remove_overlap_locked(addr, addr + len);
 }
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
-  if (!len || g_local_count.load(std::memory_order_relaxed) == 0) return;
+  if (!len) return;
   uint64_t lo = addr, hi = addr + len;
   LocalGuard lg;
   if ((new_prot & PROT_WRITE) || !(new_prot & PROT_READ)) {
@@ -733,12 +813,9 @@ void reset_lock_after_fork() {
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
-  if (g_cow_count.load(std::memory_order_relaxed) == 0) return host_prot;
   LocalGuard lg;
-  for (int i = 0; i < g_local_used; ++i) {
-    const LocalMap& m = g_local[i];
-    if (m.cow_ro && addr >= m.lo && addr < m.hi) return m.orig_prot;
-  }
+  int i = find_covering_locked(addr);
+  if (i >= 0 && g_local[i].cow_ro) return g_local[i].orig_prot;
   return host_prot;
 }
 

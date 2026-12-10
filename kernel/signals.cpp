@@ -26,6 +26,7 @@
 
 #include "isa_compat.h"
 #include "kevent.h"
+#include "guestmem.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -312,9 +313,20 @@ ThreadHost* thread_prepare() {
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
   // with them cannot run the cache with its keys on, which needs Linux 5.13 to turn off.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
-    fatal("the processor has pointer authentication, and its keys cannot be turned off "
-          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later)");
+  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0) {
+    if (getauxval(AT_HWCAP) & HWCAP_PACA)
+      fatal("the processor has pointer authentication, and its keys cannot be turned off "
+            "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later)");
+    // On a kernel without the prctl (Linux < 5.13) or a CPU without PAuth (SD870)
+    // there is no key to switch off, so a failure is expected and harmless — and
+    // logged once, not on every thread this prepares (thread_prepare runs per
+    // guest thread, so a per-call log would flood the log on 4.19). Nothing
+    // depends on this prctl having worked: the only PAuth advertisement is the
+    // commpage's HWCAP_PACA bit, read from AT_HWCAP, not from here.
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+      ILOG(kLoad, "PR_PAC_SET_ENABLED_KEYS failed (no PAuth or kernel < 5.13)");
+  }
   return th;
 }
 
@@ -566,7 +578,7 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
 
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_enter(th, uc);
-  trap::dispatch(uc);
+  trap::dispatch(uc, false);  // fast-svc trampoline: no seccomp trap happened
   call_leave(th, uc);
 }
 
@@ -591,6 +603,15 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault inside a guarded guest-memory copy (guestmem::copyin/copyout/
+  // copyinstr): the faulting address is a guest address the copy was reading
+  // or writing. It longjmps back to the copy, which returns EFAULT for the
+  // syscall, instead of killing the process. This runs before the host-fault
+  // check below on purpose: the faulting pc is host code (the memcpy), so
+  // without this the copy would die as a "host fault". A fault on a host
+  // address inside a copy is still a host bug and falls through.
+  if (sig == SIGSEGV || sig == SIGBUS)
+    guestmem::guarded_copy_fault(reinterpret_cast<uint64_t>(si->si_addr));
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
@@ -613,7 +634,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
       if (th) call_enter(th, uc);
-      trap::dispatch(uc);
+      trap::dispatch(uc, true);  // seccomp trap: counts toward the residual rate
       if (th) call_leave(th, uc);
       return;
     }
