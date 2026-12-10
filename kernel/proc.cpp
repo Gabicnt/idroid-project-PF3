@@ -15,10 +15,13 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 
 #include "commpage.h"
+#include "guestio.h"
+#include "guestmem.h"
 #include "darwin.h"
 #include "ipc.h"
 #include "kevent.h"
@@ -41,6 +44,8 @@ const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
+
+using namespace idroid::guestio;  // copy_strings/copy_guest_string (#17)
 constexpr int kMaxProcs = 512;
 
 struct Proc {
@@ -105,7 +110,6 @@ Proc* by_host_pid(int32_t hp) {
   return nullptr;
 }
 
-// Copies a NULL-terminated guest string array into the host heap.
 // True when --only names this program (or is not given).
 bool only_matches(const char* gpath) {
   if (!g_log_only[0]) return true;
@@ -130,17 +134,6 @@ int guest_env(const char* gpath, const char** out) {
     for (int i = 0; i < g_nguest_env; ++i) out[n++] = g_guest_env[i];
   if (g_panel_env) out[n++] = g_panel_env;
   return n;
-}
-
-// `extra`: strings appended to the copy (--guest-env, for every program's environment).
-char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
-  const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
-  size_t n = 0;
-  while (v && v[n]) ++n;
-  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
-  for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
-  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
-  return r;
 }
 
 const int kSigMap[][2] = {  // Darwin, Linux (those that differ)
@@ -356,7 +349,8 @@ bool poll_children() {
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[1]);
+  char gpath[path::kMax];
+  if (!guestmem::copyinstr(gpath, a[1], sizeof gpath)) return trap::Sys::fail(d::EFAULT_);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
 
@@ -368,7 +362,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   if (a[2]) {
-    const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
+    // _posix_spawn_args_desc, 12 words: the fields read below are
+    // [1] attr, [3] file actions, [5] port actions, [6]/[7] mac policy
+    // extensions size/pointer, [10]/[11] persona size/pointer.
+    uint64_t desc[12];
+    if (!guestmem::copyin(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     uint64_t attr = desc[1];
     fa = desc[3];
     pa = desc[5];
@@ -376,31 +374,34 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
       // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
       // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
-      const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
+      uint64_t mx = desc[7];
       int32_t count;
-      memcpy(&count, mx + 4, 4);
+      if (!guestmem::copyin(&count, mx + 4, 4)) return trap::Sys::fail(d::EFAULT_);
       for (int32_t i = 0; i < count && 8 + (i + 1) * 144ull <= desc[6]; ++i) {
-        const uint8_t* ent = mx + 8 + i * 144ull;
+        uint8_t ent[144];
+        if (!guestmem::copyin(ent, mx + 8 + i * 144ull, sizeof ent)) return trap::Sys::fail(d::EFAULT_);
         if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
           spawn_sandbox = true;
           uint64_t sdata = 0, slen = 0;
           memcpy(&sdata, ent + 128, 8);
           memcpy(&slen, ent + 136, 8);
-          if (sdata && slen > 0x50 && vm::range_in_guest(sdata, 0x51)) {
+          if (sdata && slen > 0x50) {
             uint32_t clen = 0;
-            memcpy(&clen, reinterpret_cast<const void*>(sdata + 0x0c), 4);
-            if (clen > 0 && clen < sizeof(spawn_container) && 0x50ull + clen <= slen &&
-                vm::range_in_guest(sdata + 0x50, clen)) {
-              memcpy(spawn_container, reinterpret_cast<const void*>(sdata + 0x50), clen);
-              spawn_container[clen] = 0;
+            bool have_clen = guestmem::copyin(&clen, sdata + 0x0c, 4);
+            if (have_clen && clen > 0 && clen < sizeof(spawn_container) && 0x50ull + clen <= slen) {
+              if (guestmem::copyin(spawn_container, sdata + 0x50, clen)) spawn_container[clen] = 0;
             } else {
-              const char* cp = reinterpret_cast<const char*>(sdata + 0x50);
-              if (cp[0] == '/') {
-                uint64_t maxn = slen - 0x50;
-                if (maxn >= sizeof(spawn_container)) maxn = sizeof(spawn_container) - 1;
-                size_t n = strnlen(cp, static_cast<size_t>(maxn));
-                memcpy(spawn_container, cp, n);
-                spawn_container[n] = 0;
+              // Fallback: the container path as a NUL-terminated string.
+              uint64_t maxn = slen - 0x50;
+              if (maxn >= sizeof(spawn_container)) maxn = sizeof(spawn_container) - 1;
+              char tmp[512];
+              if (guestmem::copyin(tmp, sdata + 0x50, static_cast<size_t>(maxn))) {
+                tmp[maxn] = 0;
+                size_t n = strnlen(tmp, static_cast<size_t>(maxn));
+                if (n > 0 && tmp[0] == '/') {
+                  memcpy(spawn_container, tmp, n);
+                  spawn_container[n] = 0;
+                }
               }
             }
           }
@@ -409,22 +410,27 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (desc[10] >= 16 && desc[11]) {
       // _posix_spawn_persona_info: id, flags, uid, gid, ...
-      memcpy(persona, reinterpret_cast<void*>(desc[11]), 16);
+      if (!guestmem::copyin(persona, desc[11], 16)) return trap::Sys::fail(d::EFAULT_);
       have_persona = true;
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
     }
     if (attr) {
-      memcpy(&flags, reinterpret_cast<void*>(attr), 2);
-      memcpy(&sigmask, reinterpret_cast<uint8_t*>(attr) + 8, 4);
+      if (!guestmem::copyin(&flags, attr, 2) ||
+          !guestmem::copyin(&sigmask, attr + 8, 4)) return trap::Sys::fail(d::EFAULT_);
     }
   }
   (void)sigmask;
   bool setexec = flags & 0x40;
-  char** argv = copy_strings(a[3]);
+  char** argv = nullptr;
+  char** envp = nullptr;
   const char* added[17];
   const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[4], added, nadded);
+  if (!copy_strings(a[3], &argv) || !copy_strings(a[4], &envp, added, nadded)) {
+    for (char** s = argv; s && *s; ++s) free(*s);
+    free(argv);
+    return trap::Sys::fail(d::EFAULT_);
+  }
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -490,9 +496,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
   if (pa) {
     int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
+    if (!guestmem::copyin(&count, pa + 4, 4)) return trap::Sys::fail(d::EFAULT_);
     for (int i = 0; i < count && i < 64; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
+      uint8_t act[24];
+      if (!guestmem::copyin(act, pa + 8 + i * 24, sizeof act)) return trap::Sys::fail(d::EFAULT_);
       int type, which;
       uint32_t port;
       memcpy(&type, act, 4);
@@ -512,7 +519,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = host;
     }
-    if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
+    if (a[0] && !guestmem::copyout(a[0], &pid, 4)) return trap::Sys::fail(d::EFAULT_);
     for (char** s = argv; *s; ++s) free(*s);
     for (char** s = envp; *s; ++s) free(*s);
     free(argv);
@@ -536,13 +543,23 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
   }
-  // File actions.
+  // File actions. Each action is a 1040-byte struct with the path at
+  // the end; it is copied into a kernel buffer first, and NUL-terminated
+  // at the last byte so the path inside it cannot run past the buffer.
+  // This runs in the child after fork, so a bad action cannot return an
+  // error to the guest: the child exits instead (the parent already
+  // reported the spawn).
   bool keep[1025] = {};
   if (fa) {
     int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
+    if (!guestmem::copyin(&count, fa + 4, 4)) { ILOG(kMissing, "posix_spawn: bad file actions"); _exit(1); }
     for (int i = 0; i < count && i < 256; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + i * 1040;
+      uint8_t act[1040];
+      if (!guestmem::copyin(act, fa + 8 + i * 1040, sizeof act)) {
+        ILOG(kMissing, "posix_spawn: bad file action %d", i);
+        _exit(1);
+      }
+      act[sizeof act - 1] = 0;
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
@@ -645,15 +662,21 @@ trap::Sys fork() {
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[0]);
+  char gpath[path::kMax];
+  if (!guestmem::copyinstr(gpath, a[0], sizeof gpath)) return trap::Sys::fail(d::EFAULT_);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
-  char** argv = copy_strings(a[1]);
+  char** argv = nullptr;
+  char** envp = nullptr;
   const char* added[17];
   const int nadded = guest_env(gpath, added);
-  char** envp = copy_strings(a[2], added, nadded);
+  if (!copy_strings(a[1], &argv) || !copy_strings(a[2], &envp, added, nadded)) {
+    for (char** s = argv; s && *s; ++s) free(*s);
+    free(argv);
+    return trap::Sys::fail(d::EFAULT_);
+  }
   // Other threads of the old image end with it (exec keeps only the calling thread).
   threads::kill_others();
   threads::reset_after_fork();
@@ -781,8 +804,8 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   }
   if (reap_task >= 0) ipc::task_destroy(reap_task);  // when the child could not (killed)
   int dst = wait_status_to_darwin(st);
-  if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
-  if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+  if (a[1] && !guestmem::copyout(a[1], &dst, 4)) return trap::Sys::fail(d::EFAULT_);
+  if (a[3] && !guestmem::guest_zero(a[3], 144)) return trap::Sys::fail(d::EFAULT_);
   return trap::Sys::ok(static_cast<uint64_t>(out_pid));
 }
 

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <poll.h>
@@ -125,6 +126,60 @@ inline ssize_t guest_readv(int fd, uint64_t iov_addr, int cnt) {
     if (static_cast<size_t>(r) < v[i].iov_len) break;
   }
   return static_cast<ssize_t>(done);
+}
+
+// Copies a guest string into a heap string. False when the address is
+// bad or the string has no NUL within MAX_ARG_STRLEN (128 KiB). The first
+// try is a stack buffer; a string that is only long (not bad) retries
+// bigger.
+inline bool copy_guest_string(uint64_t addr, char** out) {
+  char tmp[4096];
+  if (guestmem::copyinstr(tmp, addr, sizeof tmp)) {
+    *out = strdup(tmp);
+    return *out != nullptr;
+  }
+  std::vector<char> big(128 << 10);
+  if (!guestmem::copyinstr(big.data(), addr, big.size())) return false;
+  *out = strdup(big.data());
+  return *out != nullptr;
+}
+
+// Copies a NULL-terminated guest string array (argv/envp) into the host
+// heap, plus `extra` strings appended. The pointer array is read in one
+// by one until NULL (capped: an array without a NULL must not loop
+// forever), then each string by copyinstr. False (EFAULT) when the array
+// or any string is not a readable guest address; on failure nothing is
+// returned and anything allocated so far is freed.
+inline bool copy_strings(uint64_t arr, char*** out, const char* const* extra = nullptr,
+                         int nextra = 0) {
+  constexpr size_t kMaxArgs = 4096;
+  uint64_t ptrs[kMaxArgs];
+  size_t n = 0;
+  if (arr) {
+    while (n < kMaxArgs) {
+      uint64_t p;
+      if (!guestmem::copyin(&p, arr + n * 8, 8)) return false;
+      if (!p) break;
+      ptrs[n++] = p;
+    }
+    if (n == kMaxArgs) return false;
+  }
+  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
+  if (!r) return false;
+  auto fail = [&]() {
+    for (size_t j = 0; j < n + nextra; ++j) free(r[j]);
+    free(r);
+    return false;
+  };
+  for (size_t i = 0; i < n; ++i)
+    if (!copy_guest_string(ptrs[i], &r[i])) return fail();
+  for (int i = 0; i < nextra; ++i) {
+    r[n + i] = strdup(extra[i]);
+    if (!r[n + i]) return fail();
+  }
+  r[n + nextra] = nullptr;
+  *out = r;
+  return true;
 }
 
 inline ssize_t guest_writev(int fd, uint64_t iov_addr, int cnt) {
