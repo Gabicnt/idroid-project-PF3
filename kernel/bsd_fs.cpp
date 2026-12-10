@@ -22,10 +22,12 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 
 #include "darwin.h"
 #include "dircount.h"
+#include "fsync_coalesce.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -35,6 +37,62 @@
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
+
+// The fsync family's one coalescer for this guest process (see
+// fsync_coalesce.h), plus its call counters. Same pattern as the SIGSYS
+// trap counters in trap.cpp: relaxed atomics, no locking, a one-line summary
+// in the log every 1024 fsync-family calls so the boot log shows the flush
+// rate without a line per call.
+namespace idroid::fsync_coalesce {
+Coalescer g_fsync_coalescer;
+namespace {
+std::atomic<uint64_t> g_fsync_calls{0};
+std::atomic<uint64_t> g_fsync_ok{0};
+std::atomic<uint64_t> g_sync_calls{0};
+std::atomic<uint64_t> g_fsync_start_ns{0};
+std::atomic<uint64_t> g_fsync_last_ns{0};
+
+uint64_t now_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+}  // namespace
+
+void count_fsync(bool ok) {
+  uint64_t total = g_fsync_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (ok) g_fsync_ok.fetch_add(1, std::memory_order_relaxed);
+  uint64_t start = g_fsync_start_ns.load(std::memory_order_relaxed);
+  if (start == 0) {
+    uint64_t now = now_ns();
+    g_fsync_start_ns.compare_exchange_strong(start, now, std::memory_order_relaxed);
+    g_fsync_last_ns.store(now, std::memory_order_relaxed);
+  }
+  if ((total & 1023) == 0) {
+    uint64_t now = now_ns();
+    uint64_t last = g_fsync_last_ns.load(std::memory_order_relaxed);
+    if (now - last >= 5ull * 1000000000ull &&
+        g_fsync_last_ns.compare_exchange_strong(last, now, std::memory_order_relaxed))
+      log_fsync_counts();
+  }
+}
+
+void count_sync() { g_sync_calls.fetch_add(1, std::memory_order_relaxed); }
+
+void log_fsync_counts() {
+  uint64_t calls = g_fsync_calls.load(std::memory_order_relaxed);
+  uint64_t ok = g_fsync_ok.load(std::memory_order_relaxed);
+  uint64_t syncs = g_sync_calls.load(std::memory_order_relaxed);
+  uint64_t start = g_fsync_start_ns.load(std::memory_order_relaxed);
+  double elapsed = start ? static_cast<double>(now_ns() - start) / 1e9 : 0.0;
+  double rate = elapsed > 0 ? static_cast<double>(calls) / elapsed : 0.0;
+  logf("ikernel: fsync: %llu calls (%llu ok, %llu flushes run, %llu sync) in %.1fs (%.0f fsync/s)",
+       (unsigned long long)calls, (unsigned long long)ok,
+       (unsigned long long)g_fsync_coalescer.flushes_run(), (unsigned long long)syncs, elapsed,
+       rate);
+}
+}  // namespace idroid::fsync_coalesce
+
 namespace idroid::trap {
 namespace {
 
@@ -737,12 +795,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
-    case B_fsync: case B_fsync_nocancel:
-      *out = fcntl(static_cast<int>(a[0]), F_GETFD) < 0 ? Sys::fail(d::EBADF_) : Sys::ok();
+    // fsync is real now (#14): fdatasync of the host, coalesced per file,
+    // directory fsync for the rename case, and the error returned to the
+    // guest instead of a fake success. The old no-op ("keep SQLite from
+    // stalling on host flushes during boot") is replaced by writeback
+    // semantics: ordinary writes stay in the page cache and only the flush
+    // the guest asked for pays for a flush, shared with concurrent fsyncs
+    // of the same file.
+    case B_fsync: case B_fsync_nocancel: {
+      int fd = static_cast<int>(a[0]);
+      int e = fsync_coalesce::fsync_fd(fd, fsync_coalesce::g_fsync_coalescer);
+      fsync_coalesce::count_fsync(e == 0);
+      *out = e == 0 ? Sys::ok() : Sys::fail(d::err(e));
       return true;
-    case B_sync: *out = Sys::ok(); return true;
+    }
+    case B_sync:
+      sync();
+      fsync_coalesce::count_sync();
+      *out = Sys::ok();
+      return true;
     case B_chdir:
       *out = (e = path::chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
       return true;

@@ -24,6 +24,7 @@
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
+#include "fsync_coalesce.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -282,10 +283,18 @@ Sys do_fcntl(const uint64_t* a) {
     case 48:   // F_NOCACHE
     case 44:   // F_RDADVISE
     case 45:   // F_RDAHEAD
-    case 51:   // F_FULLFSYNC
-    case 85:   // F_BARRIERFSYNC
     case 101:  // F_SPECULATIVE_READ
       return Sys::ok();
+    case 51:   // F_FULLFSYNC
+    case 85: { // F_BARRIERFSYNC
+      // Real flush (#14), like B_fsync: on Linux fdatasync already drains
+      // the drive cache, so there is no device-wide drain to emulate — the
+      // macOS price of F_FULLFSYNC comes from APFS, not from a durability
+      // requirement. The error is returned to the guest, not swallowed.
+      int e = fsync_coalesce::fsync_fd(fd, fsync_coalesce::g_fsync_coalescer);
+      fsync_coalesce::count_fsync(e == 0);
+      return e == 0 ? Sys::ok() : Sys::fail(d::err(e));
+    }
     case 59:   // F_ADDSIGS
     case 61:   // F_ADDFILESIGS
     case 97:   // F_ADDFILESIGS_RETURN (dyld: code signature registered; nothing to check)
@@ -1236,7 +1245,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_minherit: return Sys::ok();
     case B_mlock: case B_munlock: return Sys::ok();
-    case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
+    case B_msync:
+      // Honor the flag the guest asked for (#15): MS_ASYNC is a no-op on
+      // Linux since 2.6.19, MS_SYNC still pays the flush. The bits differ
+      // between Darwin and Linux, so they are translated, not passed raw.
+      return host(msync(reinterpret_cast<void*>(a[0]), a[1],
+                        d::msync_flags_to_linux(static_cast<int>(a[2]))));
 
     case B_getpid: return Sys::ok(static_cast<uint64_t>(proc::self_pid()));
     case B_getppid: return proc::getppid();
