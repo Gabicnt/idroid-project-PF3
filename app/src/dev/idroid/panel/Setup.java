@@ -30,6 +30,20 @@ final class Setup {
     private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
 
     /**
+     * The POCO F3 port (iDroid PF3): this build targets the Snapdragon 870 (Kryo 585,
+     * ARMv8.2-A) on Linux 4.19.157, where the ISA team emulates the ARMv8.3
+     * instructions the processor lacks and the Kernel team carries the 4.19
+     * fallbacks. Each flag below names the team whose work the relaxed check
+     * relies on; with all of them off, the checks are the upstream ones, and
+     * nothing here is removed silently.
+     */
+    static final boolean PF3_ADAPTED = true;
+    /** ISA team: jscvt/paca/pacg are emulated (rewritten + SIGILL fallback). */
+    static final boolean PF3_ISA_EMULATION = true;
+    /** Kernel team: pidfd via /proc, PAuth prctl skipped. */
+    static final boolean PF3_KERNEL_BACKPORT = true;
+
+    /**
      * Free storage the whole installation needs, measured where the firmware goes: the
      * download, the images it holds and the files unpacked from them, at the most at once.
      */
@@ -38,6 +52,8 @@ final class Setup {
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics, RCpc, JSCVT, PAuth. */
     private static final String[] CPU_FEATURES = {"atomics", "lrcpc", "jscvt", "paca", "pacg"};
+    /** Of those, the ones the PF3 port emulates where the processor lacks them (ISA team). */
+    private static final String[] CPU_FEATURES_EMULATED = {"jscvt", "paca", "pacg"};
 
     private Setup() { }
 
@@ -70,11 +86,14 @@ final class Setup {
 
     // ---- the device ----
 
-    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
-    static String missingCpuFeatures() {
-        boolean arm64 = false;
-        for (String abi : Build.SUPPORTED_64_BIT_ABIS) arm64 |= abi.equals("arm64-v8a");
-        if (!arm64) return "";
+    /** Whether this is a 64-bit ARM processor (the only one iOS runs on). */
+    private static boolean isArm64() {
+        for (String abi : Build.SUPPORTED_64_BIT_ABIS) if (abi.equals("arm64-v8a")) return true;
+        return false;
+    }
+
+    /** The processor's reported features, or null where /proc/cpuinfo cannot be read. */
+    private static List<String> cpuFeatures() {
         List<String> have = new ArrayList<>();
         try (BufferedReader r = new BufferedReader(new FileReader("/proc/cpuinfo"))) {
             for (String line; (line = r.readLine()) != null; ) {
@@ -85,25 +104,82 @@ final class Setup {
         } catch (IOException e) {
             return null;  // not to be told: do not stand in the way
         }
+        return have;
+    }
+
+    private static boolean isEmulated(String feature) {
+        for (String f : CPU_FEATURES_EMULATED) if (f.equals(feature)) return true;
+        return false;
+    }
+
+    /** The missing hard features among `have`; "" where not arm64, null where unreadable. */
+    static String missingCpuFeatures(boolean arm64, List<String> have) {
+        if (!arm64) return "";
+        if (have == null) return null;  // not to be told: do not stand in the way
         StringBuilder missing = new StringBuilder();
-        for (String f : CPU_FEATURES)
+        for (String f : CPU_FEATURES) {
+            if (have.contains(f)) continue;
+            // The PF3 port emulates these (ISA team): their absence is not a block.
+            if (PF3_ADAPTED && PF3_ISA_EMULATION && isEmulated(f)) continue;
+            missing.append(missing.length() > 0 ? ", " : "").append(f);
+        }
+        return missing.length() > 0 ? missing.toString() : null;
+    }
+
+    /** null where every feature is there; else the missing ones, or "" for a processor not 64-bit ARM. */
+    static String missingCpuFeatures() {
+        return missingCpuFeatures(isArm64(), cpuFeatures());
+    }
+
+    /**
+     * The emulated features this processor lacks, for the guide to say so: null where
+     * none are missing, where the port's emulation is off, or where they cannot be read.
+     */
+    static String emulatedCpuFeatures(boolean arm64, List<String> have) {
+        if (!PF3_ADAPTED || !PF3_ISA_EMULATION || !arm64 || have == null) return null;
+        StringBuilder missing = new StringBuilder();
+        for (String f : CPU_FEATURES_EMULATED)
             if (!have.contains(f)) missing.append(missing.length() > 0 ? ", " : "").append(f);
         return missing.length() > 0 ? missing.toString() : null;
+    }
+
+    static String emulatedCpuFeatures() {
+        return emulatedCpuFeatures(isArm64(), cpuFeatures());
     }
 
     static String kernelRelease() {
         return Os.uname().release;
     }
 
-    /** Linux 5.13 or later. */
-    static boolean kernelOk() {
-        String[] v = kernelRelease().split("[.-]");
+    /** {major, minor} of a release string, or null where it does not parse. */
+    private static int[] kernelVersion(String release) {
+        String[] v = release.split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && minor >= 13);
+            return new int[] {Integer.parseInt(v[0]), Integer.parseInt(v[1])};
         } catch (RuntimeException e) {
-            return true;
+            return null;
         }
+    }
+
+    /** Linux 5.13 or later; 4.19 or later where the PF3 backport is active. */
+    static boolean kernelOk(String release) {
+        int[] v = kernelVersion(release);
+        if (v == null) return true;
+        // The 5.13 floor is the panel's decision, not the ikernel's need (audit §3):
+        // the backport (Kernel team) carries 4.19 with fallbacks.
+        if (PF3_ADAPTED && PF3_KERNEL_BACKPORT) return v[0] > 4 || (v[0] == 4 && v[1] >= 19);
+        return v[0] > 5 || (v[0] == 5 && v[1] >= 13);
+    }
+
+    static boolean kernelOk() {
+        return kernelOk(kernelRelease());
+    }
+
+    /** True where the kernel passes only because of the PF3 4.19 backport. */
+    static boolean kernelReliesOnBackport() {
+        if (!PF3_ADAPTED || !PF3_KERNEL_BACKPORT || !kernelOk()) return false;
+        int[] v = kernelVersion(kernelRelease());
+        return v != null && (v[0] < 5 || (v[0] == 5 && v[1] < 13));
     }
 
     static long totalMemory(Context c) {

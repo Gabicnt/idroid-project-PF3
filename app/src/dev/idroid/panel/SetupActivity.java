@@ -175,16 +175,34 @@ public final class SetupActivity extends Activity {
 
         String missing = Setup.missingCpuFeatures();
         ok &= missing == null;
-        item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
-                : missing.isEmpty() ? getString(R.string.device_cpu_not64)
-                : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
+        String emulated = Setup.emulatedCpuFeatures();
+        if (missing == null && emulated != null)
+            item(R.string.device_cpu, getString(R.string.device_cpu_ok_emulated, emulated), AMBER);
+        else
+            item(R.string.device_cpu, missing == null ? getString(R.string.device_cpu_ok)
+                    : missing.isEmpty() ? getString(R.string.device_cpu_not64)
+                    : getString(R.string.device_cpu_bad, missing), missing == null ? GREEN : RED);
 
         boolean kernel = Setup.kernelOk();
         ok &= kernel;
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
-        item(R.string.device_kernel, getString(kernel ? R.string.device_kernel_ok : R.string.device_kernel_bad, shortRelease),
-                kernel ? GREEN : RED);
+        int kernelColor;
+        String kernelText;
+        if (kernel && Setup.kernelReliesOnBackport()) {
+            kernelColor = AMBER;
+            kernelText = getString(R.string.device_kernel_ok_pf3, shortRelease);
+        } else if (kernel) {
+            kernelColor = GREEN;
+            kernelText = getString(R.string.device_kernel_ok, shortRelease);
+        } else if (Setup.PF3_ADAPTED) {
+            kernelColor = RED;
+            kernelText = getString(R.string.device_kernel_bad_pf3, shortRelease);
+        } else {
+            kernelColor = RED;
+            kernelText = getString(R.string.device_kernel_bad, shortRelease);
+        }
+        item(R.string.device_kernel, kernelText, kernelColor);
 
         long mem = Setup.totalMemory(this);
         double gib = mem / (double) (1L << 30);
