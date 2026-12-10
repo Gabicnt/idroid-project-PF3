@@ -74,6 +74,13 @@ int deallocate(uint64_t addr, uint64_t size);
 // (other threads may be running in them). False if neither can be done.
 bool write_code(uint64_t addr, const void* bytes, size_t n);
 
+// Records that the guest range [addr, addr+len) duplicates a shared-arena run
+// whose user data is `arena_ptr` (Mach OOL by reference, #9; already retained
+// by the caller). vm::deallocate releases the block once the whole range is
+// gone. Returns false when the registry is full; the caller then falls back to
+// copying on receive.
+bool note_arena_mapping(uint64_t addr, uint64_t len, void* arena_ptr);
+
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
 // time (share_at): its bytes go into a memory file, which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write

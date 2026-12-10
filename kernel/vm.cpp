@@ -39,6 +39,25 @@ int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
 std::atomic<bool> g_ro_dirty{false};
 
+// Guest ranges that duplicate a shared-arena run (Mach OOL by reference, #9):
+// [lo, hi) in the guest maps the arena block `arena_ptr` (retained when mapped).
+// vm::deallocate releases the block once the whole range is gone. Bounded and
+// per-process (guest addresses are per-task); if it is full the IPC layer falls
+// back to copying on receive.
+struct ArenaMap {
+  uint64_t lo, hi;
+  void* arena_ptr;
+};
+constexpr int kMaxArenaMaps = 64;
+ArenaMap g_arena_maps[kMaxArenaMaps];
+int g_narena_maps = 0;
+std::atomic_flag g_arena_lock = ATOMIC_FLAG_INIT;
+
+struct ArenaGuard {
+  ArenaGuard() { while (g_arena_lock.test_and_set(std::memory_order_acquire)) {} }
+  ~ArenaGuard() { g_arena_lock.clear(std::memory_order_release); }
+};
+
 bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   int n = g_nro_ranges;
   if (!n || !len) return false;
@@ -243,9 +262,59 @@ void release(uint64_t addr, uint64_t len) {
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
+  // A fully deallocated OOL-by-reference range gives its arena block back: the
+  // receiver's reference drops, and the block is freed at zero (see shm::free).
+  // A partial deallocate only shrinks the tracked range; the block stays alive
+  // until the rest goes too. The shm::free / retain calls happen outside the
+  // registry lock (they take the arena lock; never nest the two).
+  void* to_free = nullptr;
+  void* to_retain = nullptr;
+  {
+    ArenaGuard ag;
+    uint64_t end = addr + len;
+    for (int i = 0; i < g_narena_maps; ++i) {
+      ArenaMap& m = g_arena_maps[i];
+      if (m.hi <= addr || m.lo >= end) continue;
+      if (addr <= m.lo && end >= m.hi) {
+        to_free = m.arena_ptr;
+        g_arena_maps[i] = g_arena_maps[--g_narena_maps];
+        g_arena_maps[g_narena_maps] = {};
+      } else if (addr <= m.lo) {
+        m.lo = end;
+      } else if (end >= m.hi) {
+        m.hi = addr;
+      } else {
+        // Deallocating the middle: the range splits in two. Keep the left half
+        // here and track the right half in a new entry (retaining the block
+        // once more, so each half drops its own reference when it goes). If
+        // the registry is full the right half is untracked and its block is
+        // never freed (a bounded leak, only for middle-splits).
+        uint64_t right_lo = end, right_hi = m.hi;
+        void* ptr = m.arena_ptr;
+        m.hi = addr;
+        if (g_narena_maps < kMaxArenaMaps) {
+          g_arena_maps[g_narena_maps++] = {right_lo, right_hi, ptr};
+          to_retain = ptr;
+        }
+      }
+      break;  // tracked ranges do not overlap each other
+    }
+  }
+  if (to_retain) shm::retain(to_retain);
+  if (to_free) shm::free(to_free);
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   mark(addr, len, false);
+}
+
+// Records that the guest range [addr, addr+len) duplicates the shared-arena
+// run whose user data is `arena_ptr` (already retained by the caller). Returns
+// false when the registry is full; the caller then falls back to copying.
+bool note_arena_mapping(uint64_t addr, uint64_t len, void* arena_ptr) {
+  ArenaGuard ag;
+  if (g_narena_maps >= kMaxArenaMaps) return false;
+  g_arena_maps[g_narena_maps++] = {addr, addr + len, arena_ptr};
+  return true;
 }
 
 bool is_heap_tag(uint32_t tag) {

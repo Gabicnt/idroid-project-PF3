@@ -50,7 +50,16 @@ struct Desc {
   uint8_t* rights;
   uint64_t guard_ctx;
   uint16_t guard_flags;
+  // True when data is a page-run arena block (large OOL, #9) whose run may be
+  // duplicated into the receiver's address range instead of copied.
+  bool by_ref;
 };
+
+// OOL at or above this size travels by reference (the arena run is duplicated
+// into the receiver) instead of being copied twice. Below it, copying is
+// cheaper than the mapping setup. One guest page (16 KiB) would also do; 4 KiB
+// (one host page) is the smallest run that can be shared page by page.
+constexpr uint64_t kOolRefThreshold = 4096;
 
 struct Msg {
   Msg* next;
@@ -1004,8 +1013,19 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.dealloc = p[8];
         d.copy = p[9];
         d.size = sz;
+        d.by_ref = false;
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc(sz));
+          // Large OOL goes into a page-run arena block so the run can be
+          // duplicated into the receiver instead of copied again (#9). The
+          // send-side copy into shared memory is unavoidable: the sender's
+          // guest pages are private to its process, and only the arena is
+          // shared. Small OOL stays a plain arena copy.
+          if (sz >= kOolRefThreshold) {
+            d.data = static_cast<uint8_t*>(shm::alloc_page_run(sz));
+            d.by_ref = true;
+          } else {
+            d.data = static_cast<uint8_t*>(shm::alloc(sz));
+          }
           memcpy(d.data, reinterpret_cast<void*>(addr), sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
@@ -1105,6 +1125,37 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
 
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
+
+// Maps a by-reference OOL buffer (a page-run arena block, #9) into the
+// receiver's guest range by duplicating the arena run (zero copy on receive)
+// and returns the guest address of the OOL data. False on any failure; the
+// caller falls back to map_anon + memcpy. The guest-visible address is the
+// run start plus the Block header, so it is not page-aligned (unlike XNU);
+// the data itself is correct and vm_deallocate rounds to pages.
+bool try_copyout_ool_ref(Desc* d, uint64_t* out_addr) {
+  void* base = shm::block_base(d->data);
+  uint64_t run_len = shm::block_size(d->data);
+  if (!base || !run_len) return false;
+  uint64_t off = static_cast<uint8_t*>(d->data) - static_cast<uint8_t*>(base);
+  uint64_t guest_len = vm::round_up(run_len);
+  uint64_t guest = vm::allocate(guest_len, vm::kAllocHint, vm::kPage);
+  if (!guest) return false;
+  if (!vm::share_at(reinterpret_cast<uint64_t>(base), run_len, guest)) {
+    vm::deallocate(guest, guest_len);
+    return false;
+  }
+  shm::retain(d->data);
+  if (!vm::note_arena_mapping(guest, run_len, d->data)) {
+    // Registry full: undo (no entry was added, so the deallocate only unmaps;
+    // drop the retain we just took).
+    vm::deallocate(guest, guest_len);
+    shm::free(d->data);
+    return false;
+  }
+  *out_addr = guest + off;
+  return true;
+}
+
 void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t options) {
   uint32_t bits = m->bits | (static_cast<uint32_t>(m->dest_right) << 8) |
                   (meta.reply_name ? m->reply_right : 0);
@@ -1132,8 +1183,12 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
       } else if (d.type == 1 || d.type == 3) {
         uint64_t addr = 0;
         if (d.size) {
-          vm::map_anon(&addr, d.size, 0, 1, 3);
-          memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
+          if (d.by_ref && try_copyout_ool_ref(&d, &addr)) {
+            // By reference: the receiver reads the arena run directly.
+          } else {
+            vm::map_anon(&addr, d.size, 0, 1, 3);
+            memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
+          }
         }
         uint32_t sz = static_cast<uint32_t>(d.size);
         memcpy(raw, &addr, 8);

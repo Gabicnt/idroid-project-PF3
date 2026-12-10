@@ -6,6 +6,7 @@
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -30,6 +31,17 @@ constexpr int kClasses = 16;                 // 32 << 0 .. 32 << 15 (1 MiB)
 struct Block {  // header in front of every allocation
   uint64_t size;  // class size or page-run size
   Block* next;    // free list link
+  // References on this block: 1 when handed out by alloc. free() drops one
+  // and only returns the block to a free list at 0, so a block mapped into a
+  // guest (Mach OOL by reference, #9) stays alive past the message that
+  // carried it until the guest deallocates it. Lock-free: Blocks live in the
+  // shared arena and are touched from many processes.
+  std::atomic<uint32_t> refs{0};
+  // 1 when allocated by alloc_page_run (a whole page run). A page run always
+  // goes back to the large free list, even when its size happens to match a
+  // size class (4096, 8192, ...) — otherwise alloc_page_run would never find
+  // it again and the block would be lost to the page-run allocator.
+  uint32_t page_run{0};
 };
 
 struct Header {
@@ -59,14 +71,26 @@ constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
 inline uint64_t ticks() {
+#ifdef __aarch64__
   uint64_t t;
   asm volatile("mrs %0, cntvct_el0" : "=r"(t));
   return t;
+#else
+  // Host test fallback (x86_64): nanoseconds from the monotonic clock, so
+  // tick_rate() is 1e9 and the Lock's timeout math is unchanged.
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
 }
 inline uint64_t tick_rate() {
+#ifdef __aarch64__
   uint64_t f;
   asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f;
+#else
+  return 1000000000ull;
+#endif
 }
 
 // Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
@@ -107,7 +131,11 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
+#ifdef __aarch64__
         asm volatile("yield");
+#else
+        asm volatile("pause");
+#endif
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
@@ -170,6 +198,29 @@ void init() {
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
 }
 
+// Takes a whole run of host pages from the arena (caller holds the arena lock).
+// Reuses an exact-size run from the large free list when there is one; else
+// bumps a fresh, page-aligned run. Sets *fresh when the run is fresh (already
+// zero). The Block is page-aligned either way.
+Block* alloc_large_locked(size_t n, bool* fresh) {
+  uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
+  Block* b = nullptr;
+  Block** prev = &g_hdr->free_large;
+  for (b = g_hdr->free_large; b; prev = &b->next, b = b->next)
+    if (b->size == size) {
+      *prev = b->next;
+      break;
+    }
+  if (!b) {
+    *fresh = true;
+    g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
+    if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
+    b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
+    g_hdr->bump += size;
+  }
+  return b;
+}
+
 void* alloc(size_t n) {
   int c = class_of(n + sizeof(Block));
   Block* b;
@@ -188,26 +239,52 @@ void* alloc(size_t n) {
       }
       b->size = size;
     } else {
-      uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
-      Block** prev = &g_hdr->free_large;
-      for (b = g_hdr->free_large; b; prev = &b->next, b = b->next)
-        if (b->size == size) { *prev = b->next; break; }
-      if (!b) {
-        fresh = true;
-        g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
-        if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
-        b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
-        g_hdr->bump += size;
-      }
-      b->size = size;
+      b = alloc_large_locked(n, &fresh);
+      b->size = (n + sizeof(Block) + 4095) & ~4095ull;
     }
   }
   // The block is the caller's alone by now: cleared without the arena's lock, which every
   // message of every process takes.
   b->next = nullptr;
+  b->refs.store(1, std::memory_order_relaxed);
+  b->page_run = 1;
   void* r = b + 1;
   if (!fresh) memset(r, 0, b->size - sizeof(Block));
   return r;
+}
+
+// Allocates a whole run of host pages (the Block is page-aligned), for Mach OOL
+// by reference (#9): the run can be duplicated into a guest address range with
+// mremap, which needs a page-aligned source. Always a fresh or reused exact-size
+// run; never a size class (those are not page-aligned).
+void* alloc_page_run(size_t n) {
+  Block* b;
+  bool fresh = false;
+  {
+    Hold h(g_hdr->lock);
+    b = alloc_large_locked(n, &fresh);
+    b->size = (n + sizeof(Block) + 4095) & ~4095ull;
+  }
+  b->next = nullptr;
+  b->refs.store(1, std::memory_order_relaxed);
+  b->page_run = 1;
+  void* r = b + 1;
+  if (!fresh) memset(r, 0, b->size - sizeof(Block));
+  return r;
+}
+
+// The Block (page-aligned for a page run) backing a user pointer, for mapping
+// the run into a guest range. Only valid for pointers from alloc_page_run.
+void* block_base(void* p) {
+  if (!p) return nullptr;
+  return static_cast<Block*>(p) - 1;
+}
+
+// The whole run size (page-aligned) of the block backing a user pointer from
+// alloc_page_run.
+uint64_t block_size(void* p) {
+  if (!p) return 0;
+  return (static_cast<Block*>(p) - 1)->size;
 }
 
 void zero(void* p, size_t len) {
@@ -220,11 +297,26 @@ void zero(void* p, size_t len) {
   memset(reinterpret_cast<void*>(pe), 0, e - pe);
 }
 
+// Takes one reference on a block (Mach OOL by reference, #9): the block stays
+// alive past the free that drops the message's reference, until the guest that
+// has it mapped deallocates it.
+void retain(void* p) {
+  if (!p) return;
+  Block* b = static_cast<Block*>(p) - 1;
+  b->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
 void free(void* p) {
   if (!p) return;
   Block* b = static_cast<Block*>(p) - 1;
+  // Drops one reference; only at zero does the block go back to a free list.
+  // A block still mapped into a guest (refs > 0) keeps its pages: no
+  // MADV_REMOVE, no reuse, so the guest's mapping stays valid.
+  if (b->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
   int c = class_of(b->size);
-  const bool small = c >= 0 && (32ull << c) == b->size;
+  // A page run always goes back to the large free list, even when its size
+  // matches a size class (4096, 8192, ...): alloc_page_run only looks there.
+  const bool small = !b->page_run && c >= 0 && (32ull << c) == b->size;
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable.
   if (!small) madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size > 4096 ? b->size - 4096 : 0, MADV_REMOVE);
