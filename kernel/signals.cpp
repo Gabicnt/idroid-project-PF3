@@ -308,8 +308,17 @@ ThreadHost* thread_prepare() {
   dump_signal_mask(SIG_UNBLOCK);
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0)
-    ILOG(kLoad, "PR_PAC_SET_ENABLED_KEYS failed (no PAuth or kernel < 5.13)");
+  // On a kernel without the prctl (Linux < 5.13) or a CPU without PAuth (SD870)
+  // there is no key to switch off, so a failure is expected and harmless — and
+  // logged once, not on every thread this prepares (thread_prepare runs per
+  // guest thread, so a per-call log would flood the log on 4.19). Nothing
+  // depends on this prctl having worked: the only PAuth advertisement is the
+  // commpage's HWCAP_PACA bit, read from AT_HWCAP, not from here.
+  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed))
+      ILOG(kLoad, "PR_PAC_SET_ENABLED_KEYS failed (no PAuth or kernel < 5.13)");
+  }
   return th;
 }
 
