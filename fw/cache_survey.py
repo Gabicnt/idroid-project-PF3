@@ -24,8 +24,10 @@ from pathlib import Path
 import numpy as np
 
 FJC_MASK, FJC_VAL = 0xFFFFFC00, 0x1E7E0000
-LDAPUR_MASK, LDAPUR_VAL = 0xBFFFFC00, 0x99400000
-STLUR_MASK, STLUR_VAL = 0xBFFFFC00, 0x99000000
+# Same combined class as fw/isa_census.py (bit 22 is the L bit: 1 = LDAPUR,
+# 0 = STLUR, so the census lumps them; verified against the assembler:
+# ldapur x2,[x3,#-8] = 0xD95F8062, stlur x6,[x5,#8] = 0xD90080A6).
+LDAPUR_STLUR_MASK, LDAPUR_STLUR_VAL = 0x3F200C00, 0x19000000
 BRANCH_RANGE = 128 << 20
 
 
@@ -59,7 +61,7 @@ def main(cache_dir: str) -> None:
     if not files:
         print("no cache files in", cache_dir)
         return 1
-    total_fjc = total_ldapur = total_stlur = 0
+    total_fjc = total_ldapur_stlur = 0
     for p in files:
         maps, hdr = mappings(p)
         print(f"== {p.name}  ({p.stat().st_size / 2**20:.1f} MiB, "
@@ -70,11 +72,10 @@ def main(cache_dir: str) -> None:
         for i, (addr, size, foff, initp) in enumerate(exec_maps):
             words = np.fromfile(p, dtype="<u4", count=size // 4, offset=foff)
             fjc = np.flatnonzero((words & FJC_MASK) == FJC_VAL)
-            ldapur = int(np.count_nonzero((words & LDAPUR_MASK) == LDAPUR_VAL))
-            stlur = int(np.count_nonzero((words & STLUR_MASK) == STLUR_VAL))
+            ldapur_stlur = int(np.count_nonzero(
+                (words & LDAPUR_STLUR_MASK) == LDAPUR_STLUR_VAL))
             total_fjc += len(fjc)
-            total_ldapur += ldapur
-            total_stlur += stlur
+            total_ldapur_stlur += ldapur_stlur
             slack = trailing_zero_words(words)
             gap = ""
             if i + 1 < len(exec_maps):
@@ -94,8 +95,8 @@ def main(cache_dir: str) -> None:
             print(f"  exec {addr:#x}..{addr + size:#x} ({size / 2**20:.1f} MiB) "
                   f"foff={foff:#x}{' LAST-IN-FILE' if is_last_file else ''}")
             print(f"    trailing zero slack: {slack * 4} bytes ({slack} words); {gap}")
-            print(f"    {fjc_range or 'fjcvtzs 0'}; ldapur {ldapur}, stlur {stlur}")
-    print(f"\ntotal: fjcvtzs {total_fjc}, ldapur {total_ldapur}, stlur {total_stlur}")
+            print(f"    {fjc_range or 'fjcvtzs 0'}; ldapur/stlur {ldapur_stlur}")
+    print(f"\ntotal: fjcvtzs {total_fjc}, ldapur/stlur {total_ldapur_stlur}")
     print(f"stub space needed if one stub per site: {total_fjc * 38 * 4 / 1024:.1f} KiB "
           f"({total_fjc} sites x 152 bytes)")
     return 0
