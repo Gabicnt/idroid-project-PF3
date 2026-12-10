@@ -29,6 +29,10 @@ struct IsaRegs {
   uint64_t pc;    // faulting pc; the emulator advances it, or branches
   uint64_t d[32]; // d0-d31 (low half of v0-v31); read-only: no emulated
                   // instruction writes an FP register
+  // PSTATE NZCV (bits 31:28 only: N, Z, C, V). Only fjcvtzs writes it: the
+  // hardware sets 0::z::00, Z iff the conversion is exact (ARM ARM
+  // C7.2.119). Every other emulated instruction leaves it unchanged.
+  uint32_t nzcv;
 };
 
 // Memory access for the load/store instructions (LDRAA/LDRAB, LDAPR,
@@ -47,6 +51,12 @@ bool isa_emulate_sigill(uint32_t insn, IsaRegs* regs, const IsaMem* mem);
 // fjcvtzs as a pure function of the double's bits: the JS ToInt32 the stub
 // in tools/fwprep/fjcv_stub.go computes. Exposed for the host test battery.
 uint32_t isa_fjcvtzs_bits(uint64_t bits);
+
+// Whether the hardware fjcvtzs sets Z for this input: the conversion is
+// exact iff the input is an integer in [-2^31, 2^31-1], except -0.0 (the
+// hardware reports it inexact). Measured on qemu -cpu max and confirmed
+// against ARM ARM C7.2.119 (PSTATE.NZCV = 0::z::00).
+bool isa_fjcvtzs_exact(uint64_t bits);
 
 }  // namespace idroid
 

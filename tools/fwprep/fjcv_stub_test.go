@@ -6,16 +6,19 @@ import "testing"
 
 // Golden stub: `fjcvtzs w18, d19`, site 0x1000, stub at 0x2000, return 0x1004.
 // Words from the cross-assembler (aarch64-linux-gnu-as) on the same sequence
-// (spikes/fjcv/fjcv_stub_golden.S); the sequence itself was validated by
+// (spikes/fjcv_stub_golden.S); the sequence itself was validated by
 // execution against a JS-ToInt32 reference and hardware fjcvtzs, 7244/7244.
 var fjcvStubGolden = []uint32{
-	0xA9BF47F0, 0xF81F0FEF, 0xD53B4210, 0xF81F0FF0, 0x9E660270, 0xD374FA11,
-	0xF11FFE3F, 0x540003A0, 0xB4000391, 0xD10FFE31, 0xF100023F, 0x5400032B,
-	0xF101523F, 0x540002EA, 0xD340CE0F, 0xEA10021F, 0x9A9F57F0, 0xB24C01EF,
-	0xF100D23F, 0x540000AC, 0xCB1103F1, 0x9100D231, 0x9AD125EF, 0x14000003,
-	0xD100D231, 0x9AD121EF, 0xB4000090, 0x2A0F03F2, 0x4B1203F2, 0x14000002,
-	0x2A0F03F2, 0xF84107F0, 0xD51B4210, 0xF84107EF, 0xA8C147F0, 0x17FFFBDE,
-	0x52800012, 0x17FFFFFA,
+	0xA9BF47F0, 0xA9BF3BEF, 0x9E660270, 0xD374FA11, 0xF11FFE3F, 0x54000560,
+	0xB4000551, 0xD10FFE31, 0xF100023F, 0x540004EB, 0xF101523F, 0x540004AA,
+	0xD340CE0F, 0xEA10021F, 0x9A9F57F0, 0xB24C01EF, 0xF100D23F, 0x5400022C,
+	0xF100823F, 0x5400042A, 0xCB1103F1, 0x9100D231, 0xD280002E, 0x9AD121CE,
+	0xD10005CE, 0xEA0E01FF, 0x9A9F17EE, 0x9AD125EF, 0xF100563F, 0x54000121,
+	0xF24079FF, 0x9A9F01CE, 0x8A1001CE, 0x14000005, 0xD280000E, 0xD100D231,
+	0x9AD121EF, 0x14000001, 0xB4000090, 0x2A0F03F2, 0x4B1203F2, 0x14000002,
+	0x2A0F03F2, 0xD36285CE, 0xD51B420E, 0xA8C13BEF, 0xA8C147F0, 0x17FFFBD2,
+	0xF100021F, 0x9A9F17EE, 0x52800012, 0x17FFFFF8, 0xD280000E, 0xCB1103F1,
+	0x9100D231, 0x17FFFFE4,
 }
 
 func TestFJCVStubGolden(t *testing.T) {
@@ -37,16 +40,16 @@ func TestFJCVStubScratches(t *testing.T) {
 	// No scratch may alias Rd: a restore would overwrite the result.
 	// Also the fmov must read the right Dn and the mov/neg the right Wd.
 	for rd := 0; rd < 32; rd++ {
-		a, b, c := fjcvScratches(rd)
-		for _, s := range []int{a, b, c} {
+		a, b, c, d := fjcvScratches(rd)
+		for _, s := range []int{a, b, c, d} {
 			if s == rd {
 				t.Errorf("rd %d: scratch %d aliases Rd", rd, s)
 			}
 		}
-		if a == b || b == c || a == c {
-			t.Errorf("rd %d: scratches not distinct: %d %d %d", rd, a, b, c)
+		if a == b || a == c || a == d || b == c || b == d || c == d {
+			t.Errorf("rd %d: scratches not distinct: %d %d %d %d", rd, a, b, c, d)
 		}
-		for _, s := range []int{a, b, c} {
+		for _, s := range []int{a, b, c, d} {
 			if s == 18 {
 				t.Errorf("rd %d: scratch is x18 (guest thread pointer)", rd)
 			}
@@ -58,11 +61,14 @@ func TestFJCVStubScratches(t *testing.T) {
 		if len(stub) != fjcvStubLen {
 			t.Fatalf("rd %d: length %d; want %d", rd, len(stub), fjcvStubLen)
 		}
-		// fmov word 4 reads d7 into scratch a; mov words 27/30 write Wd from Wc.
-		if got := stub[4]; got != 0x9E660000|7<<5|uint32(a) {
+		// fmov word 2 reads d7 into scratch a; mov words 39/42 write Wd from Wc.
+		if got := stub[2]; got != 0x9E660000|7<<5|uint32(a) {
 			t.Errorf("rd %d: fmov word = %#08x; want %#08x", rd, got, 0x9E660000|7<<5|uint32(a))
 		}
-		if got := stub[27]; got != 0x2A0003E0|uint32(c)<<16|uint32(rd) {
+		if got := stub[39]; got != 0x2A0003E0|uint32(c)<<16|uint32(rd) {
+			t.Errorf("rd %d: mov word = %#08x; want %#08x", rd, got, 0x2A0003E0|uint32(c)<<16|uint32(rd))
+		}
+		if got := stub[42]; got != 0x2A0003E0|uint32(c)<<16|uint32(rd) {
 			t.Errorf("rd %d: mov word = %#08x; want %#08x", rd, got, 0x2A0003E0|uint32(c)<<16|uint32(rd))
 		}
 	}

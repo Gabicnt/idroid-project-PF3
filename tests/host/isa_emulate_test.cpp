@@ -214,6 +214,28 @@ void check_fjcvtzs_emu() {
   ok(run(0x1E7E0272, INFINITY) == 0, "fjcvtzs w18, d19: +Inf -> 0");
   ok(run(0x1E7E0272, 4294967297.0) == 1, "fjcvtzs w18, d19: 2^32+1 -> 1 (wraps)");
   ok(run(0x1E7E0272, -2147483649.0) == 2147483647, "fjcvtzs w18, d19: -2^31-1 -> 2^31-1");
+  // NZCV: the hardware sets 0::z::00, Z iff the conversion is exact (ARM ARM
+  // C7.2.119). The incoming flags are all set, so a preserve-bug would show.
+  auto nzcv = [](double x) {
+    IsaRegs r = fresh();
+    r.nzcv = 0xF0000000;
+    memcpy(&r.d[19], &x, 8);
+    if (!idroid::isa_emulate_sigill(0x1E7E0272, &r, &kMem)) return 0xFFFFFFFFu;
+    return r.nzcv;
+  };
+  ok(nzcv(2.0) == 0x40000000, "fjcvtzs NZCV: 2.0 exact -> Z=1");
+  ok(nzcv(3.0) == 0x40000000, "fjcvtzs NZCV: 3.0 exact -> Z=1");
+  ok(nzcv(0.0) == 0x40000000, "fjcvtzs NZCV: +0.0 exact -> Z=1");
+  ok(nzcv(2147483647.0) == 0x40000000, "fjcvtzs NZCV: 2^31-1 exact -> Z=1");
+  ok(nzcv(-2147483648.0) == 0x40000000, "fjcvtzs NZCV: -2^31 exact -> Z=1");
+  ok(nzcv(1.5) == 0, "fjcvtzs NZCV: 1.5 inexact -> Z=0");
+  ok(nzcv(-0.0) == 0, "fjcvtzs NZCV: -0.0 inexact -> Z=0");
+  ok(nzcv(NAN) == 0, "fjcvtzs NZCV: NaN inexact -> Z=0");
+  ok(nzcv(INFINITY) == 0, "fjcvtzs NZCV: +Inf inexact -> Z=0");
+  ok(nzcv(2147483648.0) == 0, "fjcvtzs NZCV: 2^31 inexact -> Z=0");
+  ok(nzcv(4294967297.0) == 0, "fjcvtzs NZCV: 2^32+1 inexact -> Z=0");
+  ok(nzcv(-2147483649.0) == 0, "fjcvtzs NZCV: -2^31-1 inexact -> Z=0");
+  ok(nzcv(9007199254740992.0) == 0, "fjcvtzs NZCV: 2^53 inexact -> Z=0");
 }
 
 void check_not_emulated() {
@@ -255,6 +277,18 @@ void check_fjcvtzs_bits() {
       if (failed < 5)
         printf("FAILED  fjcvtzs_bits x=%a bits=%016llx want=%d got=%d\n", x,
                (unsigned long long)bits, want, got);
+      ++failed;
+    }
+    // Z is set iff the conversion is exact: an integer in [-2^31, 2^31-1],
+    // except -0.0 (the hardware reports it inexact). Independent of the
+    // bit rule in isa_fjcvtzs_exact, so a shared wrong idea would show.
+    bool want_z = (x == std::trunc(x)) && x >= -2147483648.0 && x <= 2147483647.0 &&
+                  !(x == 0.0 && std::signbit(x));
+    bool got_z = idroid::isa_fjcvtzs_exact(bits);
+    if (got_z != want_z) {
+      if (failed < 5)
+        printf("FAILED  fjcvtzs_exact x=%a bits=%016llx want_z=%d got_z=%d\n", x,
+               (unsigned long long)bits, (int)want_z, (int)got_z);
       ++failed;
     }
     ++checked;

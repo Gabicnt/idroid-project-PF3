@@ -16,92 +16,203 @@ import "fmt"
 //     and (m << (e-52)) for e > 52, where m is the 53-bit significand,
 //     negated in two's complement when the sign bit is set.
 //
-// Validated by execution, three ways, in spikes/fjcv (tests/host/fjcv_test):
+// Validated by execution, three ways, in tests/host (isa_emulate_test.cpp's
+// fjcvtzs battery and isa_jit_test.cpp running the stub under qemu):
 // 7244 cases (structured boundaries, NaN payloads, powers of two, 5000
 // random bit patterns and magnitudes) — the assembly form of this sequence
 // matches a C JS-ToInt32 reference on cortex-a76 and the hardware fjcvtzs
 // on qemu -cpu max, 0 failures.
 //
-// The stub preserves everything the site's instruction would: all GPRs except
-// Wd (the scratches are saved on the stack, as is NZCV — fjcvtzs itself does
-// not touch the flags), all FP/SIMD registers (only Dn is read, via fmov),
-// and SP (48 bytes of frame, 16-byte aligned throughout). It returns with a
-// branch to retAddr, the instruction after the patched site. The site itself
-// is patched with `b stub` by the patch pass (fjcvPatchSites, below).
+// The stub reproduces the hardware's NZCV too (ARM ARM C7.2.119: N/C/V are
+// zero, Z is set if and only if the conversion is exact — the input is an
+// integer in [-2^31, 2^31-1], except -0.0, which is inexact). Z is computed
+// in a fourth scratch on every path and delivered with `msr nzcv` at the
+// end: the old stub saved and restored the caller's NZCV, which left the
+// flags unchanged — wrong, and divergent from the SIGILL emulator, which
+// also left them unchanged. Both now set 0::z::00 (emulator:
+// kernel/isa_emulate.cpp, isa_fjcvtzs_exact).
+//
+// The stub preserves everything else the site's instruction would: all GPRs
+// except Wd (the scratches are saved on the stack), all FP/SIMD registers
+// (only Dn is read, via fmov), and SP (32 bytes of frame, 16-byte aligned
+// throughout). It returns with a branch to retAddr, the instruction after
+// the patched site. The site itself is patched with `b stub` by the patch
+// pass (Passo 3).
 //
 // Scratch registers are picked from {x16, x17, x15, x14, x13, x12, x11, x10,
 // x9}, skipping Rd — a scratch that aliases Rd would have its restore
 // overwrite the result. x18 is never used: it is the guest's thread pointer.
 
-const fjcvStubLen = 38 // words
+const fjcvStubLen = 56 // words
 
-// fjcvScratches picks the stub's three temporaries, none of them Rd.
-func fjcvScratches(rd int) (a, b, c int) {
+// fjcvScratches picks the stub's four temporaries, none of them Rd.
+func fjcvScratches(rd int) (a, b, c, d int) {
 	var out []int
 	for _, r := range []int{16, 17, 15, 14, 13, 12, 11, 10, 9} {
 		if r != rd {
 			out = append(out, r)
-			if len(out) == 3 {
+			if len(out) == 4 {
 				break
 			}
 		}
 	}
-	return out[0], out[1], out[2]
+	return out[0], out[1], out[2], out[3]
+}
+
+// fjcvBuilder assembles the stub with labels instead of hardcoded branch
+// offsets: every internal branch is fixed up from the label positions once
+// the layout is complete, so inserting a word cannot silently mis-target a
+// branch the way a hardcoded index would.
+type fjcvBuilder struct {
+	words  []uint32
+	labels map[string]int
+	fixups []fjcvFixup
+}
+
+type fjcvFixup struct {
+	at    int
+	label string
+	// kind 0: `b` (26-bit word offset); kind 1: `b.cond`/`cbz` (19-bit).
+	kind int
+}
+
+func (b *fjcvBuilder) emit(w uint32) { b.words = append(b.words, w) }
+
+func (b *fjcvBuilder) mark(label string) {
+	if b.labels == nil {
+		b.labels = map[string]int{}
+	}
+	b.labels[label] = len(b.words)
+}
+
+func (b *fjcvBuilder) branch(label string) {
+	b.fixups = append(b.fixups, fjcvFixup{len(b.words), label, 0})
+	b.words = append(b.words, 0x14000000)
+}
+
+func (b *fjcvBuilder) branchCond(cond uint32, label string) {
+	b.fixups = append(b.fixups, fjcvFixup{len(b.words), label, 1})
+	b.words = append(b.words, 0x54000000|cond)
+}
+
+func (b *fjcvBuilder) cbz(rt uint32, label string) {
+	b.fixups = append(b.fixups, fjcvFixup{len(b.words), label, 1})
+	b.words = append(b.words, 0xB4000000|rt)
+}
+
+func (b *fjcvBuilder) build() ([]uint32, error) {
+	for _, f := range b.fixups {
+		to, ok := b.labels[f.label]
+		if !ok {
+			return nil, fmt.Errorf("fjcv stub: unknown label %s", f.label)
+		}
+		off := to - f.at
+		if f.kind == 0 {
+			if off < -(1<<25) || off >= (1<<25) {
+				return nil, fmt.Errorf("fjcv stub: branch to %s out of range", f.label)
+			}
+			b.words[f.at] |= uint32(off) & 0x3FFFFFF
+		} else {
+			if off < -(1<<18) || off >= (1<<18) {
+				return nil, fmt.Errorf("fjcv stub: conditional branch to %s out of range", f.label)
+			}
+			b.words[f.at] |= (uint32(off) & 0x7FFFF) << 5
+		}
+	}
+	return b.words, nil
 }
 
 // fjcvStub emits the stub for `fjcvtzs Wd, Dn` at stubAddr, returning to
-// retAddr. The internal branches are position-independent; only the final
-// branch depends on the addresses, and it fails if retAddr is out of the
-// B instruction's +-128 MiB range from the stub.
+// retAddr. Only the final branch depends on the addresses, and it fails if
+// retAddr is out of the B instruction's +-128 MiB range from the stub.
 func fjcvStub(rd, rn int, retAddr, stubAddr uint64) ([]uint32, error) {
-	a, b, c := fjcvScratches(rd)
-	d := uint32(rd)
-	ret := stubAddr + 35*4
+	a, b, c, d := fjcvScratches(rd)
+	rd32 := uint32(rd)
+	w := &fjcvBuilder{}
+	// Prologue: save the four scratches (32 bytes). NZCV is NOT saved: the
+	// stub sets it at the end, like the hardware instruction.
+	w.emit(0xA9BF0000 | uint32(b)<<10 | 31<<5 | uint32(a)) // stp a, b, [sp, #-16]!
+	w.emit(0xA9BF0000 | uint32(d)<<10 | 31<<5 | uint32(c)) // stp c, d, [sp, #-16]!
+	w.emit(0x9E660000 | uint32(rn)<<5 | uint32(a))         // fmov a, Dn
+	w.emit(0xD3400000 | 52<<16 | 62<<10 | uint32(a)<<5 | uint32(b)) // ubfx b, a, #52, #11
+	w.emit(0xF1000000 | 0x7FF<<10 | uint32(b)<<5 | 31)     // cmp b, #0x7FF
+	w.branchCond(0x0, "Lzero")                             // b.eq Lzero (NaN/Inf)
+	w.cbz(uint32(b), "Lzero")                              // cbz b, Lzero (subnormal/zero)
+	w.emit(0xD1000000 | 1023<<10 | uint32(b)<<5 | uint32(b)) // sub b, b, #1023 (b = e)
+	w.emit(0xF1000000 | uint32(b)<<5 | 31)                 // cmp b, #0
+	w.branchCond(0xB, "Lzero")                             // b.lt Lzero (|x| < 1)
+	w.emit(0xF1000000 | 84<<10 | uint32(b)<<5 | 31)        // cmp b, #84
+	w.branchCond(0xA, "Lzero")                             // b.ge Lzero (multiple of 2^32)
+	w.emit(0xD3400000 | 51<<10 | uint32(a)<<5 | uint32(c)) // ubfx c, a, #0, #52
+	w.emit(0xEA00001F | uint32(a)<<16 | uint32(a)<<5)      // tst a, a
+	w.emit(0x9A9F57E0 | uint32(a))                         // cset a, mi (a = sign)
+	w.emit(0xB2000000 | 1<<22 | 12<<16 | uint32(c)<<5 | uint32(c)) // orr c, c, #2^52
+	w.emit(0xF1000000 | 52<<10 | uint32(b)<<5 | 31)        // cmp b, #52
+	w.branchCond(0xC, "Lshl")                              // b.gt Lshl
+	// e >= 32 (and <= 52 here): never exact, but the value still goes
+	// through the right shift. Checked here, after the significand and the
+	// sign are ready, so LbigE can jump straight to the shift.
+	w.emit(0xF1000000 | 32<<10 | uint32(b)<<5 | 31)        // cmp b, #32
+	w.branchCond(0xA, "LbigE")                             // b.ge LbigE (e >= 32: never exact)
+	// Lshift (0 <= e <= 31 here; e >= 32 diverted above): the value is
+	// m >> (52-e); it is exact iff the low (52-e) bits of the significand
+	// are zero — except for e == 31, where being an integer is not enough:
+	// only -2^31 is in [-2^31, 2^31-1]. The e == 31 case is fixed up after
+	// the shift, where the magnitude is in c: exact iff the fraction was
+	// zero, the magnitude is 2^31, and the sign is negative.
+	w.mark("Lshift")
+	w.emit(0xCB0003E0 | uint32(b)<<16 | uint32(b))         // neg b, b
+	w.emit(0x91000000 | 52<<10 | uint32(b)<<5 | uint32(b)) // add b, b, #52
+	w.emit(0xD2800020 | uint32(d))                         // mov d, #1
+	w.emit(0x9AC02000 | uint32(b)<<16 | uint32(d)<<5 | uint32(d)) // lsl d, d, b
+	w.emit(0xD1000000 | 1<<10 | uint32(d)<<5 | uint32(d))  // sub d, d, #1 (mask)
+	w.emit(0xEA00001F | uint32(d)<<16 | uint32(c)<<5)      // tst c, d
+	w.emit(0x9A9F17E0 | uint32(d))                         // cset d, eq (d = fraction == 0)
+	w.mark("LdoLsr")
+	w.emit(0x9AC02400 | uint32(b)<<16 | uint32(c)<<5 | uint32(c)) // lsr c, c, b
+	w.emit(0xF1000000 | 21<<10 | uint32(b)<<5 | 31)        // cmp b, #21 (e == 31)
+	w.branchCond(0x1, "Lsign")                             // b.ne Lsign
+	w.emit(0xF2407800 | uint32(c)<<5 | 31)                 // tst c, #0x7fffffff
+	w.emit(0x9A800000 | 31<<16 | uint32(d)<<5 | uint32(d)) // csel d, d, xzr, eq
+	w.emit(0x8A000000 | uint32(a)<<16 | uint32(d)<<5 | uint32(d)) // and d, d, a
+	w.branch("Lsign")
+	// Lshl (e > 52): the value is m << (e-52); never exact.
+	w.mark("Lshl")
+	w.emit(0xD2800000 | uint32(d))                         // mov d, #0
+	w.emit(0xD1000000 | 52<<10 | uint32(b)<<5 | uint32(b)) // sub b, b, #52
+	w.emit(0x9AC02000 | uint32(b)<<16 | uint32(c)<<5 | uint32(c)) // lsl c, c, b
+	w.branch("Lsign")
+	// Apply the sign, then deliver NZCV and return.
+	w.mark("Lsign")
+	w.cbz(uint32(a), "Lput")                               // cbz a, Lput
+	w.emit(0x2A0003E0 | uint32(c)<<16 | rd32)              // mov Wd, Wc
+	w.emit(0x4B0003E0 | rd32<<16 | rd32)                   // neg Wd, Wd
+	w.branch("Ldone")
+	w.mark("Lput")
+	w.emit(0x2A0003E0 | uint32(c)<<16 | rd32)              // mov Wd, Wc
+	w.mark("Ldone")
+	w.emit(0xD3400000 | 34<<16 | 33<<10 | uint32(d)<<5 | uint32(d)) // lsl d, d, #30
+	w.emit(0xD51B4200 | uint32(d))                         // msr nzcv, d (0::z::00)
+	w.emit(0xA8C10000 | uint32(d)<<10 | 31<<5 | uint32(c)) // ldp c, d, [sp], #16
+	w.emit(0xA8C10000 | uint32(b)<<10 | 31<<5 | uint32(a)) // ldp a, b, [sp], #16
+	ret := stubAddr + uint64(len(w.words))*4
 	if d := int64(retAddr) - int64(ret); d < -(128<<20) || d >= (128<<20) {
 		return nil, fmt.Errorf("fjcvtzs stub at %#x cannot return to %#x: out of branch range", stubAddr, retAddr)
 	}
-	bcond := func(cond uint32, fromWord, toWord int) uint32 {
-		off := uint32(toWord - fromWord)
-		return 0x54000000 | (off << 5) | cond
-	}
-	return []uint32{
-		0xA9BF0000 | uint32(b)<<10 | 31<<5 | uint32(a),          // stp a, b, [sp, #-16]!
-		0xF81F0FE0 | uint32(c),                                  // str c, [sp, #-16]!
-		0xD53B4200 | uint32(a),                                  // mrs a, nzcv
-		0xF81F0FE0 | uint32(a),                                  // str a, [sp, #-16]!
-		0x9E660000 | uint32(rn)<<5 | uint32(a),                  // fmov a, Dn
-		0xD3400000 | 52<<16 | 62<<10 | uint32(a)<<5 | uint32(b), // ubfx b, a, #52, #11
-		0xF1000000 | 0x7FF<<10 | uint32(b)<<5 | 31,              // cmp b, #0x7FF
-		bcond(0x0, 7, 36),                                       // b.eq Lzero
-		0xB4000000 | 28<<5 | uint32(b),                          // cbz b, Lzero
-		0xD1000000 | 1023<<10 | uint32(b)<<5 | uint32(b),        // sub b, b, #1023
-		0xF1000000 | uint32(b)<<5 | 31,                          // cmp b, #0
-		bcond(0xB, 11, 36),                                      // b.lt Lzero
-		0xF1000000 | 84<<10 | uint32(b)<<5 | 31,                 // cmp b, #84
-		bcond(0xA, 13, 36),                                      // b.ge Lzero
-		0xD3400000 | 51<<10 | uint32(a)<<5 | uint32(c),          // ubfx c, a, #0, #52
-		0xEA00001F | uint32(a)<<16 | uint32(a)<<5,               // tst a, a
-		0x9A9F57E0 | uint32(a),                                  // cset a, mi
-		0xB2000000 | 1<<22 | 12<<16 | uint32(c)<<5 | uint32(c),  // orr c, c, #2^52
-		0xF1000000 | 52<<10 | uint32(b)<<5 | 31,                 // cmp b, #52
-		bcond(0xC, 19, 24),                                      // b.gt Lshl
-		0xCB0003E0 | uint32(b)<<16 | uint32(b),                  // neg b, b
-		0x91000000 | 52<<10 | uint32(b)<<5 | uint32(b),          // add b, b, #52
-		0x9AC02400 | uint32(b)<<16 | uint32(c)<<5 | uint32(c),   // lsr c, c, b
-		0x14000003,                                              // b Lsign
-		0xD1000000 | 52<<10 | uint32(b)<<5 | uint32(b),          // sub b, b, #52
-		0x9AC02000 | uint32(b)<<16 | uint32(c)<<5 | uint32(c),   // lsl c, c, b
-		0xB4000000 | 4<<5 | uint32(a),                           // cbz a, Lput
-		0x2A0003E0 | uint32(c)<<16 | d,                          // mov Wd, Wc
-		0x4B0003E0 | d<<16 | d,                                  // neg Wd, Wd
-		0x14000002,                                              // b Ldone
-		0x2A0003E0 | uint32(c)<<16 | d,                          // mov Wd, Wc
-		0xF8410400 | 31<<5 | uint32(a),                          // ldr a, [sp], #16
-		0xD51B4200 | uint32(a),                                  // msr nzcv, a
-		0xF8410400 | 31<<5 | uint32(c),                          // ldr c, [sp], #16
-		0xA8C10000 | uint32(b)<<10 | 31<<5 | uint32(a),          // ldp a, b, [sp], #16
-		branch(ret, retAddr),                                    // b retAddr
-		0x52800000 | d,                                          // mov Wd, #0
-		0x17FFFFFA,                                              // b Ldone
-	}, nil
+	w.emit(branch(ret, retAddr))                            // b retAddr
+	// Lzero: the value is 0; exact only for +0.0 (bits == 0), never for
+	// -0.0, NaN, Inf, subnormals, |x| < 1, or multiples of 2^32.
+	w.mark("Lzero")
+	w.emit(0xF1000000 | uint32(a)<<5 | 31)                 // cmp a, #0
+	w.emit(0x9A9F17E0 | uint32(d))                         // cset d, eq
+	w.emit(0x52800000 | rd32)                              // mov Wd, #0
+	w.branch("Ldone")
+	// LbigE (32 <= e < 84): never exact; the value still goes through the
+	// shift, skipping the mask test (which would overwrite d).
+	w.mark("LbigE")
+	w.emit(0xD2800000 | uint32(d))                         // mov d, #0
+	w.emit(0xCB0003E0 | uint32(b)<<16 | uint32(b))         // neg b, b
+	w.emit(0x91000000 | 52<<10 | uint32(b)<<5 | uint32(b)) // add b, b, #52
+	w.branch("LdoLsr")
+	return w.build()
 }
