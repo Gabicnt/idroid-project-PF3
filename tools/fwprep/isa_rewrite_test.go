@@ -15,10 +15,10 @@ var rewriteVectors = []struct {
 	class    isaClass
 	name     string
 }{
-	{0xDAC10020, 0xAA0103E0, isaRewritten, "pacia x0,x1"},
-	{0xDAC10462, 0xAA0303E2, isaRewritten, "pacib x2,x3"},
-	{0xDAC11020, 0xAA0103E0, isaRewritten, "autia x0,x1"},
-	{0xDAC11CE6, 0xAA0703E6, isaRewritten, "autdb x6,x7"},
+	{0xDAC10020, 0xD503201F, isaRewritten, "pacia x0,x1"},
+	{0xDAC10462, 0xD503201F, isaRewritten, "pacib x2,x3"},
+	{0xDAC11020, 0xD503201F, isaRewritten, "autia x0,x1"},
+	{0xDAC11CE6, 0xD503201F, isaRewritten, "autdb x6,x7"},
 	{0xDAC10000, 0xD503201F, isaRewritten, "pacia x0,x0"},
 	{0xDAC11000, 0xD503201F, isaRewritten, "autia x0,x0"},
 	{0xDAC123E0, 0xD503201F, isaRewritten, "paciza x0"},
@@ -33,6 +33,11 @@ var rewriteVectors = []struct {
 	{0xF8200420, 0xF9400020, isaRewritten, "ldraa x0,[x1]"},
 	{0xF8201420, 0xF9400420, isaRewritten, "ldraa x0,[x1,#8]"},
 	{0xF82FF420, 0xF943FC20, isaRewritten, "ldraa x0,[x1,#2040]"},
+	// Regressão do imediato de 10 bits do LDRAA (2026-12-10): o imediato é
+	// bit 22 + bits 20:12; ler só 9 bits trocava #4088 por LDUR #-8 e #-4096
+	// por LDR #0. Os vetores antigos só iam até #2040 e não pegaram.
+	{0xF83FF5EE, 0xF947FDEE, isaRewritten, "ldraa x14,[x15,#4088]"},
+	{0xF83005EE, 0xF94401EE, isaRewritten, "ldraa x14,[x15,#2048]"},
 	{0xF8FFE420, 0xF85F0020, isaRewritten, "ldrab x0,[x1,#-16]"},
 	{0xF8201C20, 0xF8408C20, isaRewritten, "ldraa x0,[x1,#8]!"},
 	{0xF87E0C20, 0xF8500C20, isaRewritten, "ldraa x0,[x1,#-256]!"},
@@ -110,6 +115,8 @@ func TestRewriteISAWordStubAndFJCvTZS(t *testing.T) {
 		{0xF8700420, "ldraa x0,[x1,#-2048]"},
 		{0xF8220C20, "ldraa x0,[x1,#256]!"},
 		{0xF82FFC20, "ldraa x0,[x1,#2040]!"},
+		{0xF86005EE, "ldraa x14,[x15,#-4096]"},
+		{0xF86FF5EE, "ldraa x14,[x15,#-2056]"},
 	}
 	for _, s := range stubs {
 		got, class := rewriteISAWord(s.w)
@@ -152,7 +159,7 @@ func TestRewriteISABuffer(t *testing.T) {
 	le.PutUint32(b[0x23C:], 0)
 
 	words := []uint32{
-		0xDAC10020, // pacia -> mov
+		0xDAC10020, // pacia -> nop
 		0x9AC23020, // pacga -> eor
 		0xD71F0801, // braa -> br
 		0xF8200420, // ldraa -> ldr
@@ -177,7 +184,7 @@ func TestRewriteISABuffer(t *testing.T) {
 		t.Errorf("totalRewritten = %d; want 7", counts.totalRewritten())
 	}
 	wantWords := []uint32{
-		0xAA0103E0, 0xCA020020, 0xD61F0000, 0xF9400020, 0xC8DFFC20, 0xC8DFFC20, 0xC89FFC20,
+		0xD503201F, 0xCA020020, 0xD61F0000, 0xF9400020, 0xC8DFFC20, 0xC8DFFC20, 0xC89FFC20,
 		0x1E7E0009, 0xF8700420, 0xD503201F,
 	}
 	for i, w := range wantWords {
