@@ -155,7 +155,12 @@ scripts/build-apk.sh        # -> build/apk/idroid.apk
 Verificado do zero (2026-12-10, Otto): **sucesso, 44 s** (depois do ikernel).
 O APK de teste (`dev.idroid.panel`, minSdk 26, targetSdk 33, **19.928.819
 bytes**) está assinado (`apksigner verify`: v2+v3 OK, 1 signer) e `aapt2 dump
-badging` confirma o pacote. Conteúdo conferido com `unzip -l`:
+badging` confirma o pacote. Rebuild em 2026-12-10 20:09 com Go no PATH
+(fwprep incluído) e com o installd + áudio extraídos da release v0.3 do
+upstream (ver abaixo): **19.945.530 bytes**, assinado (v2+v3 OK, 1 signer),
+com `assets/installer/idroid-installd` e
+`assets/audio/iDroidAudio.driver/` dentro — o SHA256 do installd dentro do
+APK é idêntico ao do binário extraído. Conteúdo conferido com `unzip -l`:
 
 | No APK | De onde | Tamanho |
 |---|---|---|
@@ -168,6 +173,8 @@ badging` confirma o pacote. Conteúdo conferido com `unzip -l`:
 | `libadrenotools.so`, `libhook_impl.so`, `libmain_hook.so` | `build/gpu/adrenotools/` (equipe GPU) | 862.560 / 1.887.792 / 8.424 |
 | `libfwprep.so` | `scripts/build-fwprep.sh android` (base) | 7.475.472 |
 | `classes.dex` | `app/src/` (base) | 106.120 |
+| `assets/installer/idroid-installd` | extraído da release v0.3 do upstream (ver abaixo) | 73.616 |
+| `assets/audio/iDroidAudio.driver/iDroidAudio` (+ `Info.plist`) | extraído da release v0.3 do upstream (ver abaixo) | 87.168 (+ 1.042) |
 
 O `build-apk.sh` empacota cada parte **só se ela existir**, com um aviso
 próprio quando falta (antes, o bloco da GPU era tudo-ou-nada: sem o bundle
@@ -197,16 +204,70 @@ build (fora do git, `/build/` no `.gitignore`): copiar de
 quando cada parte falta, então o processo roda também sem elas (APK menor,
 só CPU).
 
-Falta, com o motivo (avisos do próprio `build-apk.sh`):
+Falta, com o motivo (aviso do próprio `build-apk.sh`):
 
 - `no build/gpu/bundle: the Metal bundle needs the iOS SDK (macOS)` —
   `reims-graphics.bundle` (lado iOS do Metal) só compila com `xcrun` no
-  Mac; sem ele o app não tem o lado guest da GPU.
-- `no build/guest-audio: iOS will have no sound device` — sem iOS SDK (Mac).
-- `no build/guest-installer: IPA files cannot be installed` — sem iOS SDK (Mac).
+  Mac; sem ele o app não tem o lado guest da GPU. O PF3 não precisa dele
+  (o caminho de GPU é o Turnip embutido), mas o aviso continua.
 
-**Não é o APK final e não foi testado instalável** — não há aparelho
-conectado (`adb` fora do ar; reativar a depuração sem fio no POCO F3).
+### Binários guest extraídos da release v0.3 do upstream (sem Mac)
+
+O `build-apk.sh` **não precisou de mudança**: ele já empacotava
+`build/guest-installer/idroid-installd` em `assets/installer/` e
+`build/guest-audio/iDroidAudio.driver/` em `assets/audio/` quando os
+arquivos existem — só avisava quando faltavam. O que faltava era obtê-los
+sem Mac. Decisão do usuário (2026-12-10 ~17:04): extrair os binários
+prontos do APK oficial do upstream, opção 1 de
+`~/workspace/idroid-pf3/research/installd-solucoes.md` (a CI do fork fica
+para depois, para o binário canônico).
+
+Origem (para não virar caixa-preta):
+
+- Release: **tiann/iDroid v0.3** ("iDroid 0.3", publicada 2026-12-10T12:41:22Z).
+- Download: https://github.com/tiann/iDroid/releases/download/v0.3/iDroid-v0.3.apk
+- APK: 16.996.898 bytes, SHA256
+  `e8e0abcc40bfe0822dad0cde993fae8ec86a0676eb906d167b61eb92451100e8`.
+- Extraídos com `unzip -p` e colocados em `build/` (fora do git,
+  `/build/` no `.gitignore`, como os artefatos da GPU):
+  - `build/guest-installer/idroid-installd` — 73.616 bytes, SHA256
+    `1568ca7fa0b8b7a5000bb800ae957e4c88fbce9ee8611f0d1d6dc9cb0e026b2b`
+  - `build/guest-audio/iDroidAudio.driver/iDroidAudio` — 87.168 bytes, SHA256
+    `44eaa839f4fee37f053877ff3a0242327881cc58919b953dbe3831409377b88d`
+    (+ `Info.plist`, 1.042 bytes, do mesmo `.driver`).
+
+Verificação do que foi extraído (`file` + `llvm-objdump --macho` do NDK):
+
+- `idroid-installd`: **Mach-O 64-bit arm64e** executável (não é `.so`
+  Android), plataforma iOS, SDK 27.2, minos 27.0 — exatamente as flags do
+  `scripts/build-installer.sh` (`-arch arm64e -miphoneos-version-min=27.0`).
+  Liga Foundation + libobjc + libSystem.B. As strings confirmam o daemon:
+  `MobileContainerManager`, `LSApplicationWorkspace`,
+  `/private/var/mobile/Media/iDroidInbox`,
+  `com.apple.springboard.finishedstartup`.
+- `iDroidAudio`: **Mach-O 64-bit arm64e** bundle, mesmo SDK.
+
+Diferença de caminho (não é erro): no APK v0.3 do upstream o installd
+está em `assets/daemons/idroid-installd` — o upstream mudou o layout
+depois da nossa base `00723eb`. O PF3 continua com o layout da base
+(`GuestFiles.java` lê `assets/installer/` e `assets/audio/`), então os
+binários extraídos vão para `build/guest-installer/` e
+`build/guest-audio/` e o `build-apk.sh` os coloca nos caminhos que o
+nosso app espera. O fonte do installd é idêntico ao nosso (a pesquisa
+conferiu: `git log origin/main -- guest/installer/` só tem os commits da
+base), então o binário da v0.3 é o mesmo que o nosso fonte produziria.
+
+Observado no APK v0.3 e **não usado**: `assets/daemons/idroid-dns`
+(52.576 bytes, Mach-O arm64e, SHA256
+`176455b3b2f3f80bade6f4853a65769f9136ad7c4a6ce85d354bd978f5f60f1d`) —
+um daemon de DNS que o upstream adicionou depois da base `00723eb`; o
+PF3 não tem fonte dele em `guest/` nem consumidor no app, então não foi
+empacotado. Se um dia o PF3 quiser o DNS, é o mesmo truque.
+
+**Não é o APK final e não foi testado instalável** — o `adb` voltou
+(2026-12-10 17:00, POCO F3, túnel local 2944) e os testes no aparelho
+estão rodando a partir do merge seco (`pf3/dry-merge`); este APK aqui
+continua sendo da base, com o installd e o áudio extraídos da v0.3.
 Além disso, este APK de teste é da base (`00723eb`): o ikernel é o de base
 (sem os fixes da Duda), o app é o de base (sem o `panelshm.c` e sem o
 `Gpu.java` com Turnip da Mara) e o fwprep é o de base (sem o scan paralelo
