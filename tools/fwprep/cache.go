@@ -29,6 +29,8 @@ import (
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
 //     ABI leaves to the platform);
+//   - rewrites, by pattern in every executable mapping, the ARMv8.3 PAuth/JSCVT (and v8.4
+//     LDAPUR/STLUR) instructions the Kryo 585 cannot execute (isa_rewrite.go);
 //   - rewrites the address-authentication instructions to their plain forms, and LDAPR to
 //     LDAR for a host without RCpc (rewriteCode);
 //   - and makes the code patches below.
@@ -334,6 +336,58 @@ func installName(b []byte, cmds [][3]uint64) string {
 	return ""
 }
 
+// keepRanges returns the file-offset ranges of the images in mapping m that must not be
+// rewritten (codeKeep: corecrypto's FIPS self-test hashes its own __TEXT and fails on any
+// change). rewriteCode skips those images; the pattern rewrite (rewriteISA) scans whole
+// mappings and would otherwise rewrite them anyway, defeating the skip. A range runs from
+// the image's Mach-O header to the end of its last section in the mapping: the sections
+// tile the segment, so this covers the image's code. The header walk mirrors rewriteCode's.
+func keepRanges(b []byte, m mapping) [][2]uint64 {
+	var out [][2]uint64
+	end := m.foff + m.size
+	for h := m.foff; h+32 <= end; h += 0x1000 {
+		if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
+			continue
+		}
+		ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
+		if cmdsEnd > end {
+			continue
+		}
+		// The load commands: (offset, cmd, size) of each that fits.
+		var cmds [][3]uint64
+		for i, lc := uint32(0), h+32; i < ncmds && lc+8 <= cmdsEnd; i++ {
+			cmd, size := le.Uint32(b[lc:]), uint64(le.Uint32(b[lc+4:]))
+			if size < 8 || lc+size > cmdsEnd {
+				break
+			}
+			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
+			lc += size
+		}
+		if !codeKeep[installName(b, cmds)] {
+			continue
+		}
+		hi := cmdsEnd
+		for _, c := range cmds {
+			lc, size := c[0], c[2]
+			if c[1] != lcSegment64 || size < 72 {
+				continue
+			}
+			nsects := uint64(le.Uint32(b[lc+64:]))
+			for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
+				addr, ssize := le.Uint64(b[s+32:]), le.Uint64(b[s+40:])
+				if addr < m.addr || addr+ssize > m.addr+m.size {
+					continue
+				}
+				if e := m.foff + addr - m.addr + ssize; e > hi {
+					hi = e
+				}
+			}
+		}
+		out = append(out, [2]uint64{h, hi})
+	}
+	return out
+}
+
 func applyCodePatches(b []byte) (int, error) {
 	done := 0
 	for _, p := range codePatches {
@@ -472,6 +526,7 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteCode(b, m, o)
 			}
 		}
+		rewriteISA(b)
 		_, err := applyCodePatches(b)
 		return err
 	})
@@ -510,6 +565,7 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
+			rewriteISA(b)
 			_, err := applyCodePatches(b)
 			return err
 		}); err != nil {

@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"slices"
+	"testing"
+)
+
+// Golden vectors: originals assembled by the cross-assembler (aarch64-linux-gnu-as),
+// expected outputs from the reference implementation (ref.py, assembler-verified
+// and executed under qemu cortex-a76 in the rewrite execution test).
+var rewriteVectors = []struct {
+	in, want uint32
+	class    isaClass
+	name     string
+}{
+	{0xDAC10020, 0xAA0103E0, isaRewritten, "pacia x0,x1"},
+	{0xDAC10462, 0xAA0303E2, isaRewritten, "pacib x2,x3"},
+	{0xDAC11020, 0xAA0103E0, isaRewritten, "autia x0,x1"},
+	{0xDAC11CE6, 0xAA0703E6, isaRewritten, "autdb x6,x7"},
+	{0xDAC10000, 0xD503201F, isaRewritten, "pacia x0,x0"},
+	{0xDAC11000, 0xD503201F, isaRewritten, "autia x0,x0"},
+	{0xDAC123E0, 0xD503201F, isaRewritten, "paciza x0"},
+	{0xDAC143E0, 0xD503201F, isaRewritten, "xpaci x0"},
+	{0xDAC147E0, 0xD503201F, isaRewritten, "xpacd x0"},
+	{0xDAC14000, 0xD503201F, isaRewritten, "xpac form, sub-op 16"},
+	{0xDAC13FE6, 0xD503201F, isaRewritten, "autdzb x6"},
+	{0x9AC23020, 0xCA020020, isaRewritten, "pacga x0,x1,x2"},
+	{0xD71F0801, 0xD61F0000, isaRewritten, "braa x0,x1"},
+	{0xD73F0801, 0xD63F0000, isaRewritten, "blraa x0,x1"},
+	{0xD65F0BFF, 0xD65F03C0, isaRewritten, "retaa"},
+	{0xF8200420, 0xF9400020, isaRewritten, "ldraa x0,[x1]"},
+	{0xF8201420, 0xF9400420, isaRewritten, "ldraa x0,[x1,#8]"},
+	{0xF82FF420, 0xF943FC20, isaRewritten, "ldraa x0,[x1,#2040]"},
+	{0xF8FFE420, 0xF85F0020, isaRewritten, "ldrab x0,[x1,#-16]"},
+	{0xF8201C20, 0xF8408C20, isaRewritten, "ldraa x0,[x1,#8]!"},
+	{0xF87E0C20, 0xF8500C20, isaRewritten, "ldraa x0,[x1,#-256]!"},
+	{0xF8BFC020, 0xC8DFFC20, isaRewritten, "ldapr x0,[x1]"},
+	{0xB8BFC020, 0x88DFFC20, isaRewritten, "ldapr w0,[x1]"},
+	{0xD9400020, 0xC8DFFC20, isaRewritten, "ldapur x0,[x1]"},
+	{0x99400020, 0x88DFFC20, isaRewritten, "ldapur w0,[x1]"},
+	{0xD9000020, 0xC89FFC20, isaRewritten, "stlur x0,[x1]"},
+	{0x99000020, 0x889FFC20, isaRewritten, "stlur w0,[x1]"},
+}
+
+func TestRewriteISAWord(t *testing.T) {
+	for _, v := range rewriteVectors {
+		got, class := rewriteISAWord(v.in)
+		if got != v.want || class != v.class {
+			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want %#08x, class %d",
+				v.name, v.in, got, class, v.want, v.class)
+		}
+	}
+}
+
+func TestRewriteISAWordUnchanged(t *testing.T) {
+	// Words no pattern may touch: plain NOP, the PAC hints (already NOPs),
+	// ordinary loads/stores (including the rewrite targets themselves),
+	// and an unallocated PAC sub-op (18), which the widened mask must not eat.
+	unchanged := []struct {
+		w    uint32
+		name string
+	}{
+		{0xD503201F, "nop"},
+		{0xD503229F, "paciasp (hint)"},
+		{0xD503231F, "autiasp (hint)"},
+		{0xF9400020, "ldr x0,[x1]"},
+		{0xC8DFFC20, "ldar x0,[x1]"},
+		{0xC89FFC20, "stlr x0,[x1]"},
+		{0xD4001001, "svc #0x80"},
+		{0xD65F03C0, "ret"},
+		{0xD61F0000, "br x0"},
+		{0xD53BD060, "mrs x0, tpidrro_el0"},
+		{0x8B020020, "add x0, x1, x2"},
+		{0xDAC14800, "pac sub-op 18 (unallocated)"},
+		{0xD67F0800, "br-auth opc 3 (eret-like)"},
+	}
+	for _, u := range unchanged {
+		got, class := rewriteISAWord(u.w)
+		if got != u.w || class != isaNone {
+			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaNone",
+				u.name, u.w, got, class)
+		}
+	}
+}
+
+func TestRewriteISAWordStubAndFJCvTZS(t *testing.T) {
+	// LDRAA offsets no 1:1 form fits: left for the SIGILL fallback.
+	stubs := []struct {
+		w    uint32
+		name string
+	}{
+		{0xF8700420, "ldraa x0,[x1,#-2048]"},
+		{0xF8220C20, "ldraa x0,[x1,#256]!"},
+		{0xF82FFC20, "ldraa x0,[x1,#2040]!"},
+	}
+	for _, s := range stubs {
+		got, class := rewriteISAWord(s.w)
+		if got != s.w || class != isaLDRAAStub {
+			t.Errorf("%s: rewriteISAWord(%#08x) = %#08x, class %d; want unchanged, isaLDRAAStub",
+				s.name, s.w, got, class)
+		}
+	}
+	got, class := rewriteISAWord(0x1E7E0009) // fjcvtzs w0, d1
+	if got != 0x1E7E0009 || class != isaFJCvTZS {
+		t.Errorf("fjcvtzs: rewriteISAWord = %#08x, class %d; want unchanged, isaFJCvTZS", got, class)
+	}
+}
+
+func TestRewriteISAIdempotent(t *testing.T) {
+	for _, v := range rewriteVectors {
+		got, class := rewriteISAWord(v.want)
+		if got != v.want || class != isaNone {
+			t.Errorf("%s: rewriting the rewritten word %#08x changed it to %#08x, class %d",
+				v.name, v.want, got, class)
+		}
+	}
+}
+
+func TestRewriteISABuffer(t *testing.T) {
+	// A minimal dyld_v1 file: two mappings, one executable, one not.
+	b := make([]byte, 0x1000)
+	copy(b, "dyld_v1 ")
+	le.PutUint32(b[0x10:], 0x200) // mappings offset
+	le.PutUint32(b[0x14:], 2)     // mapping count
+	// mapping 0: executable, file offset 0x400, size 0x40
+	le.PutUint64(b[0x200:], 0x1000)
+	le.PutUint64(b[0x208:], 0x40)
+	le.PutUint64(b[0x210:], 0x400)
+	le.PutUint32(b[0x21C:], 4)
+	// mapping 1: not executable, file offset 0x440, size 0x40
+	le.PutUint64(b[0x220:], 0x2000)
+	le.PutUint64(b[0x228:], 0x40)
+	le.PutUint64(b[0x230:], 0x440)
+	le.PutUint32(b[0x23C:], 0)
+
+	words := []uint32{
+		0xDAC10020, // pacia -> mov
+		0x9AC23020, // pacga -> eor
+		0xD71F0801, // braa -> br
+		0xF8200420, // ldraa -> ldr
+		0xF8BFC020, // ldapr -> ldar
+		0xD9400020, // ldapur -> ldar
+		0xD9000020, // stlur -> stlr
+		0x1E7E0009, // fjcvtzs: counted, unchanged
+		0xF8700420, // ldraa #-2048: counted, unchanged
+		0xD503201F, // nop: untouched
+	}
+	for i, w := range words {
+		le.PutUint32(b[0x400+i*4:], w)
+		le.PutUint32(b[0x440+i*4:], w)
+	}
+
+	counts := rewriteISA(b)
+	want := isaCounts{pac: 1, pacga: 1, brAuth: 1, ldraa: 1, ldapr: 1, ldapur: 1, stlur: 1, fjcvtzs: 1, ldraaStub: 1}
+	if counts != want {
+		t.Errorf("rewriteISA counts = %+v; want %+v", counts, want)
+	}
+	if counts.totalRewritten() != 7 {
+		t.Errorf("totalRewritten = %d; want 7", counts.totalRewritten())
+	}
+	wantWords := []uint32{
+		0xAA0103E0, 0xCA020020, 0xD61F0000, 0xF9400020, 0xC8DFFC20, 0xC8DFFC20, 0xC89FFC20,
+		0x1E7E0009, 0xF8700420, 0xD503201F,
+	}
+	for i, w := range wantWords {
+		if got := le.Uint32(b[0x400+i*4:]); got != w {
+			t.Errorf("executable mapping word %d = %#08x; want %#08x", i, got, w)
+		}
+	}
+	// The non-executable mapping must be byte-identical.
+	for i, w := range words {
+		if got := le.Uint32(b[0x440+i*4:]); got != w {
+			t.Errorf("non-executable mapping word %d = %#08x; want %#08x (unchanged)", i, got, w)
+		}
+	}
+	// Second pass: idempotent over the whole buffer.
+	if counts2 := rewriteISA(b); counts2.totalRewritten() != 0 || counts2.fjcvtzs != 1 || counts2.ldraaStub != 1 {
+		t.Errorf("second rewriteISA pass = %+v; want no rewrites, same counts", counts2)
+	}
+}
+
+func TestRewriteISAKeepsCorecrypto(t *testing.T) {
+	// The pattern rewrite must leave corecrypto alone: its FIPS self-test
+	// hashes its own __TEXT and fails on any change (see codeKeep in
+	// cache.go). The same image under another name is rewritten. The test
+	// asserts only that something changes (or nothing does), not the exact
+	// rewritten words, so it survives the PAC/LDRAA fixes of later commits.
+	for _, name := range []string{"/usr/lib/system/libcorecrypto.dylib", "/usr/lib/libobjc.A.dylib"} {
+		img, m := pauthImage(name)
+		b := make([]byte, m.foff+m.size)
+		copy(b, "dyld_v1 ")
+		le.PutUint32(b[0x10:], 0x200) // plain mappings offset
+		le.PutUint32(b[0x14:], 1)     // mapping count
+		le.PutUint64(b[0x200:], m.addr)
+		le.PutUint64(b[0x208:], m.size)
+		le.PutUint64(b[0x210:], m.foff)
+		le.PutUint32(b[0x21C:], m.initp)
+		copy(b[m.foff:], img[m.foff:])
+		before := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
+		counts := rewriteISA(b)
+		after := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
+		if name == "/usr/lib/system/libcorecrypto.dylib" {
+			if counts.totalRewritten() != 0 || !slices.Equal(before, after) {
+				t.Errorf("corecrypto: rewriteISA rewrote %v, words changed %#08x -> %#08x", counts, before, after)
+			}
+		} else if counts.totalRewritten() == 0 || slices.Equal(before, after) {
+			t.Errorf("control image: rewriteISA rewrote nothing, want the retab/pacia rewritten")
+		}
+	}
+}
