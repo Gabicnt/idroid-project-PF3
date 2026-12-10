@@ -29,6 +29,7 @@ namespace {
 constexpr int32_t KERN_SUCCESS = 0;
 constexpr int32_t KERN_INVALID_ARGUMENT = 4;
 constexpr int32_t KERN_NOT_SUPPORTED = 46;
+constexpr int32_t MIG_BAD_ARGUMENTS = -300;
 constexpr int32_t MIG_BAD_ID = -303;
 
 constexpr uint32_t MACH_MSGH_BITS_COMPLEX = 0x80000000u;
@@ -43,10 +44,18 @@ const char* routine_name(uint32_t id) {
   return "?";
 }
 
+// Reads one inline argument (#19). Never reads past the inline data parse()
+// located: a field that is not in the message reads as zero, so a short
+// message cannot make a handler act on bytes past the end of the buffer.
+// (serve() also rejects a message shorter than its routine's minimum with
+// MIG_BAD_ARGUMENTS before dispatching, so a zero here only ever reaches a
+// handler for a field the routine does not need.)
 template <typename T>
 T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after NDR)
-  T v;
-  memcpy(&v, rq.data + off, sizeof v);
+  T v{};
+  if (rq.data && static_cast<uint64_t>(off) + sizeof v <= rq.data_len) {
+    memcpy(&v, rq.data + off, sizeof v);
+  }
   return v;
 }
 
@@ -242,31 +251,97 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
 
 }  // namespace
 
-void parse(Request& rq) {
+bool parse(Request& rq) {
+  rq.data = nullptr;
+  rq.data_len = 0;
+  rq.nports = 0;
+  // The body starts after the 24-byte header; without a header there is no body.
+  if (rq.size < 24) return false;
   const uint8_t* p = rq.body;
+  const uint8_t* end = rq.body + (rq.size - 24);
+  auto need = [&](size_t n) { return p <= end && static_cast<size_t>(end - p) >= n; };
   if (rq.bits & MACH_MSGH_BITS_COMPLEX) {
+    if (!need(4)) return false;
     uint32_t count;
     memcpy(&count, p, 4);
     p += 4;
-    for (uint32_t i = 0; i < count && i < 64; ++i) {
+    // A MIG request carries at most a handful of descriptors (parse only
+    // keeps 8 ports); a bigger count is not a MIG request. The old code
+    // silently stopped after 64 and treated the rest as inline data.
+    if (count > 64) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      // The type byte sits at offset 11, so 12 bytes are enough to read it.
+      if (!need(12)) return false;
       uint8_t type = p[11];
       if (type == 0 /*port*/) {
         if (rq.nports < 8) memcpy(&rq.ports[rq.nports++], p, 4);
         p += 12;
       } else {
+        if (!need(16)) return false;
         p += 16;  // OOL, OOL ports, guarded port
       }
     }
   }
+  // The NDR record (8 bytes) must exist before the inline data starts.
+  if (!need(8)) return false;
   rq.data = p + 8;  // NDR record
+  rq.data_len = static_cast<uint32_t>(end - rq.data);
+  return true;
 }
 
 Kobj kobject(uint32_t name) { return ipc::kobject_of(name); }
 
-uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
+// Minimum inline data (bytes after the NDR record) each routine needs, from
+// the arg() offsets its handler reads. A message shorter than this is
+// MIG_BAD_ARGUMENTS before the handler runs — the equivalent of the
+// __MIG_check__Request__* the generated MIG server runs (which compares
+// msgh_size with sizeof(Request)). The check is >=, not ==: a routine with
+// variable-length inline data legitimately sends more than the minimum.
+// Routines not listed read nothing (or only port descriptors) and need 0;
+// the arg() bounds check is still the safety net for them. The minima come
+// from the arg() calls in serve() below; validate them against real boot
+// traffic before tightening anything.
+uint32_t min_inline(uint32_t id) {
+  using namespace gen;
+  switch (id) {
+    case MIG_host_info: case MIG_host_statistics64_from_user:
+    case MIG_host_statistics_from_user: return 8;
+    case MIG_host_get_special_port_from_user: return 8;
+    case MIG_task_get_special_port_from_user: return 4;
+    case MIG_task_set_special_port_from_user: return 4;
+    case MIG_task_info_from_user: return 8;
+    case MIG_mach_voucher_attr_command: return 12;  // fixed part; the variable tail is arg()-checked
+    case MIG_semaphore_create: return 8;
+    case MIG_mach_vm_allocate: return 20;
+    case MIG_mach_vm_deallocate: return 16;
+    case MIG_mach_vm_protect: return 24;
+    case MIG_host_set_special_port_from_user: return 4;
+    case MIG__mach_make_memory_entry: case MIG_mach_make_memory_entry_64: return 20;
+    case MIG_mach_vm_map: return 44;
+    case MIG_mach_vm_remap: return 40;
+    case MIG_mach_vm_region: return 16;
+    case MIG_mach_vm_copy: return 24;
+    case MIG_mach_port_extract_right: return 8;
+    case MIG_mach_vm_read: return 16;
+    case MIG_mach_port_get_context_from_user: return 4;
+    case MIG_mach_port_set_context: return 12;
+    case MIG_thread_get_state_to_user: return 8;
+    case MIG_thread_policy_get: return 12;
+    default: return 0;
+  }
+}
+
+uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
+  // A malformed request (NDR or a descriptor past the end of the message)
+  // or one shorter than its routine's minimum is MIG_BAD_ARGUMENTS, not a
+  // handler reading past the buffer.
+  if (!parse(rq) || rq.data_len < min_inline(rq.id)) {
+    n = r.simple(MIG_BAD_ARGUMENTS);
+    return 0;
+  }
   int32_t buf[128];
   switch (rq.id) {
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {

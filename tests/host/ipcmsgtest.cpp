@@ -83,8 +83,8 @@ Cred& cred() {
 }
 }  // namespace proc
 namespace mig {
-void parse(Request&) {}
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t*) { return 0; }
+bool parse(Request&) { return true; }
+uint64_t serve(trap::Ctx&, Kobj, Request&, uint8_t*, uint32_t, uint32_t*) { return 0; }
 }  // namespace mig
 namespace gpu {
 void event_port_gone(uint64_t) {}

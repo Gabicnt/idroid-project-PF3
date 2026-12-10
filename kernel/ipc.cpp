@@ -2382,7 +2382,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
-      mig::parse(rq);
+      // serve() parses the request (bounds + per-routine minimum) and answers
+      // MIG_BAD_ARGUMENTS for a malformed one; the buffer is the kernel copy
+      // mach_msg made above (#18), so parse() cannot read past it.
       uint8_t reply[4096];
       uint32_t rsize = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize);
