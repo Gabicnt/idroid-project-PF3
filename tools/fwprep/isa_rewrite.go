@@ -9,12 +9,17 @@ package main
 // a pattern is rewritten, wherever it appears.
 //
 // The ikernel runs arm64e code with the pointer-authentication keys off, so a
-// signed pointer is the plain pointer. With the keys off PAC/AUT is the identity
-// (ARM ARM DDI 0487 J1.2.373: AddPACIA returns x unchanged when the key is
-// disabled), which is why PAC/AUT rewrites to MOV when Rd != Rn and to NOP only
-// when Rd == Rn — a plain NOP would drop the register copy a PACIA x0, x1
-// performs. PACGA is different: it is always enabled (J1.2.372, D8.10.3) and
-// keyed, so there is no identity form; the rewrite to EOR is a deliberate
+// signed pointer is the plain pointer. With the keys off PAC/AUT/XPAC is the
+// identity on the pointer register Xd (ARM ARM DDI 0487 J1.2.373: AddPACIA
+// returns the pointer unchanged when the key is disabled) — the pointer is Xd,
+// the modifier Xn is only mixed in, so the rewrite is NOP for every form,
+// including Rd != Rn. (An earlier version rewrote PAC/AUT to MOV Rd, Rn when
+// Rd != Rn; that is wrong: executed under qemu -cpu max, `pacia x0, x1` keeps
+// x0's low bits and only changes the top bits, proving the pointer is Xd —
+// MOV would have copied the modifier over the pointer. Otto's harness
+// (tests/host/isa_rewrite_test.cpp) already expects NOP here.)
+// PACGA is different: it is always enabled (J1.2.372, D8.10.3) and keyed, so
+// there is no identity form; the rewrite to EOR is a deliberate
 // approximation — deterministic and consistent within a process, used as a
 // mix/hash and never verified — and the SIGILL emulator (kernel/isa_emulate.*)
 // must produce the same values as this file. LDAPR/LDAPUR/STLUR rewrite to the
@@ -51,14 +56,11 @@ func (c isaCounts) totalRewritten() int {
 func rewriteISAWord(w uint32) (uint32, isaClass) {
 	// PAC/AUT/XPAC, data-processing 1 source: sub-op in bits 14:10.
 	// The mask leaves bit 14 free so XPACI/XPACD (sub-op 16-17) match too.
+	// Every form is NOP with the keys off: the pointer is Xd, and AddPAC/AUT
+	// returns it unchanged (see the file comment); the modifier Xn is not
+	// copied anywhere.
 	if w&0xFFFF8000 == 0xDAC10000 {
-		rd, rn := w&0x1F, (w>>5)&0x1F
-		if subop := (w >> 10) & 0x1F; subop <= 7 {
-			if rd == rn {
-				return nopWord, isaRewritten
-			}
-			return 0xAA0003E0 | (rn << 16) | rd, isaRewritten // orr Rd, xzr, Rn
-		} else if subop <= 17 {
+		if subop := (w >> 10) & 0x1F; subop <= 17 {
 			return nopWord, isaRewritten
 		}
 		return w, isaNone // sub-op 18-31 is unallocated: leave it alone
@@ -81,15 +83,18 @@ func rewriteISAWord(w uint32) (uint32, isaClass) {
 		}
 		return w, isaNone // opc 3 is ERET-like: not a branch-auth form
 	}
-	// LDRAA/LDRAB: signed 9-bit immediate in bits 20:12, scaled by 8;
-	// pre-index/writeback is bit 11, B key is bit 23. 64-bit only.
+	// LDRAA/LDRAB: signed 10-bit immediate in bit 22 (high bit) and bits
+	// 20:12 (low 9 bits), scaled by 8; pre-index/writeback is bit 11, B key
+	// is bit 23. 64-bit only. (The immediate is 10 bits, not 9: reading only
+	// bits 20:12 mis-decodes offsets >= 2048 and <= -2056 — e.g. #4088 came
+	// out as LDUR #-8 and #-4096 as LDR #0. Regression vectors below.)
 	if w&0xFF200400 == 0xF8200400 {
 		rt, rn := w&0x1F, (w>>5)&0x1F
-		imm9 := int32((w >> 12) & 0x1FF)
-		if imm9&0x100 != 0 {
-			imm9 -= 0x200
+		imm10 := int32(((w >> 22) & 0x1) << 9) | int32((w>>12)&0x1FF)
+		if imm10&0x200 != 0 {
+			imm10 -= 0x400
 		}
-		offset := int(imm9) * 8
+		offset := int(imm10) * 8
 		if w&0x800 != 0 { // pre-index: LDR pre-index takes simm9 -256..255
 			if offset >= -256 && offset <= 255 {
 				return 0xF8400C00 | (uint32(offset&0x1FF) << 12) | (rn << 5) | rt, isaRewritten
