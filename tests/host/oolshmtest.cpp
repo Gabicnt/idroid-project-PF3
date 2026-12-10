@@ -93,6 +93,25 @@ int main() {
   CHECK(static_cast<uint8_t*>(s2)[0] == 0, "small reused block was not zeroed");
   shm::free(s2);
 
+  // try_alloc / try_alloc_page_run (#18): an allocation bigger than the
+  // whole arena returns nullptr instead of killing the process, so a
+  // guest-sized allocation can fail the send with MACH_SEND_NO_BUFFER. A
+  // normal one still works and is zeroed.
+  void* huge = shm::try_alloc((8ull << 30) + 1);
+  CHECK(huge == nullptr, "try_alloc past the arena should return null, got %p", huge);
+  void* huge_run = shm::try_alloc_page_run((8ull << 30) + 1);
+  CHECK(huge_run == nullptr, "try_alloc_page_run past the arena should return null, got %p",
+        huge_run);
+  void* t = shm::try_alloc(64);
+  CHECK(t != nullptr, "try_alloc of 64 bytes should succeed");
+  CHECK(static_cast<uint8_t*>(t)[0] == 0, "try_alloc block was not zeroed");
+  shm::free(t);
+  void* tr = shm::try_alloc_page_run(5000);
+  CHECK(tr != nullptr, "try_alloc_page_run of 5000 bytes should succeed");
+  CHECK(shm::block_size(tr) == 8192, "try_alloc_page_run run size should be 8192, got %llu",
+        (unsigned long long)shm::block_size(tr));
+  shm::free(tr);
+
   if (failures) {
     std::printf("oolshmtest: %d FAILURES\n", failures);
     return 1;
