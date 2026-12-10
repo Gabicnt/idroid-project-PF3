@@ -5,8 +5,8 @@ equipe Build. Tudo aqui foi verificado nesta VM (Ubuntu 24.04.5 LTS, x86_64)
 a partir de uma árvore limpa; nada é promessa — o que ainda não foi validado
 está marcado como tal.
 
-Base do código: `tiann/idroid` no commit `00723eb` (branch `pf3/build` neste
-worktree). O relatório da auditoria (Fase 1) está em
+Base do código: `tiann/idroid` v0.3, commit `ae57c0a` (branch `pf3r/build` neste
+worktree, rebase das 5 commits da `pf3/build` sobre a v0.3 em 2026-12-10). O relatório da auditoria (Fase 1) está em
 `~/workspace/idroid-pf3/RELATORIO-FASE1.md`.
 
 ## 1. Toolchain (Passo 0)
@@ -213,10 +213,13 @@ Falta, com o motivo (aviso do próprio `build-apk.sh`):
 
 ### Binários guest extraídos da release v0.3 do upstream (sem Mac)
 
-O `build-apk.sh` **não precisou de mudança**: ele já empacotava
-`build/guest-installer/idroid-installd` em `assets/installer/` e
+O `build-apk.sh` empacota `build/guest-installer/idroid-installd` e
+`build/guest-dns/idroid-dns` em `assets/daemons/` e
 `build/guest-audio/iDroidAudio.driver/` em `assets/audio/` quando os
-arquivos existem — só avisava quando faltavam. O que faltava era obtê-los
+arquivos existem — só avisa quando faltam. O layout `assets/daemons/` veio
+do upstream v0.3 no rebase (`pf3r/build`, 2026-12-10): é o que o
+`GuestFiles.java` da v0.3 lê (`assets/daemons/` → `/usr/libexec`, com
+registro dos jobs via `fwprep job`). O que faltava era obtê-los
 sem Mac. Decisão do usuário (2026-12-10 ~17:04): extrair os binários
 prontos do APK oficial do upstream, opção 1 de
 `~/workspace/idroid-pf3/research/installd-solucoes.md` (a CI do fork fica
@@ -235,6 +238,9 @@ Origem (para não virar caixa-preta):
   - `build/guest-audio/iDroidAudio.driver/iDroidAudio` — 87.168 bytes, SHA256
     `44eaa839f4fee37f053877ff3a0242327881cc58919b953dbe3831409377b88d`
     (+ `Info.plist`, 1.042 bytes, do mesmo `.driver`).
+  - `build/guest-dns/idroid-dns` — 52.576 bytes, SHA256
+    `176455b3b2f3f80bade6f4853a65769f9136ad7c4a6ce85d354bd978f5f60f1d`
+    (extraído no rebase para a v0.3, 2026-12-10; ver abaixo).
 
 Verificação do que foi extraído (`file` + `llvm-objdump --macho` do NDK):
 
@@ -247,22 +253,32 @@ Verificação do que foi extraído (`file` + `llvm-objdump --macho` do NDK):
   `com.apple.springboard.finishedstartup`.
 - `iDroidAudio`: **Mach-O 64-bit arm64e** bundle, mesmo SDK.
 
-Diferença de caminho (não é erro): no APK v0.3 do upstream o installd
-está em `assets/daemons/idroid-installd` — o upstream mudou o layout
-depois da nossa base `00723eb`. O PF3 continua com o layout da base
-(`GuestFiles.java` lê `assets/installer/` e `assets/audio/`), então os
-binários extraídos vão para `build/guest-installer/` e
-`build/guest-audio/` e o `build-apk.sh` os coloca nos caminhos que o
-nosso app espera. O fonte do installd é idêntico ao nosso (a pesquisa
-conferiu: `git log origin/main -- guest/installer/` só tem os commits da
-base), então o binário da v0.3 é o mesmo que o nosso fonte produziria.
+Layout unificado com o upstream: depois do rebase para a v0.3 o PF3 usa
+o mesmo `assets/daemons/` do upstream (antes, na base `00723eb`, o
+`GuestFiles.java` lia `assets/installer/`). Os binários extraídos vão
+para `build/guest-installer/` e `build/guest-dns/` e o `build-apk.sh` os
+coloca em `assets/daemons/`; o áudio continua em
+`build/guest-audio/` → `assets/audio/`. O fonte do installd é idêntico
+ao nosso (a pesquisa conferiu: `git log origin/main -- guest/installer/`
+só tem os commits da base), então o binário da v0.3 é o mesmo que o nosso
+fonte produziria.
 
-Observado no APK v0.3 e **não usado**: `assets/daemons/idroid-dns`
+DNS extraído no rebase (2026-12-10): `assets/daemons/idroid-dns`
 (52.576 bytes, Mach-O arm64e, SHA256
-`176455b3b2f3f80bade6f4853a65769f9136ad7c4a6ce85d354bd978f5f60f1d`) —
-um daemon de DNS que o upstream adicionou depois da base `00723eb`; o
-PF3 não tem fonte dele em `guest/` nem consumidor no app, então não foi
-empacotado. Se um dia o PF3 quiser o DNS, é o mesmo truque.
+`176455b3b2f3f80bade6f4853a65769f9136ad7c4a6ce85d354bd978f5f60f1d`)
+é o daemon de DNS que o upstream adicionou na v0.3 (`guest/dns/idroid-dns.c`,
+internet no iOS) — o PF3 na base `00723eb` não tinha fonte dele em `guest/`
+nem consumidor no app, então não foi empacotado. No rebase a fonte veio
+junto (`guest/dns/`), o `build-apk.sh` já o empacota de
+`build/guest-dns/idroid-dns` (onde o `scripts/build-dns.sh` do upstream
+o coloca quando compilado no Mac, e onde o `scripts/install-dns.sh` o
+busca), e o `GuestFiles.java` da v0.3 o instala em `/usr/libexec` e
+registra o job `dev.idroid.dns` via `fwprep job`. Verificação do extraído
+(`file` + `llvm-objdump --macho` do NDK): **Mach-O 64-bit arm64e**,
+plataforma iOS, SDK 27.2, minos 27.0, só `libSystem.B.dylib` — o mesmo
+perfil do installd. Sem ele, o iOS fica sem DNS (e sem internet); com
+ele, o app passa a ter o que precisa para a rede — validação no aparelho
+pendente (primeiro boot).
 
 **Não é o APK final e não foi testado instalável** — o `adb` voltou
 (2026-12-10 17:00, POCO F3, túnel local 2944) e os testes no aparelho
@@ -304,12 +320,12 @@ Fluxo lido dos scripts (`scripts/device.sh`, `scripts/boot.sh`,
 | `scripts/test-isa-rewrite.sh` | `build/host/isa_rewrite_test` (roda) | compilador C++ do host |
 | `scripts/build-apk.sh` | `build/apk/idroid.apk` | JDK, SDK (platform 36 + build-tools), ikernel, fwprep |
 | `scripts/build-gpu.sh [lib\|bundle\|host\|record]` | `build/gpu/...` | Rust nightly, fontes GPU (`gpu-sources.sh`), iOS SDK p/ `bundle` |
-| `scripts/build-guest.sh`, `build-audio.sh`, `build-installer.sh` | `build/guest/`, `build/guest-audio/`, `build/guest-installer/` | **macOS + iOS SDK** (não rodam aqui) |
+| `scripts/build-guest.sh`, `build-audio.sh`, `build-installer.sh`, `build-dns.sh` | `build/guest/`, `build/guest-audio/`, `build/guest-installer/`, `build/guest-dns/` | **macOS + iOS SDK** (não rodam aqui; na falta deles, os binários são extraídos do APK oficial v0.3 — ver §5) |
 
 ## 8. Diferenças do PF3 em relação ao upstream
 
 O que o PF3 muda (plano; o código destas mudanças é das outras equipes e
-ainda não está nesta árvore — a base aqui é o upstream puro `00723eb`):
+ainda não está nesta árvore — a base aqui é o upstream v0.3 `ae57c0a`):
 
 - **Emulação ISA** (equipe ISA): reescrita estática no `fwprep` + fallback
   por SIGILL para o JIT. Classes em `fw/isa_census.py:24-44` e
