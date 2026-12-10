@@ -27,7 +27,21 @@ import java.util.Locale;
  */
 final class Setup {
     private static final String PREFS = "setup";
-    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb";
+    private static final String DONE = "done", PHANTOM_ADB = "phantom-adb", STORAGE_ACCEPTED = "storage-accepted";
+
+    /**
+     * The POCO F3 port (iDroid PF3): this build targets the Snapdragon 870 (Kryo 585,
+     * ARMv8.2-A) on Linux 4.19.157, where the ISA team emulates the ARMv8.3
+     * instructions the processor lacks and the Kernel team carries the 4.19
+     * fallbacks. Each flag below names the team whose work the relaxed check
+     * relies on; with all of them off, the checks are the upstream ones, and
+     * nothing here is removed silently.
+     */
+    static final boolean PF3_ADAPTED = true;
+    /** ISA team: jscvt/paca/pacg are emulated (rewritten + SIGILL fallback). */
+    static final boolean PF3_ISA_EMULATION = true;
+    /** Kernel team: pidfd via /proc, PAuth prctl skipped. */
+    static final boolean PF3_KERNEL_BACKPORT = true;
 
     /**
      * Free storage the whole installation needs, measured where the firmware goes: the
@@ -36,6 +50,17 @@ final class Setup {
     static final long STORAGE_NEEDED = 50_000_000_000L;
     /** From an IPSW already on the phone: the same, less the download, which is read in place. */
     static final long STORAGE_NEEDED_LOCAL = STORAGE_NEEDED - FirmwareDownload.TOTAL;
+    /**
+     * The least free storage the guide lets the install start with: the whole
+     * firmware download, plus the room the download keeps while writing it
+     * (FirmwareDownload's fetch needs, per member, its size plus 256 MB free).
+     */
+    static final long STORAGE_MINIMUM = FirmwareDownload.TOTAL + (256L << 20);
+    /**
+     * What the install needs free at its peak: the download, still on the device,
+     * plus the root being built beside it (FirmwareInstall writes it in root.new).
+     */
+    static final long STORAGE_INSTALL_PEAK = FirmwareDownload.TOTAL + FirmwareInstall.TOTAL;
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics. */
@@ -132,10 +157,30 @@ final class Setup {
         String[] v = kernelRelease().split("[.-]");
         try {
             int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
+            // The 5.13/5.10 floor is the panel's decision, not the ikernel's need (audit §3):
+            // the backport (Kernel team) carries 4.19 with fallbacks.
+            if (PF3_ADAPTED && PF3_KERNEL_BACKPORT) return major > 4 || (major == 4 && minor >= 19);
             return major > 5 || (major == 5 && minor >= kernelMinor(pauth));
         } catch (RuntimeException e) {
-            return true;
+            return true;  // not to be told: do not stand in the way
         }
+    }
+
+    /** {major, minor} of a release string, or null where it does not parse. */
+    private static int[] kernelVersion(String release) {
+        String[] v = release.split("[.-]");
+        try {
+            return new int[] {Integer.parseInt(v[0]), Integer.parseInt(v[1])};
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** True where the kernel passes only because of the PF3 4.19 backport. */
+    static boolean kernelReliesOnBackport() {
+        if (!PF3_ADAPTED || !PF3_KERNEL_BACKPORT || !kernelOk(false)) return false;
+        int[] v = kernelVersion(kernelRelease());
+        return v != null && (v[0] < 5 || (v[0] == 5 && v[1] < 13));
     }
 
     static long totalMemory(Context c) {
@@ -149,8 +194,46 @@ final class Setup {
     }
 
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
+    static boolean ignoresSpace(Context c) {
+        return new File(Kernel.home(c), "setup-ignore-space").exists();
+    }
+
+    /**
+     * The least free storage the guide lets the install start with, as configured:
+     * a file `setup-storage-minimum` beside the root, with a number of bytes, sets
+     * it (a missing or invalid file leaves STORAGE_MINIMUM).
+     */
+    static long storageFloor(Context c) {
+        try (BufferedReader r = new BufferedReader(new FileReader(new File(Kernel.home(c), "setup-storage-minimum")))) {
+            String line = r.readLine();
+            if (line != null) {
+                long v = Long.parseLong(line.trim());
+                if (v > 0) return v;
+            }
+        } catch (IOException | RuntimeException e) {
+            // missing or invalid: the default floor stands
+        }
+        return STORAGE_MINIMUM;
+    }
+
+    /** Whether the user accepted going on with less than STORAGE_NEEDED free. */
+    static boolean storageAccepted(Context c) {
+        return prefs(c).getBoolean(STORAGE_ACCEPTED, false);
+    }
+
+    static void acceptLowStorage(Context c) {
+        prefs(c).edit().putBoolean(STORAGE_ACCEPTED, true).apply();
+    }
+
+    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. */
+    static boolean storageOk(long free, long floor, boolean hasFirmware, boolean ignoreSpace, boolean accepted) {
+        if (hasFirmware || ignoreSpace) return true;
+        if (free >= STORAGE_NEEDED) return true;
+        return PF3_ADAPTED && accepted && free >= floor;
+    }
+
     static boolean storageOk(Context c) {
-        return storageOk(c, STORAGE_NEEDED);
+        return storageOk(freeStorage(c), storageFloor(c), Kernel.hasFirmware(c), ignoresSpace(c), storageAccepted(c));
     }
 
     /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */

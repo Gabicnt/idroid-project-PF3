@@ -18,6 +18,7 @@
 
     <string name="device_title">This device</string>
     <string name="device_body">iOS runs directly on this device\'s processor. It needs:</string>
+    <string name="device_pf3_note">PF3 port: PAC and JSCVT are emulated, Linux 4.19 is accepted with fallbacks, and the storage limit can be lowered. See each check below.</string>
     <string name="device_cpu">Processor</string>
     <string name="device_cpu_ok">64-bit ARM with the instructions iOS uses</string>
     <string name="device_cpu_emulated">Without %1$s: done in software. iOS may start more slowly.</string>
@@ -25,7 +26,9 @@
     <string name="device_cpu_not64">Not a 64-bit ARM processor. iOS cannot run on it.</string>
     <string name="device_kernel">Linux kernel</string>
     <string name="device_kernel_ok">%1$s</string>
+    <string name="device_kernel_ok_pf3">%1$s, with the PF3 4.19 fallbacks (pidfd via /proc; PAuth off)</string>
     <string name="device_kernel_bad">%1$s: %2$s or later is needed. A system update may bring one.</string>
+    <string name="device_kernel_bad_pf3">%1$s: 4.19 or later is needed (with the PF3 fallbacks). A system update may bring one.</string>
     <string name="device_memory">Memory</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s: 8 GB is recommended. iOS may be slow, or Android may stop it.</string>
@@ -33,6 +36,10 @@
     <string name="device_storage_ok">%1$s free</string>
     <string name="device_storage_low">%1$s free: %2$s are needed. Free some space, then check again.</string>
     <string name="device_storage_local">%1$s free: enough to install from an IPSW on the phone. Downloading it needs %2$s.</string>
+    <string name="device_storage_low_pf3">%1$s free: %2$s are needed for the full install. At least %3$s are needed to start; the install itself needs %4$s free at its peak, so free more room before it runs.</string>
+    <string name="device_storage_low_min">%1$s free: at least %2$s are needed to start the download. Free some space, then check again.</string>
+    <string name="device_storage_accept">Continue with %1$s free anyway</string>
+    <string name="device_storage_accepted">%1$s free (accepted: below the %2$s for the full install — the install may run out of room)</string>
     <string name="device_storage_installed">%1$s free (the firmware is installed)</string>
     <string name="device_unsupported">This device cannot run iOS.</string>
 
@@ -42,6 +49,7 @@
     <string name="gpu_ok">The GPU can draw for iOS.</string>
     <string name="gpu_no_host">This build of the app has no GPU support: iOS will draw on the processor.</string>
     <string name="gpu_refused">The GPU cannot draw for iOS: iOS will draw on the processor (slower).</string>
+    <string name="gpu_turnip">The Turnip driver (Mesa) is bundled with the app: the GPU runs on the embedded driver, not the system\'s.</string>
 
     <string name="background_title">Running in the background</string>
     <string name="background_body">iOS is hundreds of processes. Android stops the extra processes of an app beyond 32 (the “phantom process” limit) unless the limit is lifted, and that would stop iOS.</string>
@@ -51,8 +59,11 @@
     <string name="phantom_on">On: iOS would be stopped</string>
     <string name="phantom_not_needed">This Android version has no such limit.</string>
     <string name="phantom_how_settings">Turn on <b>Disable child process restrictions</b> in Developer options, then come back.</string>
+    <string name="phantom_how_settings_13">If this phone has <b>Disable child process restrictions</b> in Developer options, turn it on instead — then come back.</string>
     <string name="phantom_how_devoptions">Developer options are hidden. Open <b>About phone</b> and tap <b>Build number</b> (on some phones: the OS version) seven times, then come back.</string>
+    <string name="phantom_how_devoptions_xiaomi">Developer options are hidden. On Xiaomi, Redmi and POCO phones, open <b>About phone</b> and tap <b>OS version</b> (MIUI version on older phones) seven times, then open <b>Settings → Additional settings → Developer options</b>.</string>
     <string name="phantom_how_adb">On this Android version the limit can only be lifted from a computer, with ADB (USB debugging on). Run:</string>
+    <string name="phantom_how_adb_13">On Android 13 most phones have no switch for this: the limit is lifted from a computer with ADB. Turn on Developer options and USB debugging first, then run:</string>
     <string name="phantom_how_adb_fallback">If your phone has no such switch, lift the limit from a computer with ADB instead:</string>
     <string name="phantom_open_devoptions">Open Developer options</string>
     <string name="phantom_open_about">Open About phone</string>

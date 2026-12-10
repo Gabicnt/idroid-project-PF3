@@ -53,6 +53,7 @@ final class Gpu {
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             log.delete();
+            File icd = turnipIcd(c, home);
             // The frames go to this app's window through the relay the package carries for a
             // host of another user (the development boot's): for this one it only connects.
             // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -69,6 +70,13 @@ final class Gpu {
             // The library keeps its caches (compiled pipelines) under HOME.
             b.environment().put("HOME", dir.getPath());
             b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+            if (icd != null) {
+                // The Turnip driver bundled with the app (team GPU): the Vulkan
+                // loader takes it instead of the system's driver, in this
+                // process only.
+                b.environment().put("VK_ICD_FILENAMES", icd.getPath());
+                b.environment().put("VK_DRIVER_FILES", icd.getPath());
+            }
             Process p = b.start();
             // It listens once it has its device: a moment where there is one.
             for (int i = 0; i < 150 && p.isAlive(); i++) {
@@ -101,12 +109,18 @@ final class Gpu {
         log.delete();
         Process p = null;
         try {
+            File icd = turnipIcd(c, Kernel.home(c));
             ProcessBuilder b = new ProcessBuilder(host.getPath(), "-v", SOCKET + "-probe")
                     .directory(dir)
                     .redirectErrorStream(true)
                     .redirectOutput(log);
             b.environment().put("HOME", dir.getPath());
             b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+            if (icd != null) {
+                // As in start(): the bundled Turnip driver, in this process only.
+                b.environment().put("VK_ICD_FILENAMES", icd.getPath());
+                b.environment().put("VK_DRIVER_FILES", icd.getPath());
+            }
             p = b.start();
             for (int i = 0; i < 150 && p.isAlive(); i++) {
                 if (says(log, "listening on")) return Probe.YES;
@@ -120,6 +134,52 @@ final class Gpu {
         } finally {
             if (p != null) p.destroy();
         }
+    }
+
+    /**
+     * The Turnip driver (Mesa) bundled with the app, if any: a libvulkan_*.so
+     * among the package's native libraries (scripts/build-apk.sh puts the
+     * driver there; team GPU builds it). Null where no driver is bundled.
+     */
+    static File turnipDriver(Context c) {
+        File libs = new File(c.getApplicationInfo().nativeLibraryDir);
+        File[] all = libs.listFiles();
+        if (all == null) return null;
+        for (File f : all) {
+            String n = f.getName();
+            if (n.startsWith("libvulkan_") && n.endsWith(".so")) return f;
+        }
+        return null;
+    }
+
+    static boolean turnipBundled(Context c) {
+        return turnipDriver(c) != null;
+    }
+
+    /**
+     * The ICD file for the bundled Turnip driver, written beside the host's
+     * files: the Vulkan loader reads it from VK_ICD_FILENAMES. Null where no
+     * driver is bundled.
+     */
+    private static File turnipIcd(Context c, File home) throws IOException {
+        File driver = turnipDriver(c);
+        if (driver == null) return null;
+        File dir = new File(home, "gpu");
+        dir.mkdirs();
+        File icd = new File(dir, "vulkan.turnip.json");
+        // 1.3: what metal2vulkan needs; the Turnip driver on the Adreno 650 speaks 1.3.
+        String json = "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\""
+                + driver.getPath().replace("\\", "\\\\").replace("\"", "\\\"")
+                + "\",\"api_version\":\"1.3.0\"}}";
+        byte[] bytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (icd.exists() && icd.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(icd))) return icd;
+        // A new file, not the old one written over: a process that has it mapped keeps its own.
+        File fresh = new File(icd.getPath() + ".new");
+        try (OutputStream out = new FileOutputStream(fresh)) {
+            out.write(bytes);
+        }
+        if (!fresh.renameTo(icd)) throw new IOException("cannot put " + icd + " in place");
+        return icd;
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */

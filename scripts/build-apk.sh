@@ -37,7 +37,7 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
 "$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
-  -landroid -lnativewindow -llog -ldl
+  app/jni/panelshm.c -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
@@ -55,6 +55,16 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
     lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
+fi
+# The Turnip driver (Mesa) for the Adreno 650, where it is built (team GPU):
+# the driver's .so, packaged as a native library so the app can point the
+# Vulkan loader at it (app/src/.../Gpu.java). Without it the GPU's host
+# uses the system's Vulkan driver.
+if ls build/gpu/turnip/*.so >/dev/null 2>&1; then
+  cp build/gpu/turnip/*.so "$O/lib/arm64-v8a/"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libvulkan_*.so)
+else
+  echo "build-apk.sh: no build/gpu/turnip: the GPU's host will use the system's Vulkan driver"
 fi
 # The hook libraries that load the bundled Turnip driver (gpu/README.md: libadrenotools,
 # built by scripts/build-gpu.sh adrenotools from bylaws/libadrenotools): they go in as
