@@ -367,7 +367,10 @@ func TestRewriteISAKeepsCorecrypto(t *testing.T) {
 		le.PutUint32(b[0x21C:], m.initp)
 		copy(b[m.foff:], img[m.foff:])
 		before := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
-		counts := rewriteISA(b, isaRewriteOptions{})
+		counts, err := rewriteISA(b, isaRewriteOptions{})
+		if err != nil {
+			t.Fatalf("rewriteISA: %v", err)
+		}
 		after := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
 		if name == "/usr/lib/system/libcorecrypto.dylib" {
 			if counts.totalRewritten() != 0 || !slices.Equal(before, after) {

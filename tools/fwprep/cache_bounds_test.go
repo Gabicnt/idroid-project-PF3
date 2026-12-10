@@ -93,7 +93,7 @@ func TestTruncatedCacheReturnsError(t *testing.T) {
 				dir, _ := copyFixture(t, src, c.size)
 				err := mustNotPanic(t, entry, func() error {
 					if entry == "prepareCache" {
-						return prepareCache(dir, isaRewriteOptions{}, nil)
+						return prepareCache(dir, Options{}, isaRewriteOptions{}, nil)
 					}
 					return patchCache(dir, isaRewriteOptions{})
 				})
@@ -142,7 +142,7 @@ func TestCorruptHeaderReturnsError(t *testing.T) {
 			// A bad magic is skipped silently (like the loader does),
 			// everything else must be an error.
 			err = mustNotPanic(t, "prepareCache", func() error {
-				return prepareCache(dir, isaRewriteOptions{}, nil)
+				return prepareCache(dir, Options{}, isaRewriteOptions{}, nil)
 			})
 			if c.name == "bad-magic" {
 				if err != nil {
@@ -327,7 +327,7 @@ func TestPrepareRealCacheByteIdentical(t *testing.T) {
 		t.Fatalf("write copy A: %v", err)
 	}
 	if err := mustNotPanic(t, "prepareCache", func() error {
-		return prepareCache(dirA, isaRewriteOptions{}, nil)
+		return prepareCache(dirA, Options{}, isaRewriteOptions{}, nil)
 	}); err != nil {
 		t.Fatalf("prepareCache on intact real subcache: %v", err)
 	}

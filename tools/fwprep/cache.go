@@ -837,9 +837,16 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 		// scan: rewriteCode's outputs match none of
 		// rewriteISA's patterns, so the order is irrelevant to the
 		// bytes, but the section pass must see the slid file.
-		for _, m := range plainMappings(mf.b) {
-			if m.initp&4 != 0 {
-				rewriteCode(mf.b, m, codeOpts)
+		if mappings, err := plainMappings(mf.b); err != nil {
+			if failure == nil {
+				failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
+			}
+			slideFailed = true
+		} else {
+			for _, m := range mappings {
+				if m.initp&4 != 0 {
+					rewriteCode(mf.b, m, codeOpts)
+				}
 			}
 		}
 		if slideFailed {
