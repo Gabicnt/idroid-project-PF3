@@ -18,6 +18,7 @@
 
     <string name="device_title">This device</string>
     <string name="device_body">iOS runs directly on this device\'s processor. It needs:</string>
+    <string name="device_pf3_note">PF3 port: PAC and JSCVT are emulated, Linux 4.19 is accepted with fallbacks, and the storage limit can be lowered. See each check below.</string>
     <string name="device_cpu">Processor</string>
     <string name="device_cpu_ok">64-bit ARM with the instructions iOS uses</string>
     <string name="device_cpu_ok_emulated">64-bit ARM — %1$s emulated by the PF3 port</string>
@@ -34,6 +35,10 @@
     <string name="device_storage">Free storage</string>
     <string name="device_storage_ok">%1$s free</string>
     <string name="device_storage_low">%1$s free: %2$s are needed. Free some space, then check again.</string>
+    <string name="device_storage_low_pf3">%1$s free: %2$s are needed for the full install. At least %3$s are needed to start; the install itself needs %4$s free at its peak, so free more room before it runs.</string>
+    <string name="device_storage_low_min">%1$s free: at least %2$s are needed to start the download. Free some space, then check again.</string>
+    <string name="device_storage_accept">Continue with %1$s free anyway</string>
+    <string name="device_storage_accepted">%1$s free (accepted: below the %2$s for the full install — the install may run out of room)</string>
     <string name="device_storage_installed">%1$s free (the firmware is installed)</string>
     <string name="device_unsupported">This device cannot run iOS.</string>
 
