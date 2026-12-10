@@ -3,6 +3,7 @@
 #include "darwin.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -79,9 +80,25 @@ int open_flags_to_linux(int d) {
   if (d & O_EXCL_) l |= O_EXCL;
   if (d & O_NOCTTY_) l |= O_NOCTTY;
   if (d & O_DIRECTORY_) l |= O_DIRECTORY;
-  if (d & O_DSYNC_) l |= O_DSYNC;
+  // O_SYNC is a superset of O_DSYNC on Linux (O_SYNC = __O_SYNC | O_DSYNC),
+  // so a plain `& O_SYNC` test would match O_DSYNC too and silently promote
+  // it. Test for the exact bit (#16): only a guest O_SYNC becomes a host
+  // O_SYNC; a guest O_DSYNC stays O_DSYNC.
+  if ((d & O_SYNC_) == O_SYNC_) l |= O_SYNC;
+  else if (d & O_DSYNC_) l |= O_DSYNC;
   if (d & O_CLOEXEC_) l |= O_CLOEXEC;
   if (d & O_SYMLINK_) l |= O_PATH | O_NOFOLLOW;
+  return l;
+}
+
+int msync_flags_to_linux(int d) {
+  // Translate bit by bit (#15): the Darwin and Linux values coincide for
+  // MS_ASYNC and MS_INVALIDATE but not for MS_SYNC (Darwin 0x10, Linux 4).
+  // Unknown bits are dropped — the old code ignored the flags entirely.
+  int l = 0;
+  if (d & MS_ASYNC_) l |= MS_ASYNC;
+  if (d & MS_INVALIDATE_) l |= MS_INVALIDATE;
+  if (d & MS_SYNC_) l |= MS_SYNC;
   return l;
 }
 
