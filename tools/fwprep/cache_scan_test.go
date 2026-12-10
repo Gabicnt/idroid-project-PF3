@@ -98,13 +98,24 @@ func TestParallelScanMatchesSequential(t *testing.T) {
 
 	// Sequential reference: one pass over the whole mapping.
 	seq := append([]byte(nil), b...)
-	m := plainMappings(seq)[0]
+	seqMappings, err := plainMappings(seq)
+	if err != nil {
+		t.Fatalf("plainMappings(seq): %v", err)
+	}
+	m := seqMappings[0]
 	seqTpidrro := rewriteTpidrro(seq, m)
-	seqCounts := rewriteISA(seq, isaRewriteOptions{})
+	seqCounts, err := rewriteISA(seq, isaRewriteOptions{})
+	if err != nil {
+		t.Fatalf("rewriteISA(seq): %v", err)
+	}
 
 	// Parallel scan: the same mapping in 64-byte chunks, through the pool.
 	par := append([]byte(nil), b...)
-	m = plainMappings(par)[0]
+	parMappings, err := plainMappings(par)
+	if err != nil {
+		t.Fatalf("plainMappings(par): %v", err)
+	}
+	m = parMappings[0]
 	chunks := scanChunks(m, 64)
 	if len(chunks) != 16 {
 		t.Fatalf("scanChunks(0x400, 64) = %d chunks; want 16", len(chunks))
