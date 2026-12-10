@@ -152,34 +152,81 @@ veredito, só build verificado.
 scripts/build-apk.sh        # -> build/apk/idroid.apk
 ```
 
-Verificado do zero (2026-12-10, Otto): **sucesso, 44 s** (depois do ikernel).
-O APK de teste (`dev.idroid.panel`, minSdk 26, targetSdk 33, **19.928.819
-bytes**) está assinado (`apksigner verify`: v2+v3 OK, 1 signer) e `aapt2 dump
-badging` confirma o pacote. Rebuild em 2026-12-10 20:09 com Go no PATH
-(fwprep incluído) e com o installd + áudio extraídos da release v0.3 do
-upstream (ver abaixo): **19.945.530 bytes**, assinado (v2+v3 OK, 1 signer),
-com `assets/installer/idroid-installd` e
-`assets/audio/iDroidAudio.driver/` dentro — o SHA256 do installd dentro do
-APK é idêntico ao do binário extraído. Conteúdo conferido com `unzip -l`:
+Verificado do zero (2026-12-10, Otto, base `00723eb`): **sucesso, 44 s**
+(depois do ikernel). O APK de teste (`dev.idroid.panel`, minSdk 26,
+targetSdk 33, **19.928.819 bytes**) está assinado (`apksigner verify`:
+v2+v3 OK, 1 signer) e `aapt2 dump badging` confirma o pacote. Rebuild em
+2026-12-10 20:09 com Go no PATH (fwprep incluído) e com o installd +
+áudio extraídos da release v0.3 do upstream (ver abaixo): **19.945.530
+bytes**, assinado (v2+v3 OK, 1 signer), com
+`assets/installer/idroid-installd` e `assets/audio/iDroidAudio.driver/`
+dentro — o SHA256 do installd dentro do APK é idêntico ao do binário
+extraído.
+
+Rebuild no rebase para a v0.3 (2026-12-10 20:37, branch `pf3r/build`,
+commit `34aef90`): **20.146.649 bytes**, versão `0.3-6-g34aef90`
+(versionCode **139**), assinado (v2+v3 OK, 1 signer) com a mesma chave
+do APK do merge seco — `build/debug.keystore` copiado de
+`work-merge-dry/build/` (certificado SHA-256
+`0ac15ce6ae591acdf9fbea0f732b5d111641b8fab437d438aeb8402288ef44f5`),
+para instalar por cima do APK atual (versionCode 134) sem reinstalar o
+firmware (ver "Atualização por cima" abaixo). SHA256 do APK:
+`2c9fc8a85c4109431917f4aa17c1a3bf5bf5efdd39667f617c312c26efac8f24`.
+O ikernel foi rebuildado da árvore v0.3 (31/31 passos, 1 warning
+pré-existente do upstream em `kernel/loader.cpp:673`) e o fwprep
+rebuildado pelo próprio `build-apk.sh` (Go no PATH). Conteúdo conferido
+com `unzip -l` (SHA256 do installd e do dns dentro do APK idênticos aos
+dos binários extraídos):
 
 | No APK | De onde | Tamanho |
 |---|---|---|
-| `lib/arm64-v8a/libikernel.so` | `scripts/build.sh` (base `00723eb`) | 8.816.400 |
+| `lib/arm64-v8a/libikernel.so` | `scripts/build.sh` (árvore v0.3 `ae57c0a`) | 9.016.912 |
 | `libidroidpanel.so`, `libidroidrelay.so` | `app/jni/display.c`, `tools/display-relay.c` | 17.688 / 8.304 |
 | `libgpuhost.so` | `build/gpu/host/bin/gpu-host` (equipe GPU), com `llvm-strip` | 391.432 |
 | `libreims_vgpu.so` | `build/gpu/host/lib/libreims_vgpu.so` (equipe GPU), com `llvm-strip` (de 160.942.128) | 20.524.144 |
 | `libreims_vgpu_compile.so` | `build/gpu/host/bin/reims-vgpu-compile`, com `llvm-strip` | 1.647.056 |
 | `libvulkan_freedreno.so` | `build/gpu/turnip/` — Turnip-Z A650-patched (equipe GPU) | 14.712.552 |
 | `libadrenotools.so`, `libhook_impl.so`, `libmain_hook.so` | `build/gpu/adrenotools/` (equipe GPU) | 862.560 / 1.887.792 / 8.424 |
-| `libfwprep.so` | `scripts/build-fwprep.sh android` (base) | 7.475.472 |
-| `classes.dex` | `app/src/` (base) | 106.120 |
-| `assets/installer/idroid-installd` | extraído da release v0.3 do upstream (ver abaixo) | 73.616 |
+| `libfwprep.so` | `scripts/build-fwprep.sh android` (v0.3) | 7.649.616 |
+| `classes.dex` | `app/src/` (v0.3) | 148.468 |
+| `assets/daemons/idroid-installd` | extraído da release v0.3 do upstream (ver abaixo) | 73.616 |
+| `assets/daemons/idroid-dns` | extraído da release v0.3 do upstream (ver abaixo) | 52.576 |
 | `assets/audio/iDroidAudio.driver/iDroidAudio` (+ `Info.plist`) | extraído da release v0.3 do upstream (ver abaixo) | 87.168 (+ 1.042) |
+
+### Atualização por cima (requisito do usuário, 2026-12-10 17:35)
+
+O usuário está instalando o firmware agora pelo APK do merge seco
+(`0.2-71-g35391db`, versionCode 134). O APK v0.3-pf3 tem que instalar
+**por cima** do atual, mantendo sistema e firmware — sem baixar os 11 GB
+de novo e sem reinstalar tudo. Duas condições, ambas verificadas neste
+build:
+
+- **Mesma chave de assinatura.** Cada worktree gera seu próprio
+  `build/debug.keystore`; o APK atual foi assinado com o de
+  `work-merge-dry/build/` (certificado SHA-256 `0ac15ce6...`, conferido
+  com `apksigner`) e o keystore de `work-build/build/` é **diferente**.
+  Antes de buildar, o keystore do `work-merge-dry` foi copiado para o
+  `build/` deste worktree, e o `apksigner verify --print-certs` do APK
+  final confirma o certificado `0ac15ce6...`. Com outra chave, o Android
+  recusa instalar por cima. Esse keystore virou a chave de lançamento do
+  usuário — preserve-o (está em `build/`, fora do git, como os demais
+  artefatos). Atenção: o CI assinaria com outra chave sem o secret
+  `ANDROID_KEYSTORE` (decisão pendente do usuário).
+- **versionCode maior que 134.** O `build-apk.sh` tira o versionCode de
+  `git rev-list --count HEAD`: 139 nesta árvore rebaseada. A base
+  `ae57c0a` sozinha tem 133 — menos que 134; só passa porque os commits
+  PF3 sentam por cima. Conferir o número antes de cada APK final; se um
+  dia ficar ≤ 134, não inventar um número — reportar.
+
+O `build-apk.sh` não mexe em nada disso: mesmo pacote
+(`dev.idroid.panel`), mesmo fluxo de assinatura, versionCode por
+contagem de commits. A compatibilidade do sistema já preparado fica com
+as equipes Kernel (Nilo) e Painel (Mara).
 
 O `build-apk.sh` empacota cada parte **só se ela existir**, com um aviso
 próprio quando falta (antes, o bloco da GPU era tudo-ou-nada: sem o bundle
 do Metal, o host, a biblioteca e o Turnip ficavam todos de fora). O que
-mudou no script (branch `pf3/build`):
+mudou no script (branch `pf3r/build`):
 
 - Bloco do host da GPU separado do bundle: o host (`gpu-host`,
   `libreims_vgpu.so`, `reims-vgpu-compile`) é empacotado quando existe,
@@ -280,16 +327,16 @@ perfil do installd. Sem ele, o iOS fica sem DNS (e sem internet); com
 ele, o app passa a ter o que precisa para a rede — validação no aparelho
 pendente (primeiro boot).
 
-**Não é o APK final e não foi testado instalável** — o `adb` voltou
-(2026-12-10 17:00, POCO F3, túnel local 2944) e os testes no aparelho
-estão rodando a partir do merge seco (`pf3/dry-merge`); este APK aqui
-continua sendo da base, com o installd e o áudio extraídos da v0.3.
-Além disso, este APK de teste é da base (`00723eb`): o ikernel é o de base
-(sem os fixes da Duda), o app é o de base (sem o `panelshm.c` e sem o
-`Gpu.java` com Turnip da Mara) e o fwprep é o de base (sem o scan paralelo
-e sem o cursor com limites do Nilo). O APK final só existe depois da
-integração (#12) juntar as 5 branches — o que este passo entrega é o
-**processo**: com as branches juntadas, remontar o APK leva minutos.
+**Não é o APK final e não foi testado instalável** — o `adb` caiu ~17:14
+e não voltou (nada foi testado no aparelho a partir do merge seco);
+este APK aqui é só da branch Build rebaseada (`pf3r/build`): o ikernel,
+o app e o fwprep são os do upstream v0.3 (sem os fixes da Duda, sem o
+`panelshm.c` e sem o `Gpu.java` com Turnip da Mara, sem o scan paralelo
+e sem o cursor com limites do Nilo — os rebases das outras equipes
+ainda não entraram). O APK final só existe depois da integração juntar
+as 5 branches rebaseadas — o que este passo entrega é o **processo** e
+um APK que já instala por cima do atual (ver "Atualização por cima"
+acima): com as branches juntadas, remontar o APK leva minutos.
 
 ## 6. Depuração (Passo 6 — fluxo documentado, validação ao vivo pendente)
 
