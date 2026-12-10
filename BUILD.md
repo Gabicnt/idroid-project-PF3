@@ -146,28 +146,73 @@ Regra da equipe: **suíte completa antes de qualquer veredito de
 "funcionando"** — enquanto os testes de aparelho não rodarem, nada aqui é
 veredito, só build verificado.
 
-## 5. Empacotamento (Passo 5, parcial)
+## 5. Empacotamento (Passo 5 — processo validado, pacote de teste)
 
 ```sh
 scripts/build-apk.sh        # -> build/apk/idroid.apk
 ```
 
-Verificado: **sucesso, 45 s**. O APK (`dev.idroid.panel`, minSdk 26,
-targetSdk 33, 5.698.605 bytes) está assinado (`apksigner verify`: v2+v3 OK) e
-contém `lib/arm64-v8a/libikernel.so` (8,8 MB), `libfwprep.so` (6,9 MB),
-`libidroidpanel.so`, `libidroidrelay.so` e `classes.dex`.
+Verificado do zero (2026-12-10, Otto): **sucesso, 44 s** (depois do ikernel).
+O APK de teste (`dev.idroid.panel`, minSdk 26, targetSdk 33, **19.928.819
+bytes**) está assinado (`apksigner verify`: v2+v3 OK, 1 signer) e `aapt2 dump
+badging` confirma o pacote. Conteúdo conferido com `unzip -l`:
+
+| No APK | De onde | Tamanho |
+|---|---|---|
+| `lib/arm64-v8a/libikernel.so` | `scripts/build.sh` (base `00723eb`) | 8.816.400 |
+| `libidroidpanel.so`, `libidroidrelay.so` | `app/jni/display.c`, `tools/display-relay.c` | 17.688 / 8.304 |
+| `libgpuhost.so` | `build/gpu/host/bin/gpu-host` (equipe GPU), com `llvm-strip` | 391.432 |
+| `libreims_vgpu.so` | `build/gpu/host/lib/libreims_vgpu.so` (equipe GPU), com `llvm-strip` (de 160.942.128) | 20.524.144 |
+| `libreims_vgpu_compile.so` | `build/gpu/host/bin/reims-vgpu-compile`, com `llvm-strip` | 1.647.056 |
+| `libvulkan_freedreno.so` | `build/gpu/turnip/` — Turnip-Z A650-patched (equipe GPU) | 14.712.552 |
+| `libadrenotools.so`, `libhook_impl.so`, `libmain_hook.so` | `build/gpu/adrenotools/` (equipe GPU) | 862.560 / 1.887.792 / 8.424 |
+| `libfwprep.so` | `scripts/build-fwprep.sh android` (base) | 7.475.472 |
+| `classes.dex` | `app/src/` (base) | 106.120 |
+
+O `build-apk.sh` empacota cada parte **só se ela existir**, com um aviso
+próprio quando falta (antes, o bloco da GPU era tudo-ou-nada: sem o bundle
+do Metal, o host, a biblioteca e o Turnip ficavam todos de fora). O que
+mudou no script (branch `pf3/build`):
+
+- Bloco do host da GPU separado do bundle: o host (`gpu-host`,
+  `libreims_vgpu.so`, `reims-vgpu-compile`) é empacotado quando existe,
+  mesmo sem o bundle; o bundle vai para `assets/gpu` só quando existe.
+- Bloco do Turnip (mesmo contrato da equipe Painel): `build/gpu/turnip/*.so`
+  como biblioteca nativa do pacote.
+- Bloco do libadrenotools (novo): `build/gpu/adrenotools/*.so` como
+  bibliotecas nativas, extraídas ao lado do host na instalação — sem elas o
+  host não carrega o Turnip embutido.
+
+A biblioteca empacotada foi conferida: o `libreims_vgpu.so` com strip
+mantém o caminho do Turnip (`adrenotools_open_libvulkan`,
+`IDROID_TURNIP_DIR`, `libvulkan_freedreno.so` presentes nas strings) —
+o strip tira só os símbolos de debug, não o código. Os binários da GPU
+empacotados são os mesmos validados no aparelho pela equipe GPU (harness
+exit 0, "Turnip Adreno (TM) 650, Vulkan 1.3").
+
+Os artefatos da GPU entram no `build/gpu/` deste worktree como saídas de
+build (fora do git, `/build/` no `.gitignore`): copiar de
+`~/workspace/idroid-pf3/work-gpu/build/gpu/` (`host/`, `turnip/`,
+`adrenotools/`) antes de rodar o `build-apk.sh`. O `build-apk.sh` avisa
+quando cada parte falta, então o processo roda também sem elas (APK menor,
+só CPU).
 
 Falta, com o motivo (avisos do próprio `build-apk.sh`):
 
-- `no build/gpu: the app will draw on the CPU` — sem `build-gpu.sh`
-  (equipe GPU: fontes `reims-vgpu`/`metal2vulkan` + Rust nightly + Turnip).
+- `no build/gpu/bundle: the Metal bundle needs the iOS SDK (macOS)` —
+  `reims-graphics.bundle` (lado iOS do Metal) só compila com `xcrun` no
+  Mac; sem ele o app não tem o lado guest da GPU.
 - `no build/guest-audio: iOS will have no sound device` — sem iOS SDK (Mac).
 - `no build/guest-installer: IPA files cannot be installed` — sem iOS SDK (Mac).
 
-Ou seja: o APK compila e empacota o que o Linux consegue construir, mas **não
-é o pacote completo** e **não foi testado instalável** — não há aparelho
-conectado (`adb devices` vazio). Instalação e boot ficam para quando houver
-aparelho com firmware.
+**Não é o APK final e não foi testado instalável** — não há aparelho
+conectado (`adb` fora do ar; reativar a depuração sem fio no POCO F3).
+Além disso, este APK de teste é da base (`00723eb`): o ikernel é o de base
+(sem os fixes da Duda), o app é o de base (sem o `panelshm.c` e sem o
+`Gpu.java` com Turnip da Mara) e o fwprep é o de base (sem o scan paralelo
+e sem o cursor com limites do Nilo). O APK final só existe depois da
+integração (#12) juntar as 5 branches — o que este passo entrega é o
+**processo**: com as branches juntadas, remontar o APK leva minutos.
 
 ## 6. Depuração (Passo 6 — fluxo documentado, validação ao vivo pendente)
 
