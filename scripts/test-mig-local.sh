@@ -11,10 +11,19 @@
 set -e
 cd "$(dirname "$0")/.."
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
-CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/clang++"
+CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
 mkdir -p build/host
-"$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-  -Ikernel tests/host/migtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/mig.cpp -o build/host/migtest
+if [ -x "$CXX" ]; then
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -Ikernel tests/host/migtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/mig.cpp -o build/host/migtest
+elif [ -x build/host/migtest ]; then
+  # The CI's arm64 runner has no NDK (it has none for arm64 Linux): the
+  # build job compiles migtest and carries it in the android-arm64
+  # artifact, and this runner just runs it (test.yml).
+  echo "test-mig-local.sh: no NDK ($NDK); using build/host/migtest from the build job"
+else
+  echo "test-mig-local.sh: no NDK ($NDK) and no build/host/migtest" >&2; exit 1
+fi
 if command -v qemu-aarch64-static >/dev/null 2>&1; then
   qemu-aarch64-static build/host/migtest
 else

@@ -60,6 +60,11 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: scripts/test-host.sh build
+      # migtest needs the NDK (and qemu to run), and the arm64 runner has
+      # neither: compile it here and carry it in the artifact, so the
+      # local job's test-mig-local.sh can run it without rebuilding.
+      - name: migtest for the arm64 runner
+        run: scripts/test-mig-local.sh
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
@@ -88,6 +93,7 @@ jobs:
             build/android/ikernel
             build/android/ikernel-base
             build/host/locktest
+            build/host/migtest
           if-no-files-found: error
 
   fwprep:
@@ -124,6 +130,13 @@ jobs:
           grep -m1 -E '^Features' /proc/cpuinfo
           grep -m1 -E '^CPU part' /proc/cpuinfo
           file build/android/ikernel build/host/locktest || true
+      # The GPU host tests compile against reims-vgpu's headers (work/src,
+      # gitignored): fetch the pinned sources before the host tests run.
+      # qemu runs the NDK-built migtest the build job carried over.
+      - name: GPU sources and qemu
+        run: |
+          scripts/gpu-sources.sh
+          sudo apt-get update -q && sudo apt-get install -y -q qemu-user-static
       - name: Host tests
         run: |
           scripts/test-host.sh 2>&1 | tee locktest.log
