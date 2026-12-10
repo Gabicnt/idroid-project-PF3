@@ -25,6 +25,7 @@
 
 #include "kevent.h"
 #include "isa_emulate.h"
+#include "isa_patch.h"
 #include "isa_ucontext.h"
 #include "loader.h"
 #include "log.h"
@@ -533,21 +534,37 @@ bool isa_mem_store(uint64_t addr, unsigned size, uint64_t value) {
 
 // The SIGILL fallback (Passo 4): an ARMv8.3 PAuth/JSCVT instruction the
 // Kryo 585 cannot execute — the static rewrite covers the shared cache, this
-// covers code outside it (JIT). Emulates, resumes after the instruction.
-// The first emulation is logged (the JIT can fault thousands of times a
-// second, so it stays silent after that); g_isa_emulated counts them.
-std::atomic<uint64_t> g_isa_emulated{0};
-
+// covers code outside it (JIT). Emulates, resumes after the instruction,
+// and patches the site on the first trap (kernel/isa_patch.h) so later
+// executions run natively. Faults are counted per class + top-N by PC in
+// the patcher; the first fault of each class is logged (the JIT can fault
+// thousands of times a second, so it stays silent after that).
 bool emulate_sigill(ucontext_t* uc) {
+  uint64_t pc = uc->uc_mcontext.pc;
   uint32_t insn;
-  memcpy(&insn, reinterpret_cast<void*>(uc->uc_mcontext.pc), 4);
+  memcpy(&insn, reinterpret_cast<void*>(pc), 4);
   IsaRegs regs;
   isa_regs_from_ucontext(uc, &regs);
   static const IsaMem mem{isa_mem_load, isa_mem_store};
-  if (!isa_emulate_sigill(insn, &regs, &mem)) return false;
-  if (g_isa_emulated.fetch_add(1) == 0)
-    logf("ikernel: SIGILL fallback emulated %#x at %#llx", insn, (unsigned long long)uc->uc_mcontext.pc);
+  if (!isa_emulate_sigill(insn, &regs, &mem)) {
+    isa_patch_count(pc, insn, false);
+    return false;
+  }
+  isa_patch_count(pc, insn, true);
+  static std::atomic<bool> logged[static_cast<size_t>(IsaPatchClass::kCount)]{};
+  IsaPatchClass cls = isa_patch_classify(insn);
+  bool expect = false;
+  if (logged[static_cast<size_t>(cls)].compare_exchange_strong(expect, true)) {
+    logf("ikernel: SIGILL fallback emulated %#x at %#llx", insn,
+         (unsigned long long)pc);
+  }
   isa_regs_to_ucontext(&regs, uc);
+  // Patch-on-first-trap (issue #5): best-effort, never fails the emulation.
+  if (isa_patch_site(pc, insn)) {
+    // A runtime patch modified guest code: keep the RO-cache dirty flag
+    // accurate (see vm.cpp: the prepared cache is known to have changed).
+    vm::note_ro_cache_write(pc, 4);
+  }
   return true;
 }
 
@@ -587,6 +604,9 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);
     log_guest_frames(m.regs[29]);
   }
+  // The SIGILL patch stats ride along with the thread dump: per-class
+  // fault counts, patched sites, and the top faulting PCs.
+  isa_patch_stats_log(logf);
   errno = saved;
 }
 
