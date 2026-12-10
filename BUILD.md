@@ -19,7 +19,7 @@ padrão abaixo sem variáveis extras, exceto Go e Rust, que entram no `PATH`).
 | Android NDK | **29.0.14206865** (r29) | `~/dev/env/android-sdk/ndk/29.0.14206865` | zip oficial `android-ndk-r29-linux.zip` (783.549.481 bytes), descompactado; `source.properties` confirma `Pkg.Revision = 29.0.14206865` |
 | Android SDK | platform `android-36`, build-tools `36.0.0`, platform-tools (adb 1.0.41), cmdline-tools 13114758 | `~/dev/env/android-sdk/` | zips oficiais descompactados (ver §5: o `sdkmanager` não funciona atrás do proxy desta VM) |
 | CMake | 3.28.3 | `/usr/bin/cmake` | já estava na VM (Ubuntu 24.04) |
-| Ninja | 1.11.1 | `/usr/bin/ninja` | já estava na VM |
+| Ninja | 1.11.1 | `/usr/bin/ninja` | `apt-get install -y ninja-build` (azure.archive.ubuntu.com, via proxy); **a VM perde pacotes apt a cada reinício** — o `.deb` está guardado em `~/workspace/idroid-pf3/tools/ninja-build_1.11.1-2_amd64.deb` (sha256 `6a17f76a0f75586f1292f6c61a9b07fd0dec963baf6a102b17673f601c6b323a`); para reinstalar sem rede: `sudo dpkg -i ~/workspace/idroid-pf3/tools/ninja-build_1.11.1-2_amd64.deb`. O `scripts/build.sh` aborta com as instruções se o ninja sumir de novo |
 | Clang do NDK | 21.0.0, target `aarch64-linux-android33` | dentro do NDK | parte do NDK |
 | Go | **1.26.0** (`go1.26.0 linux/amd64`) | `~/dev/env/go` | tarball oficial `go1.26.0.linux-amd64.tar.gz`; exige o `go.mod` (`go 1.26.0`) |
 | Rust | rustup 1.29.3; nightly `1.102.0-nightly (2026-12-09)` + target `aarch64-linux-android`; stable `1.100.1` | `~/.cargo` | `rustup` (sh.rustup.rs); o nightly datado exato do build da GPU vem do `rust-toolchain.toml` do `reims-vgpu` quando `scripts/gpu-sources.sh` rodar (ver §6) |
@@ -234,6 +234,14 @@ ainda não está nesta árvore — a base aqui é o upstream puro `00723eb`):
   apontando para `~/dev/env/` (ver §1). Isto vale para qualquer comando Go
   nesta VM, incluindo o `build-apk.sh` (que chama o `build-fwprep.sh`).
 - **`fw/isa_census.py` não cobre o XPAC** (ver §4.1). Avisar a equipe ISA.
+- **Ninja sumiu da VM (2026-12-10, issue #10 Passo 2)**: o `scripts/build.sh`
+  travava porque o ninja não estava em `/usr/bin`, `/usr/local/bin` nem como
+  módulo Python, e não havia `.deb` em cache. Resolvido reinstalando com
+  `apt-get install -y ninja-build` (1.11.1-2, via proxy); o `.deb` foi
+  guardado em `~/workspace/idroid-pf3/tools/` e o `build.sh` agora aborta com
+  as instruções de reinstalação se o ninja sumir de novo (a VM perde pacotes
+  apt a cada reinício). Build do ikernel refeito do zero após o fix:
+  **sucesso, 29/29 passos, 8.816.400 bytes, os mesmos 5 warnings** de base.
 - **Download do NDK duplicado**: dois downloads do mesmo zip correram em
   paralelo (um meu, um da Duda) — sem corrupção (arquivos diferentes), só
   banda dividida. O zip usado foi o meu, verificado pelo tamanho exato
