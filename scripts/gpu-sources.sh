@@ -1,11 +1,16 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# The two upstream sources the GPU path is built from, each at the commit this tree was
+# The three upstream sources the GPU path is built from, each at the commit this tree was
 # made against, with this tree's changes on top (gpu/patches):
 #   reims-vgpu    the host library (Metal's commands carried out on Vulkan), the guest's
 #                 Metal bundle and the wire between them
 #   metal2vulkan  the library's Vulkan runtime
+#   adrenotools   the rootless Adreno driver loader (bylaws/libadrenotools): the hook the
+#                 host's library loads a bundled Turnip driver through (gpu/README.md)
+#
+# The Turnip driver itself is not fetched here: it is a release asset (a .adpkg), staged
+# by hand at build/gpu/turnip/ as its .so beside its meta.json (gpu/README.md).
 #
 #   scripts/gpu-sources.sh        clones what is missing into work/src and applies the patches;
 #                                 says of a working copy that is there whether it matches them
@@ -15,7 +20,8 @@
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 SOURCES="reims-vgpu https://github.com/steelbrain/reims-vgpu abc5591f05303feed659d4236edfdef15c03aec7
-metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5"
+metal2vulkan https://github.com/steelbrain/metal2vulkan ea3ae5c095719234b213ec521b67e16b5dffc6d5
+adrenotools https://github.com/bylaws/libadrenotools 8fae8ce254dfc1344527e05301e43f37dea2df80"
 status=0
 # A diff without what follows a hunk's line numbers: the name of the function it is in, which
 # depends on the git that wrote it (its attributes and diff drivers), not on the change.
@@ -37,7 +43,8 @@ while read -r name url rev; do
         git -C "$dir" remote add origin "$url"
         git -C "$dir" fetch -q --depth 1 origin "$rev"
         git -C "$dir" checkout -q --detach FETCH_HEAD
-        git -C "$dir" apply --intent-to-add --whitespace=nowarn "$patch"
+        [ -f "$dir/.gitmodules" ] && git -C "$dir" submodule update -q --init --depth 1
+        git -C "$dir" apply --intent-to-add --whitespace=nowarn --allow-empty "$patch"
         echo "$name: $rev with gpu/patches/$name.patch, in $dir"
         continue
     fi

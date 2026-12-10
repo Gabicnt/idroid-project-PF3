@@ -426,6 +426,98 @@ class Host {
   }
 
   // One connection, to its end.
+  // Um pedido (o switch do serve): preenche rp/struct_out/pass_fd. O serve o
+  // chama para um pedido só e para cada pedido de um lote (kBatch).
+  void handle_one(Client*& client, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
+                  gpulink::Reply& rp, std::vector<uint8_t>& struct_out, int& pass_fd) {
+    switch (rq.op) {
+      case gpulink::kHello: {
+        Record r = {};
+        r.magic = kRecordMagic;
+        r.wire_version = RGFX_VERSION;
+        r.region_size = size_;
+        r.features = features_;
+        r.taken = taken_;
+        r.features_ext = features_ext_;
+        r.device_info_size = sizeof(RgfxDeviceInfo);
+        r.video_caps_size = sizeof(RgfxVideoCaps);
+        struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
+        memcpy(struct_out.data(), &r, sizeof r);
+        memcpy(struct_out.data() + sizeof r, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
+               r.device_info_size + r.video_caps_size);
+        break;
+      }
+      case gpulink::kOpen:
+        if (client) {
+          rp.result = kIOReturnBadArgument;
+          break;
+        }
+        client = new_client(fd);
+        rp.client = client->id;
+        rp.key = client->key;
+        pass_fd = region_fd_;
+        break;
+      case gpulink::kAttach:
+        if (client || !(client = attach(rq.client, rq.key))) rp.result = kIOReturnNotOpen;
+        break;
+      case gpulink::kEventPort: {
+        std::lock_guard<std::mutex> hold(lock_);
+        if (!(taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES)) {
+          rp.result = kIOReturnUnsupported;
+          break;
+        }
+        rp.scalars_out = 1;
+        rp.out[0] = ++event_names_;
+        events_[rp.out[0]] = EventPort{};
+        break;
+      }
+      case gpulink::kEventUnname:
+        event_unname(rq.in[0]);
+        break;
+      case gpulink::kEventWait:
+        rp.scalars_out = 1;
+        rp.result = display_wait(fd, rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
+        break;
+      case gpulink::kEventSignal:
+        rp.result = display_signal(rq.in[0], rq.in[1]);
+        break;
+      case gpulink::kPresent:
+        rp.scalars_out = 1;
+        rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
+        break;
+      case gpulink::kSurfaceRam:
+        if (!surfaces_in_place_) {
+          rp.result = kIOReturnUnsupported;
+          break;
+        }
+        rp.scalars_out = 1;
+        rp.out[0] = ram_size_;
+        pass_fd = ram_fd_;
+        break;
+      case gpulink::kSurfaceLock:
+        rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
+        break;
+      case gpulink::kSurfaceGone:
+        rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
+        break;
+      case gpulink::kEventExport:
+      case gpulink::kEventImport:
+      case gpulink::kMethod:
+        if (!client) {
+          rp.result = kIOReturnNotOpen;
+          break;
+        }
+        rp.scalars_out = rq.scalars_out;
+        rp.result = call(*client, fd, rq, struct_in, rp, struct_out);
+        if (rp.result != kIOReturnSuccess)
+          VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
+                  rq.selector, rp.result);
+        break;
+      default:
+        rp.result = kIOReturnUnsupported;
+    }
+  }
+
   void serve(int fd) {
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
@@ -438,6 +530,58 @@ class Host {
       gpulink::Request rq;
       if (static_cast<size_t>(n) < sizeof rq) break;
       memcpy(&rq, packet.data(), sizeof rq);
+      if (rq.magic == gpulink::kMagic && rq.op == gpulink::kBatch) {
+        // Um lote (kBatch): o cabeçalho seguido de `count` pedidos, respondidos
+        // todos numa só mensagem, em ordem (ver gpu_link.h).
+        gpulink::BatchHeader bh;
+        memcpy(&bh, packet.data(), sizeof bh);
+        if (bh.count == 0 || bh.count > 4096 || static_cast<size_t>(n) > gpulink::kBatchMaxBytes) break;
+        size_t at = sizeof bh;
+        answer.clear();
+        answer.resize(sizeof bh);
+        memcpy(answer.data(), &bh, sizeof bh);
+        int pass_fd = -1;
+        bool fd_passed = false, ok = true;
+        for (uint32_t i = 0; i < bh.count && ok; ++i) {
+          if (at + sizeof(gpulink::Request) > static_cast<size_t>(n)) {
+            ok = false;
+            break;
+          }
+          gpulink::Request sub;
+          memcpy(&sub, packet.data() + at, sizeof sub);
+          at += sizeof sub;
+          if (sub.magic != gpulink::kMagic || sub.scalars_in > gpulink::kScalars ||
+              sub.scalars_out > gpulink::kScalars ||
+              at + sub.struct_in_size > static_cast<size_t>(n)) {
+            ok = false;
+            break;
+          }
+          gpulink::Reply rp = {};
+          std::vector<uint8_t> struct_out;
+          // Um só fd por mensagem: kOpen/kSurfaceRam não vão em lote com outro
+          // pedido que passe fd; o segundo falha sem ser executado.
+          if ((sub.op == gpulink::kOpen || sub.op == gpulink::kSurfaceRam) && fd_passed) {
+            rp.result = kIOReturnBadArgument;
+          } else {
+            int sub_fd = -1;
+            handle_one(client, fd, sub, packet.data() + at, rp, struct_out, sub_fd);
+            if (sub_fd >= 0) {
+              pass_fd = sub_fd;
+              fd_passed = true;
+            }
+          }
+          at += sub.struct_in_size;
+          rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
+          const size_t was = answer.size();
+          answer.resize(was + sizeof rp + struct_out.size());
+          memcpy(answer.data() + was, &rp, sizeof rp);
+          if (!struct_out.empty())
+            memcpy(answer.data() + was + sizeof rp, struct_out.data(), struct_out.size());
+        }
+        if (!ok) break;
+        if (!send_packet(fd, answer, pass_fd)) break;
+        continue;
+      }
       if (rq.magic != gpulink::kMagic || rq.scalars_in > gpulink::kScalars ||
           rq.scalars_out > gpulink::kScalars ||
           sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
@@ -445,92 +589,7 @@ class Host {
       gpulink::Reply rp = {};
       std::vector<uint8_t> struct_out;
       int pass_fd = -1;
-      switch (rq.op) {
-        case gpulink::kHello: {
-          Record r = {};
-          r.magic = kRecordMagic;
-          r.wire_version = RGFX_VERSION;
-          r.region_size = size_;
-          r.features = features_;
-          r.taken = taken_;
-          r.features_ext = features_ext_;
-          r.device_info_size = sizeof(RgfxDeviceInfo);
-          r.video_caps_size = sizeof(RgfxVideoCaps);
-          struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
-          memcpy(struct_out.data(), &r, sizeof r);
-          memcpy(struct_out.data() + sizeof r, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
-                 r.device_info_size + r.video_caps_size);
-          break;
-        }
-        case gpulink::kOpen:
-          if (client) {
-            rp.result = kIOReturnBadArgument;
-            break;
-          }
-          client = new_client(fd);
-          rp.client = client->id;
-          rp.key = client->key;
-          pass_fd = region_fd_;
-          break;
-        case gpulink::kAttach:
-          if (client || !(client = attach(rq.client, rq.key))) rp.result = kIOReturnNotOpen;
-          break;
-        case gpulink::kEventPort: {
-          std::lock_guard<std::mutex> hold(lock_);
-          if (!(taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES)) {
-            rp.result = kIOReturnUnsupported;
-            break;
-          }
-          rp.scalars_out = 1;
-          rp.out[0] = ++event_names_;
-          events_[rp.out[0]] = EventPort{};
-          break;
-        }
-        case gpulink::kEventUnname:
-          event_unname(rq.in[0]);
-          break;
-        case gpulink::kEventWait:
-          rp.scalars_out = 1;
-          rp.result = display_wait(fd, rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
-          break;
-        case gpulink::kEventSignal:
-          rp.result = display_signal(rq.in[0], rq.in[1]);
-          break;
-        case gpulink::kPresent:
-          rp.scalars_out = 1;
-          rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0]);
-          break;
-        case gpulink::kSurfaceRam:
-          if (!surfaces_in_place_) {
-            rp.result = kIOReturnUnsupported;
-            break;
-          }
-          rp.scalars_out = 1;
-          rp.out[0] = ram_size_;
-          pass_fd = ram_fd_;
-          break;
-        case gpulink::kSurfaceLock:
-          rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
-          break;
-        case gpulink::kSurfaceGone:
-          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
-          break;
-        case gpulink::kEventExport:
-        case gpulink::kEventImport:
-        case gpulink::kMethod:
-          if (!client) {
-            rp.result = kIOReturnNotOpen;
-            break;
-          }
-          rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
-          if (rp.result != kIOReturnSuccess)
-            VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
-                    rq.selector, rp.result);
-          break;
-        default:
-          rp.result = kIOReturnUnsupported;
-      }
+      handle_one(client, fd, rq, packet.data() + sizeof rq, rp, struct_out, pass_fd);
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
       answer.resize(sizeof rp + struct_out.size());
       memcpy(answer.data(), &rp, sizeof rp);
@@ -657,6 +716,7 @@ class Host {
     std::vector<uint8_t> reply;
     bool done;
     uint32_t sent_type = 0;  // the message's, for the dump
+    int32_t error = kIOReturnSuccess;  // what the waiter woke with: the ring broke under it
   };
 
   using SizeDescKey = std::array<uint8_t, sizeof(RgfxTextureDescriptor)>;
@@ -776,6 +836,52 @@ class Host {
     h->irq_changed_.notify_all();
   }
 
+  // A broken record on the control completion ring: the guest wrote a size the
+  // ring cannot hold, so nothing after it can be trusted. Drop everything the
+  // guest has produced so far, fail the waiters of the records dropped with
+  // it, and where broken records burst, kill the control session. The host
+  // never dies over a bad guest: no abort, no exit, and no scan for the next
+  // header, which would only read more of the guest's garbage as records.
+  // The service thread's only: the counts below are its own, and the dead
+  // flag is set before the waiters are failed, so a post racing the reset
+  // either has its waiter failed here or refuses to publish at all.
+  void reset_control_ring(uint32_t type, uint32_t size) {
+    const uint64_t produced = load64(ring0_complete() + kProducer);
+    if (++control_broken_ <= 10 || control_broken_ % 256 == 0)
+      say("a broken record on the control completion ring (type %u, size %u, consumed %llu, produced %llu; %llu so far)",
+          type, size, (unsigned long long)consumed_, (unsigned long long)produced,
+          (unsigned long long)control_broken_);
+    const auto now = std::chrono::steady_clock::now();
+    if (control_burst_ == 0 || now - control_burst_start_ >= kControlBrokenWindow) {
+      control_burst_ = 0;
+      control_burst_start_ = now;
+    }
+    const bool kill = ++control_burst_ >= kControlBrokenBurst;
+    consumed_ = produced;
+    store64(ring0_complete() + kConsumer, consumed_);
+    bool killed = false;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (kill && !control_dead_.load()) {
+        control_dead_.store(true);
+        killed = true;
+      }
+      for (auto& [seqno, w] : waiters_) {
+        w.error = kIOReturnAborted;
+        w.done = true;
+      }
+      changed_.notify_all();
+    }
+    if (killed)
+      say("the control completion ring broke %llu times in %lld s: the GPU session is down; restart gpu-host to bring it back",
+          (unsigned long long)control_burst_, (long long)kControlBrokenWindow.count());
+    // The presents' answers were dropped with the ring: forget them, so a late
+    // answer cannot mark a surface refused. Under present_lock_ alone, never
+    // nested with lock_.
+    std::lock_guard<std::mutex> hold(present_lock_);
+    presents_.clear();
+  }
+
   // The framebuffer driver's interrupt service: the control ring's answers taken and handed to
   // their waiters, the ring armed and looked at again; then the accelerator's look at the
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
@@ -790,14 +896,17 @@ class Host {
         serviced = raised_;
       }
       for (;;) {
+        // The session is down: the control ring is no longer drained, but the
+        // display's ring and the queues' scan below still run.
+        if (control_dead_.load()) break;
         uint64_t produced = load64(ring0_complete() + kProducer);
         while (consumed_ != produced) {
           volatile uint8_t* rec = ring0_complete() + RGFX_RING_HEADER_SIZE + consumed_ % data;
           RgfxMsgHeader h = {};
           memcpy(&h, const_cast<uint8_t*>(rec), sizeof(uint32_t) * 2);
           if (h.size < 8 || h.size % 8 || h.size > data - consumed_ % data) {
-            say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
-            abort();
+            reset_control_ring(h.type, h.size);
+            break;
           }
           std::vector<uint8_t> bytes(h.size);
           memcpy(bytes.data(), const_cast<uint8_t*>(rec), h.size);
@@ -812,6 +921,9 @@ class Host {
             it->second.reply = std::move(bytes);
             it->second.done = true;
             changed_.notify_all();
+          } else if (++control_unmatched_ <= 10 || control_unmatched_ % 256 == 0) {
+            say("the control completion ring answered type %u seqno %llu with no waiter (%llu so far)",
+                h.type, (unsigned long long)h.seqno, (unsigned long long)control_unmatched_);
           }
         }
         arm_control();
@@ -880,6 +992,12 @@ class Host {
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
                uint64_t* out_seqno, Gone gone) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
+    // The session is down: fail at once, before the spin for room, which would
+    // wait forever on a guest that stopped taking the ring.
+    if (control_dead_.load()) {
+      if (out_seqno) *out_seqno = 0;
+      return kIOReturnAborted;
+    }
     uint64_t seqno;
     {
       std::lock_guard<std::mutex> posting(post_lock_);
@@ -909,6 +1027,19 @@ class Host {
         std::lock_guard<std::mutex> hold(lock_);
         waiters_[seqno] = Waiter{reply_type, {}, false, h.type};
       }
+      // The session may have died while this post was being written: publish
+      // nothing of it. The bytes already in the ring are unpublished (the
+      // producer still points before them), so taking `produced_` back is all
+      // the rollback there is.
+      if (control_dead_.load()) {
+        produced_ -= pad + message.size();
+        if (reply_type != 0) {
+          std::lock_guard<std::mutex> hold(lock_);
+          waiters_.erase(seqno);
+        }
+        if (out_seqno) *out_seqno = 0;
+        return kIOReturnAborted;
+      }
       store64(ring0_submit() + kProducer, produced_);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
@@ -928,6 +1059,9 @@ class Host {
         break;
       }
     }
+    // The waiter's own error: the service thread fails it where the control
+    // ring broke under it, so the answer is no longer worth waiting for.
+    if (r == kIOReturnSuccess) r = waiters_[seqno].error;
     if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
     waiters_.erase(seqno);
     return r;
@@ -943,6 +1077,14 @@ class Host {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     std::lock_guard<std::mutex> posting(post_lock_);
     for (uint32_t i = 0; i < count; i++) {
+      // The session is down: drop the rest of the batch. What is already
+      // published stays published; nothing unpublished is owed an answer.
+      if (control_dead_.load()) {
+        if (++post_run_dropped_ <= 10 || post_run_dropped_ % 256 == 0)
+          say("dropping a submit batch of %u messages: the GPU session is down (%llu batches so far)",
+              count - i, (unsigned long long)post_run_dropped_);
+        return;
+      }
       RgfxMsgHeader h = {};
       memcpy(&h, messages, sizeof h);
       h.seqno = ++seqno_;
@@ -2617,7 +2759,10 @@ class Host {
     std::vector<uint8_t> bytes(cached ? sizeof message : sizeof message.show);
     memcpy(bytes.data(), &message, bytes.size());
     uint64_t seqno = 0;
-    post(std::move(bytes), 0, nullptr, &seqno, [] { return false; });
+    // The session is down: the present was never posted, so there is no
+    // answer to wait for; recording seqno 0 would let a stranger's answer
+    // mark this surface refused.
+    if (post(std::move(bytes), 0, nullptr, &seqno, [] { return false; }) != kIOReturnSuccess) return;
     presents_[seqno] = surface;
     shown_surface_ = surface;
   }
@@ -2683,6 +2828,21 @@ class Host {
   std::thread service_;
   uint64_t consumed_ = 0;  // the control completion ring's count (the service thread's)
 
+  // The control completion ring's broken records (the service thread's counts):
+  // how many in all, how many in the current burst, when the burst started,
+  // and the records answered with no waiter waiting.
+  uint64_t control_broken_ = 0;
+  uint64_t control_burst_ = 0;
+  std::chrono::steady_clock::time_point control_burst_start_{};
+  uint64_t control_unmatched_ = 0;
+  // Whether the burst killed the control session: set by the service thread,
+  // read everywhere posts are made. The session stays down until gpu-host
+  // restarts; the process itself never dies over a bad guest.
+  std::atomic<bool> control_dead_{false};
+  // Five broken records in ten seconds kill the session.
+  static constexpr uint64_t kControlBrokenBurst = 5;
+  static constexpr std::chrono::seconds kControlBrokenWindow{10};
+
   std::mutex post_lock_;  // the control ring's producer side
   std::mutex trace_lock_;  // --trace: the three below
   std::map<uint64_t, std::pair<uint32_t, uint32_t>> sizes_;           // a texture's width and height
@@ -2697,6 +2857,7 @@ class Host {
   const uint64_t batch_features_ = g_batch ? kRgfxKextFeatureSubmitBatch | kRgfxKextFeatureQueuePublish : 0;
   uint64_t produced_ = 0;
   uint64_t seqno_ = 0;
+  uint64_t post_run_dropped_ = 0;  // submit batches dropped with the session down (post_lock_)
 
   std::mutex lock_;  // all below, and every Client
   std::condition_variable changed_;
