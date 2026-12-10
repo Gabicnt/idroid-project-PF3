@@ -24,6 +24,7 @@
 #include <linux/futex.h>
 
 #include "kevent.h"
+#include "guestmem.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -595,6 +596,15 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault inside a guarded guest-memory copy (guestmem::copyin/copyout/
+  // copyinstr): the faulting address is a guest address the copy was reading
+  // or writing. It longjmps back to the copy, which returns EFAULT for the
+  // syscall, instead of killing the process. This runs before the host-fault
+  // check below on purpose: the faulting pc is host code (the memcpy), so
+  // without this the copy would die as a "host fault". A fault on a host
+  // address inside a copy is still a host bug and falls through.
+  if (sig == SIGSEGV || sig == SIGBUS)
+    guestmem::guarded_copy_fault(reinterpret_cast<uint64_t>(si->si_addr));
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
