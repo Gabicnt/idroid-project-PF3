@@ -96,6 +96,7 @@ void probes_arm();
 void poke_add(uint64_t addr, uint32_t insn);
 void probes_enable(bool on);
 extern uint32_t g_probe_after;
+extern bool g_probes_on;  // set by probes_enable(); trap.cpp checks it before probe_tick()
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();
 

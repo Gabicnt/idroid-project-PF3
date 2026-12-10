@@ -31,7 +31,24 @@ struct Sys {
   static Sys fail(int e) { return {e, 0, 0}; }
 };
 
-void dispatch(ucontext_t* uc);
+void dispatch(ucontext_t* uc, bool via_signal);
+// via_signal: true when the call arrived through SIGSYS (a real seccomp
+// trap), false when it came through the fast-svc trampoline (no trap).
+// The counters below count only the SIGSYS arrivals: the residual trap
+// rate of gargalo #2. The fast-svc arrivals are counted separately so the
+// log shows the trampoline's coverage at runtime.
+
+// SIGSYS trap counters (gargalo #2): one line per dispatch is too noisy,
+// so dispatch() only counts and log_syscall_counts() reports. All counts
+// are SIGSYS arrivals; fast-svc arrivals are counted in fast_total().
+// Async-signal-safe: relaxed atomics only.
+void log_syscall_counts();
+uint64_t trap_total();       // SIGSYS arrivals
+uint64_t fast_total();       // fast-svc arrivals (no trap)
+uint64_t trap_count_bsd(int n);    // SIGSYS arrivals of BSD syscall n (0 when out of range)
+uint64_t trap_count_mach(int n);   // SIGSYS arrivals of Mach trap n (n positive; 0 when out of range)
+uint64_t trap_count_platform();    // SIGSYS arrivals of platform calls (x16 == 0x80000000)
+uint64_t trap_count_other();       // SIGSYS arrivals with a number outside the tables
 [[noreturn]] void guest_crashed(int sig);
 
 // Implemented per family.

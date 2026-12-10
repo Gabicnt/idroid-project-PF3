@@ -570,7 +570,7 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
 
 extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
   call_enter(th, uc);
-  trap::dispatch(uc);
+  trap::dispatch(uc, false);  // fast-svc trampoline: no seccomp trap happened
   call_leave(th, uc);
 }
 
@@ -617,7 +617,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     case SIGSYS: {
       ThreadHost* th = current_thread();
       if (th) call_enter(th, uc);
-      trap::dispatch(uc);
+      trap::dispatch(uc, true);  // seccomp trap: counts toward the residual rate
       if (th) call_leave(th, uc);
       return;
     }
