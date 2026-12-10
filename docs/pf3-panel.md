@@ -59,16 +59,16 @@ Cada adaptação diz no código e na tela de qual equipe ela depende:
 
 ## Armazenamento: os números reais (medidos do código)
 
-- Download do firmware (`FirmwareDownload.java:46`, `TOTAL`): 10.804.929.743 B
+- Download do firmware (`FirmwareDownload.java:46`, `TOTAL`): 10.804.578.692 B
   (~10,8 GB) — DeviceTree 51 KB + cryptex 2,4 GB + System 8,4 GB.
 - Instalação (`FirmwareInstall.java:30-36`, `TOTAL`): 23.939.728.689 B
   (~23,9 GB) escritos em `root.new` — System 14,5 GB + cryptex 7,6 GB +
   cache 1,5 GB + registry 10 MB + data 300 MB.
 - Pico da instalação em-app: download (10,8 GB, ainda no aparelho) + `root.new`
-  (23,9 GB) = 34.744.658.432 B (~34,7 GB) — é `STORAGE_INSTALL_PEAK`.
+  (23,9 GB) = 34.744.307.381 B (~34,7 GB) — é `STORAGE_INSTALL_PEAK`.
 - Piso para começar (`STORAGE_MINIMUM`): o download inteiro + 256 MB
   (`FirmwareDownload.java:280` exige, por membro, `compressedSize - have +
-  256 MB` livres) = 11.073.365.199 B (~11,1 GB). Abaixo disso nem o download
+  256 MB` livres) = 11.073.014.148 B (~11,1 GB). Abaixo disso nem o download
   termina.
 - `STORAGE_NEEDED` (50 GB) continua sendo o recomendado: pico + margem.
 
