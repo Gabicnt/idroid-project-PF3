@@ -201,8 +201,9 @@ void init() {
 // Takes a whole run of host pages from the arena (caller holds the arena lock).
 // Reuses an exact-size run from the large free list when there is one; else
 // bumps a fresh, page-aligned run. Sets *fresh when the run is fresh (already
-// zero). The Block is page-aligned either way.
-Block* alloc_large_locked(size_t n, bool* fresh) {
+// zero). The Block is page-aligned either way. Returns nullptr instead of
+// killing the process when the arena is exhausted, unless fatal_on_fail.
+Block* alloc_large_locked(size_t n, bool* fresh, bool fatal_on_fail) {
   uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
   Block* b = nullptr;
   Block** prev = &g_hdr->free_large;
@@ -214,14 +215,17 @@ Block* alloc_large_locked(size_t n, bool* fresh) {
   if (!b) {
     *fresh = true;
     g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
-    if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
+    if (g_hdr->bump + size > kArenaSize) {
+      if (fatal_on_fail) fatal("shared arena exhausted");
+      return nullptr;
+    }
     b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
     g_hdr->bump += size;
   }
   return b;
 }
 
-void* alloc(size_t n) {
+void* alloc_impl(size_t n, bool fatal_on_fail) {
   int c = class_of(n + sizeof(Block));
   Block* b;
   bool fresh = false;  // fresh arena memory is already zero (memfd pages)
@@ -233,13 +237,17 @@ void* alloc(size_t n) {
         g_hdr->free_class[c] = b->next;
       } else {
         fresh = true;
-        if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
+        if (g_hdr->bump + size > kArenaSize) {
+          if (fatal_on_fail) fatal("shared arena exhausted");
+          return nullptr;
+        }
         b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
         g_hdr->bump += size;
       }
       b->size = size;
     } else {
-      b = alloc_large_locked(n, &fresh);
+      b = alloc_large_locked(n, &fresh, fatal_on_fail);
+      if (!b) return nullptr;
       b->size = (n + sizeof(Block) + 4095) & ~4095ull;
     }
   }
@@ -253,16 +261,21 @@ void* alloc(size_t n) {
   return r;
 }
 
+void* alloc(size_t n) { return alloc_impl(n, true); }
+
+void* try_alloc(size_t n) { return alloc_impl(n, false); }
+
 // Allocates a whole run of host pages (the Block is page-aligned), for Mach OOL
 // by reference (#9): the run can be duplicated into a guest address range with
 // mremap, which needs a page-aligned source. Always a fresh or reused exact-size
 // run; never a size class (those are not page-aligned).
-void* alloc_page_run(size_t n) {
+void* alloc_page_run_impl(size_t n, bool fatal_on_fail) {
   Block* b;
   bool fresh = false;
   {
     Hold h(g_hdr->lock);
-    b = alloc_large_locked(n, &fresh);
+    b = alloc_large_locked(n, &fresh, fatal_on_fail);
+    if (!b) return nullptr;
     b->size = (n + sizeof(Block) + 4095) & ~4095ull;
   }
   b->next = nullptr;
@@ -272,6 +285,10 @@ void* alloc_page_run(size_t n) {
   if (!fresh) memset(r, 0, b->size - sizeof(Block));
   return r;
 }
+
+void* alloc_page_run(size_t n) { return alloc_page_run_impl(n, true); }
+
+void* try_alloc_page_run(size_t n) { return alloc_page_run_impl(n, false); }
 
 // The Block (page-aligned for a page run) backing a user pointer, for mapping
 // the run into a guest range. Only valid for pointers from alloc_page_run.
