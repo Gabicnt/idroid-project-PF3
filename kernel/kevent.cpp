@@ -24,6 +24,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
+#include "timer_heap.h"
 #include "vm.h"
 
 namespace idroid::kevent {
@@ -115,6 +116,14 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
 uint32_t g_wl_waiters[kMaxKnotes];
 Knote g_knotes[kMaxKnotes];
+// Min-heap of timer knotes ordered by deadline (#10): timer_main fires from
+// the top instead of scanning all knotes on every wake. The heap reads
+// Knote.deadline (single source of truth); all heap operations run under
+// g_lock. Only knotes with filter == EVFILT_TIMER and deadline != 0 are in
+// it; a one-shot that fired is out, a periodic one is re-pushed with its
+// next deadline.
+uint64_t timer_heap_deadline(int i) { return g_knotes[i].deadline; }
+timer_heap::MinHeap g_timer_heap(timer_heap_deadline);
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
@@ -398,22 +407,31 @@ void* timer_main(void*) {
     {
       KevHold h;
       uint64_t now = now_abs();
-      for (int i = 0; i < g_knote_end; ++i) {
+      // Fire all due timers from the heap top (O(fired log n), no scan of
+      // the knote table). A periodic timer is re-pushed with its next
+      // deadline; a one-shot leaves the heap (deadline 0).
+      while (true) {
+        int i = g_timer_heap.peek();
+        if (i < 0) break;
         Knote& k = g_knotes[i];
-        if (!k.used || k.kev.filter != EVFILT_TIMER || !k.deadline) continue;
-        if (k.deadline <= now) {
-          if (k.interval) {
-            uint64_t missed = (now - k.deadline) / k.interval + 1;
-            k.fired += static_cast<int64_t>(missed);
-            k.deadline += missed * k.interval;
-          } else {
-            k.fired += 1;
-            k.deadline = 0;
-          }
-          activate(i);
+        if (!k.used || k.kev.filter != EVFILT_TIMER || !k.deadline) {
+          g_timer_heap.remove(i);  // stale entry: defensive, drop() removes on delete
+          continue;
         }
-        if (k.deadline && k.deadline < next) next = k.deadline;
+        if (k.deadline > now) break;
+        g_timer_heap.pop();
+        if (k.interval) {
+          uint64_t missed = (now - k.deadline) / k.interval + 1;
+          k.fired += static_cast<int64_t>(missed);
+          k.deadline += missed * k.interval;
+          g_timer_heap.push(i);
+        } else {
+          k.fired += 1;
+          k.deadline = 0;
+        }
+        activate(i);
       }
+      next = g_timer_heap.peek_deadline();
     }
     // The watchdog runs once a second (this loop also turns whenever a timer is set).
     {
@@ -505,7 +523,8 @@ void epoll_arm(int i) {
   k.in_epoll = true;
 }
 
-void timer_set(Knote& k) {
+void timer_set(int i) {
+  Knote& k = g_knotes[i];
   uint32_t f = k.kev.fflags;
   int64_t v = k.kev.data;
   uint64_t ticks;
@@ -530,6 +549,10 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
+  // Keep the timer heap in sync with the new deadline (#10): push (or update
+  // if it is already in the heap); a zero deadline means no timer armed.
+  if (k.deadline) g_timer_heap.push(i);
+  else g_timer_heap.remove(i);
   kick_timers();
 }
 
@@ -550,6 +573,7 @@ void drop(int i) {
   k.enabled = false;
   k.active = false;
   k.dying = true;
+  if (k.kev.filter == EVFILT_TIMER) g_timer_heap.remove(i);  // #10: out of the timer heap
   if (k.kev.filter == EVFILT_MACHPORT) {
     temp_unlock();
     ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident));
@@ -623,7 +647,7 @@ int apply(int kq, const Kev& c) {
         g_lock.lock();
         break;
       case EVFILT_TIMER:
-        timer_set(k);
+        timer_set(i);
         break;
       case EVFILT_READ:
       case EVFILT_WRITE:
@@ -670,7 +694,7 @@ int apply(int kq, const Kev& c) {
     if (c.filter == EVFILT_TIMER) {
       k.kev.fflags = c.fflags;
       k.kev.data = c.data;
-      timer_set(k);
+      timer_set(i);
     }
   }
   if (c.filter == EVFILT_USER) {
