@@ -8,7 +8,7 @@
 // broken records kills only the GPU session.
 //
 // Host-only: no device, no GPU, no adb. gpu-host.cpp is compiled in with its
-// main renamed; the library's five calls are stubs, and the test reaches the
+// main renamed; the library's six calls are stubs, and the test reaches the
 // host's privates through `private` redefined as `public` — test-only, and
 // only after every header gpu-host.cpp includes is already included, so the
 // redefinition touches gpu-host.cpp alone.
@@ -90,6 +90,9 @@ RvgStatus rvg_graphics_device_create(const RvgGraphicsDeviceConfig*, RvgGraphics
 void* rvg_graphics_device_region(const RvgGraphicsDevice*, uint64_t*) { return nullptr; }
 uint32_t rvg_graphics_device_mmio_read(RvgGraphicsDevice*, uint64_t) { return 0; }
 void rvg_graphics_device_mmio_write_taking(RvgGraphicsDevice*, uint64_t, uint32_t) {}
+// The SIGTERM quiesce (upstream #22): the host never starts here, so the
+// quiesce never runs; the stub only satisfies the link.
+bool rvg_quiesce_for_exit(uint64_t) { return false; }
 
 // mediandk, stubbed: DisplayOut's methods are compiled in but never run.
 void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc*) {}
