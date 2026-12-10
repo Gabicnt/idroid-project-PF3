@@ -208,6 +208,56 @@ void test_fjcvtzs_jit() {
   ok(run(2147483648.0) == -2147483648, "jit fjcvtzs: 2^31 -> -2^31");
   ok(run(0.5) == 0, "jit fjcvtzs: 0.5 -> 0");
   ok(run(-0.0) == 0, "jit fjcvtzs: -0.0 -> 0");
+  // Fast-path boundary vectors (fast-paths.md §2.1): the site above is
+  // followed by a str and a ret, so the gate allows the fast entry — after
+  // the first run every value below goes through the 4-word fast entry
+  // (in-range) or the slow body (out of range), never the emulator.
+  auto from_bits = [](uint64_t bits) {
+    double d;
+    memcpy(&d, &bits, 8);
+    return d;
+  };
+  ok(run(2147483647.0) == 2147483647, "jit fjcvtzs fast: 2^31-1 -> 2^31-1");
+  ok(run(-2147483648.0) == -2147483648, "jit fjcvtzs fast: -2^31 -> -2^31");
+  ok(run(4294967296.0) == 0, "jit fjcvtzs fast: 2^32 -> 0");
+  ok(run(-INFINITY) == 0, "jit fjcvtzs fast: -Inf -> 0");
+  ok(run(from_bits(0x7FF8000000000001ULL)) == 0, "jit fjcvtzs fast: NaN payload -> 0");
+  ok(run(from_bits(0x0000000000000001ULL)) == 0, "jit fjcvtzs fast: min subnormal -> 0");
+  ok(run(2147483647.5) == 2147483647, "jit fjcvtzs fast: 2147483647.5 -> 2147483647");
+  ok(run(-2147483647.5) == -2147483647, "jit fjcvtzs fast: -2147483647.5 -> -2147483647");
+}
+
+// The NZCV gate, end to end: fjcvtzs followed by a CSEL (the JSC idiom
+// from the audit, 582 sites) must get the PLAIN stub (correct NZCV), or
+// the CSEL would pick wrong for fractional inputs. The CSEL here takes
+// the converted value when the conversion was NOT exact (Z=0) and 0
+// when it was exact (Z=1).
+void test_fjcv_gate_jit() {
+  fprintf(stderr, "-- test_fjcv_gate_jit (emulated=%ld)\n", g_emulated);
+  uint32_t code[] = {
+      0xFD400000,  // ldr d0, [x0]
+      0x1E7E0001,  // fjcvtzs w1, d0
+      0x1A9F1022,  // csel w2, w1, wzr, ne
+      0xB9000802,  // str w2, [x0, #8]
+      0xD65F03C0,  // ret
+  };
+  emit(code, sizeof code / 4);
+  auto run = [](double x) {
+    FjcvArgs a{x, 0x77777777};
+    reinterpret_cast<JitFn>(g_code)(&a);
+    return a.out;
+  };
+  // 1.5: not exact (Z=0) -> csel takes w1 = 1.
+  ok(run(1.5) == 1, "jit fjcv gate: 1.5 inexact -> csel takes converted 1");
+  // 2.0: exact (Z=1) -> csel takes wzr = 0.
+  ok(run(2.0) == 0, "jit fjcv gate: 2.0 exact -> csel takes 0");
+  // -1.5: not exact -> -1. 0.0: exact -> 0.
+  ok(run(-1.5) == -1, "jit fjcv gate: -1.5 inexact -> csel takes converted -1");
+  ok(run(0.0) == 0, "jit fjcv gate: 0.0 exact -> csel takes 0");
+  // Run again: the site must still give the same answers (the plain stub
+  // sets NZCV correctly on every execution, fast entry or not).
+  ok(run(1.5) == 1, "jit fjcv gate: 1.5 again -> 1");
+  ok(run(2.0) == 0, "jit fjcv gate: 2.0 again -> 0");
 }
 
 struct LdArgs {
@@ -498,6 +548,7 @@ int main() {
   }
   test_pac_jit();
   test_fjcvtzs_jit();
+  test_fjcv_gate_jit();
   test_ldraa_jit();
   test_branch_auth_jit();
   test_ldapur_jit();

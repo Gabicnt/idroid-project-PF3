@@ -43,7 +43,32 @@ import "fmt"
 // x9}, skipping Rd — a scratch that aliases Rd would have its restore
 // overwrite the result. x18 is never used: it is the guest's thread pointer.
 
-const fjcvStubLen = 56 // words
+const fjcvStubLen = 56     // words, plain stub (correct NZCV everywhere)
+const fjcvStubFastLen = 60 // words, with the 4-word fast entry (§2.1 below)
+
+// fjcvFastEntry is the JSC fast path (tradutor-fastpaths.md §2, fast-paths.md
+// §2.1 as adapted here): FCVTZS + CMP SXTW + B.NE, with the MOV elided —
+// the int64 temporary IS Xd (the destination), so `mov Wd, Wd` would be a
+// no-op. It runs first and returns straight to retAddr when the value fits
+// in int32; otherwise it falls into the slow body, which sets NZCV
+// correctly. The fast entry does NOT reproduce the hardware NZCV (the CMP
+// gives Z=1 for in-range fractions, hardware gives Z=0, and C=1 vs 0), so
+// it is only installed where the audit (fw/fjcv_nzcv_audit.py) says no
+// guest code consumes NZCV after the site — see isa_patch.h's gating rule.
+// 4 words: fcvtzs, cmp, b.ne Lslow, b retAddr.
+func fjcvFastEntry(w *fjcvBuilder, rd, rn int, retAddr, stubAddr uint64) {
+	w.emit(0x9E780000 | uint32(rn)<<5 | uint32(rd))         // fcvtzs Xd, Dn
+	w.emit(0xEB20C000 | uint32(rd)<<16 | uint32(rd)<<5 | 31) // cmp Xd, Wd, sxtw
+	w.branchCond(0x1, "LslowBody")                           // b.ne LslowBody
+	// b retAddr: computed from the entry's position, like the final branch.
+	ret := stubAddr + 3*4
+	if d := int64(retAddr) - int64(ret); d < -(128<<20) || d >= (128<<20) {
+		// The caller checks the range; this cannot happen if the slow
+		// body's final branch is in range (the entry is 4 words earlier).
+		panic("fjcvtzs fast entry: return out of branch range")
+	}
+	w.emit(branch(ret, retAddr))
+}
 
 // fjcvScratches picks the stub's four temporaries, none of them Rd.
 func fjcvScratches(rd int) (a, b, c, d int) {
@@ -125,10 +150,18 @@ func (b *fjcvBuilder) build() ([]uint32, error) {
 // fjcvStub emits the stub for `fjcvtzs Wd, Dn` at stubAddr, returning to
 // retAddr. Only the final branch depends on the addresses, and it fails if
 // retAddr is out of the B instruction's +-128 MiB range from the stub.
-func fjcvStub(rd, rn int, retAddr, stubAddr uint64) ([]uint32, error) {
+// With fast=true the 4-word JSC fast entry (§2.1) is prepended: the stub is
+// 60 words and the slow body starts at LslowBody. With fast=false the stub
+// is the plain 56-word body. The caller decides fast from the NZCV audit:
+// fast only where no guest code consumes NZCV after the site.
+func fjcvStub(rd, rn int, retAddr, stubAddr uint64, fast bool) ([]uint32, error) {
 	a, b, c, d := fjcvScratches(rd)
 	rd32 := uint32(rd)
 	w := &fjcvBuilder{}
+	if fast {
+		fjcvFastEntry(w, rd, rn, retAddr, stubAddr)
+	}
+	w.mark("LslowBody")
 	// Prologue: save the four scratches (32 bytes). NZCV is NOT saved: the
 	// stub sets it at the end, like the hardware instruction.
 	w.emit(0xA9BF0000 | uint32(b)<<10 | 31<<5 | uint32(a)) // stp a, b, [sp, #-16]!
