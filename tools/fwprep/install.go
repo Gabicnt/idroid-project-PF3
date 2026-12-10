@@ -27,6 +27,9 @@ func install(args []string) error {
 	root := fl.String("root", "", "the root to make")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
+	// install always targets the POCO F3, which has RCpc (p0probe), so LDAPR
+	// is left native by default; -target-lrcpc=false keeps the LDAR rewrite.
+	targetLRCPC := fl.Bool("target-lrcpc", true, "target host has RCpc: leave LDAPR native")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
@@ -63,6 +66,7 @@ func install(args []string) error {
 
 	step("cache")
 	if err := prepareCache(filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"),
+		isaRewriteOptions{hostLRCPC: *targetLRCPC},
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}
