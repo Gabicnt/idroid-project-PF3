@@ -416,6 +416,9 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
   memobj::on_unmap(dst, len);
   note_ro_cache_write(dst, len);
   // An old size of 0 maps a shared mapping's pages again and leaves the mapping where it is.
+  // Linux 4.19 allows a zero old size for shared mappings (the "duplicate shm area"
+  // special case in mm/mremap.c); private mappings are never passed here, since
+  // share_range makes a range shareable before calling this.
   return mremap(reinterpret_cast<void*>(src), 0, len, MREMAP_MAYMOVE | MREMAP_FIXED,
                 reinterpret_cast<void*>(dst)) != MAP_FAILED;
 }
