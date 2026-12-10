@@ -26,6 +26,8 @@
 
 #include "isa_compat.h"
 #include "kevent.h"
+#include "isa_emulate.h"
+#include "isa_ucontext.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -516,6 +518,51 @@ bool emulate_sysreg(ucontext_t* uc) {
   return true;
 }
 
+// Guest memory for the SIGILL emulator (kernel/isa_emulate.h): a load/store
+// only touches the guest's reservation, which is mapped in this process.
+bool isa_mem_load(uint64_t addr, unsigned size, uint64_t* out) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  if (size == 8) {
+    memcpy(out, reinterpret_cast<void*>(addr), 8);
+  } else {
+    uint32_t v = 0;
+    memcpy(&v, reinterpret_cast<void*>(addr), 4);
+    *out = v;
+  }
+  return true;
+}
+
+bool isa_mem_store(uint64_t addr, unsigned size, uint64_t value) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  if (size == 8) {
+    memcpy(reinterpret_cast<void*>(addr), &value, 8);
+  } else {
+    uint32_t v = static_cast<uint32_t>(value);
+    memcpy(reinterpret_cast<void*>(addr), &v, 4);
+  }
+  return true;
+}
+
+// The SIGILL fallback (Passo 4): an ARMv8.3 PAuth/JSCVT instruction the
+// Kryo 585 cannot execute — the static rewrite covers the shared cache, this
+// covers code outside it (JIT). Emulates, resumes after the instruction.
+// The first emulation is logged (the JIT can fault thousands of times a
+// second, so it stays silent after that); g_isa_emulated counts them.
+std::atomic<uint64_t> g_isa_emulated{0};
+
+bool emulate_sigill(ucontext_t* uc) {
+  uint32_t insn;
+  memcpy(&insn, reinterpret_cast<void*>(uc->uc_mcontext.pc), 4);
+  IsaRegs regs;
+  isa_regs_from_ucontext(uc, &regs);
+  static const IsaMem mem{isa_mem_load, isa_mem_store};
+  if (!isa_emulate_sigill(insn, &regs, &mem)) return false;
+  if (g_isa_emulated.fetch_add(1) == 0)
+    logf("ikernel: SIGILL fallback emulated %#x at %#llx", insn, (unsigned long long)uc->uc_mcontext.pc);
+  isa_regs_to_ucontext(&regs, uc);
+  return true;
+}
+
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
@@ -620,6 +667,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     case SIGILL:
       if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
+      if (emulate_sigill(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
     case SIGTRAP:

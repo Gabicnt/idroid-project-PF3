@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Host test of the SIGILL fallback (Passo 4, kernel/isa_emulate.cpp) and of
+// the fjcvtzs bit-exact conversion (Passo 3, same algorithm as
+// tools/fwprep/fjcv_stub.go).
+//
+//   scripts/test-isa-emulate.sh   (builds with the host C++ compiler, runs here)
+//
+// Runs on the host (x86_64): no phone, no NDK, no firmware needed. The
+// instruction words are the same vectors as Otto's rewrite harness
+// (tests/host/isa_rewrite_test.cpp, branch pf3/build, 47/47) — the contract
+// the static rewrite and this emulator share. Two corrections to that
+// harness, both verified against the cross-assembler:
+//   - PAC/AUT/XPAC rewrite to NOP (the harness already expects NOP; the
+//     production rewriter used to emit MOV, fixed in tools/fwprep).
+//   - RETAA rewrites to ret x30 (0xD65F03C0), not 0xD65F03E0: the harness's
+//     vector copies the input's Rn field (31, the fixed "use LR" marker),
+//     but `ret x31` does not assemble and objdump leaves 0xD65F03E0 a raw
+//     word. The emulator returns to LR, which is what ret x30 does.
+//
+// Exit code: 0 when every case passes, 1 otherwise.
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+
+#include "isa_emulate.h"
+
+namespace {
+
+using idroid::IsaMem;
+using idroid::IsaRegs;
+
+int g_passed = 0;
+int g_failed = 0;
+
+void ok(bool cond, const char* name) {
+  if (cond) {
+    ++g_passed;
+    printf("ok      %s\n", name);
+  } else {
+    ++g_failed;
+    printf("FAILED  %s\n", name);
+  }
+}
+
+// Fake guest memory for the load/store instructions: one 64-bit cell.
+uint64_t g_cell = 0x1122334455667788ULL;
+bool mem_load(uint64_t addr, unsigned size, uint64_t* out) {
+  if (addr != 0x1000) return false;
+  if (size == 8) *out = g_cell;
+  else *out = g_cell & 0xFFFFFFFFULL;
+  return true;
+}
+bool mem_store(uint64_t addr, unsigned size, uint64_t value) {
+  if (addr != 0x1000) return false;
+  if (size == 8) g_cell = value;
+  else g_cell = (g_cell & 0xFFFFFFFF00000000ULL) | (value & 0xFFFFFFFFULL);
+  return true;
+}
+const IsaMem kMem{mem_load, mem_store};
+
+IsaRegs fresh(uint64_t pc = 0x1000) {
+  IsaRegs r{};
+  for (int i = 0; i < 31; ++i) r.x[i] = 0x100000000ULL + i;
+  r.sp = 0x8000;
+  r.pc = pc;
+  for (int i = 0; i < 32; ++i) r.d[i] = 0;
+  return r;
+}
+
+void check_pac() {
+  // pacia x0, x1: the pointer is x0, the modifier x1. Keys off -> x0
+  // unchanged (NOP), NOT x0 = x1. This is the case the old MOV rewrite
+  // got wrong; the qemu -cpu max run proves the pointer is Xd.
+  IsaRegs r = fresh();
+  r.x[0] = 0xAAAAAAAAAAA0ULL;
+  r.x[1] = 0x123456789ABCULL;
+  ok(idroid::isa_emulate_sigill(0xDAC10020, &r, &kMem) && r.x[0] == 0xAAAAAAAAAAA0ULL &&
+         r.x[1] == 0x123456789ABCULL && r.pc == 0x1004,
+     "pacia x0, x1 -> x0 unchanged, pc+4");
+  r = fresh();
+  ok(idroid::isa_emulate_sigill(0xDAC11020, &r, &kMem) && r.x[0] == 0x100000000ULL && r.pc == 0x1004,
+     "autia x0, x1 -> x0 unchanged");
+  r = fresh();
+  ok(idroid::isa_emulate_sigill(0xDAC143E0, &r, &kMem) && r.x[0] == 0x100000000ULL && r.pc == 0x1004,
+     "xpaci x0 -> x0 unchanged");
+  r = fresh();
+  ok(idroid::isa_emulate_sigill(0xDAC147E0, &r, &kMem) && r.x[0] == 0x100000000ULL && r.pc == 0x1004,
+     "xpacd x0 -> x0 unchanged");
+  r = fresh();
+  ok(idroid::isa_emulate_sigill(0xDAC123F0, &r, &kMem) && r.x[16] == 0x100000010ULL && r.pc == 0x1004,
+     "paciza x16 -> x16 unchanged");
+  // Unallocated PAC sub-op 18: not emulated.
+  r = fresh();
+  ok(!idroid::isa_emulate_sigill(0xDAC14800, &r, &kMem) && r.pc == 0x1000,
+     "pac sub-op 18 -> not emulated");
+}
+
+void check_pacga() {
+  IsaRegs r = fresh();
+  r.x[1] = 0x1111111111111111ULL;
+  r.x[2] = 0x2222222222222222ULL;
+  ok(idroid::isa_emulate_sigill(0x9AC23020, &r, &kMem) && r.x[0] == 0x3333333333333333ULL &&
+         r.pc == 0x1004,
+     "pacga x0, x1, x2 -> eor (same as static rewrite)");
+  r = fresh();
+  r.x[8] = 0xFF00FF00FF00FF00ULL;
+  r.x[9] = 0x0F0F0F0F0F0F0F0FULL;
+  ok(idroid::isa_emulate_sigill(0x9AC93107, &r, &kMem) && r.x[7] == 0xF00FF00FF00FF00FULL &&
+         r.pc == 0x1004,
+     "pacga x7, x8, x9 -> eor");
+}
+
+void check_branch_auth() {
+  IsaRegs r = fresh(0x2000);
+  r.x[3] = 0x3000;
+  ok(idroid::isa_emulate_sigill(0xD71F0864, &r, &kMem) && r.pc == 0x3000,
+     "braa x3, x4 -> pc = x3");
+  r = fresh(0x2000);
+  r.x[5] = 0x3000;
+  ok(idroid::isa_emulate_sigill(0xD73F08A6, &r, &kMem) && r.pc == 0x3000 && r.x[30] == 0x2004,
+     "blraa x5, x6 -> pc = x5, lr = pc+4");
+  r = fresh(0x2000);
+  r.x[30] = 0x4000;
+  ok(idroid::isa_emulate_sigill(0xD65F0BFF, &r, &kMem) && r.pc == 0x4000,
+     "retaa -> pc = lr (ret x30, not x31)");
+  r = fresh(0x2000);
+  r.x[8] = 0x3000;
+  ok(idroid::isa_emulate_sigill(0xD61F091F, &r, &kMem) && r.pc == 0x3000,
+     "braaz x8 -> pc = x8");
+  // opc 3 (ERET-like): not emulated.
+  r = fresh(0x2000);
+  ok(!idroid::isa_emulate_sigill(0xD67F0800, &r, &kMem) && r.pc == 0x2000,
+     "br-auth opc 3 -> not emulated");
+}
+
+void check_ldraa() {
+  IsaRegs r = fresh();
+  r.x[11] = 0x1000 - 8;
+  ok(idroid::isa_emulate_sigill(0xF820156A, &r, &kMem) && r.x[10] == g_cell && r.pc == 0x1004,
+     "ldraa x10, [x11, #8] -> loads the plain pointer");
+  r = fresh();
+  r.x[15] = 0x1000 - 4088;
+  ok(idroid::isa_emulate_sigill(0xF83FF5EE, &r, &kMem) && r.x[14] == g_cell && r.pc == 0x1004,
+     "ldraa x14, [x15, #4088] -> 10-bit immediate");
+  r = fresh();
+  r.x[1] = 0x1000 - 8;
+  ok(idroid::isa_emulate_sigill(0xF8A01420, &r, &kMem) && r.x[0] == g_cell && r.pc == 0x1004,
+     "ldrab x0, [x1, #8] -> loads");
+  r = fresh();
+  r.x[1] = 0x1000 - 8;
+  ok(idroid::isa_emulate_sigill(0xF8201C20, &r, &kMem) && r.x[0] == g_cell && r.x[1] == 0x1000 &&
+         r.pc == 0x1004,
+     "ldraa x0, [x1, #8]! -> loads and writes back");
+  r = fresh();
+  r.x[1] = 0x1000 + 16;
+  ok(idroid::isa_emulate_sigill(0xF8FFE420, &r, &kMem) && r.x[0] == g_cell && r.pc == 0x1004,
+     "ldrab x0, [x1, #-16] -> negative offset loads");
+  r = fresh();
+  r.x[17] = 0x1000 + 4096;
+  ok(idroid::isa_emulate_sigill(0xF8600630, &r, &kMem) && r.x[16] == g_cell && r.pc == 0x1004,
+     "ldraa x16, [x17, #-4096] -> 10-bit negative immediate");
+  // Unmapped address: the emulator declines.
+  r = fresh();
+  r.x[1] = 0x2000;
+  ok(!idroid::isa_emulate_sigill(0xF8200420, &r, &kMem) && r.pc == 0x1000,
+     "ldraa to an unmapped address -> not emulated");
+}
+
+void check_ldapur() {
+  IsaRegs r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0xD9400020, &r, &kMem) && r.x[0] == g_cell && r.pc == 0x1004,
+     "ldapur x0, [x1] -> loads");
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0x99400020, &r, &kMem) && r.x[0] == (g_cell & 0xFFFFFFFFULL) &&
+         r.pc == 0x1004,
+     "ldapur w0, [x1] -> 32-bit load, zero-extended");
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.x[1] = 0x1000;
+  r.x[0] = 0xDEADBEEFCAFEBABEULL;
+  ok(idroid::isa_emulate_sigill(0xD9000020, &r, &kMem) && g_cell == 0xDEADBEEFCAFEBABEULL &&
+         r.pc == 0x1004,
+     "stlur x0, [x1] -> stores");
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.x[1] = 0x1000;
+  r.x[0] = 0xDEADBEEFCAFEBABEULL;
+  ok(idroid::isa_emulate_sigill(0x99000020, &r, &kMem) &&
+         g_cell == 0x11223344CAFEBABEULL && r.pc == 0x1004,
+     "stlur w0, [x1] -> 32-bit store");
+  g_cell = 0x1122334455667788ULL;
+  r = fresh();
+  r.x[1] = 0x1000;
+  ok(idroid::isa_emulate_sigill(0xF8BFC020, &r, &kMem) && r.x[0] == g_cell && r.pc == 0x1004,
+     "ldapr x0, [x1] -> loads");
+}
+
+void check_fjcvtzs_emu() {
+  // One instruction, a few values: the full battery is check_fjcvtzs_bits().
+  auto run = [](uint32_t insn, double x) {
+    IsaRegs r = fresh();
+    memcpy(&r.d[19], &x, 8);
+    if (!idroid::isa_emulate_sigill(insn, &r, &kMem)) return -1LL;
+    return static_cast<long long>(static_cast<int32_t>(r.x[18]));
+  };
+  ok(run(0x1E7E0272, 1.5) == 1, "fjcvtzs w18, d19: 1.5 -> 1");
+  ok(run(0x1E7E0272, -1.5) == -1, "fjcvtzs w18, d19: -1.5 -> -1");
+  ok(run(0x1E7E0272, NAN) == 0, "fjcvtzs w18, d19: NaN -> 0");
+  ok(run(0x1E7E0272, INFINITY) == 0, "fjcvtzs w18, d19: +Inf -> 0");
+  ok(run(0x1E7E0272, 4294967297.0) == 1, "fjcvtzs w18, d19: 2^32+1 -> 1 (wraps)");
+  ok(run(0x1E7E0272, -2147483649.0) == 2147483647, "fjcvtzs w18, d19: -2^31-1 -> 2^31-1");
+}
+
+void check_not_emulated() {
+  IsaRegs r = fresh();
+  ok(!idroid::isa_emulate_sigill(0xD4001001, &r, &kMem), "svc #0x80 -> not emulated");
+  ok(!idroid::isa_emulate_sigill(0xD503201F, &r, &kMem), "nop -> not emulated");
+  ok(!idroid::isa_emulate_sigill(0x8B020020, &r, &kMem), "add x0, x1, x2 -> not emulated");
+  ok(!idroid::isa_emulate_sigill(0xF9400020, &r, &kMem), "ldr x0, [x1] -> not emulated");
+  ok(!idroid::isa_emulate_sigill(0xD61F0060, &r, &kMem), "br x3 -> not emulated");
+  ok(!idroid::isa_emulate_sigill(0xD65F03C0, &r, &kMem), "ret -> not emulated");
+}
+
+// JS ToInt32, the reference the stub and the emulator must both match.
+int32_t js_toint32(double x) {
+  if (std::isnan(x) || std::isinf(x) || x == 0.0) return 0;
+  double t = std::trunc(x);
+  double r = std::fmod(t, 4294967296.0);
+  if (r < 0) r += 4294967296.0;
+  if (r >= 2147483648.0) return static_cast<int32_t>(r - 4294967296.0);
+  return static_cast<int32_t>(r);
+}
+
+uint64_t rng_state = 0x123456789ABCDEFULL;
+uint64_t rnd64() {
+  uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
+void check_fjcvtzs_bits() {
+  long checked = 0, failed = 0;
+  auto check = [&](double x) {
+    uint64_t bits = 0;
+    memcpy(&bits, &x, 8);
+    int32_t want = js_toint32(x);
+    int32_t got = static_cast<int32_t>(idroid::isa_fjcvtzs_bits(bits));
+    if (got != want) {
+      if (failed < 5)
+        printf("FAILED  fjcvtzs_bits x=%a bits=%016llx want=%d got=%d\n", x,
+               (unsigned long long)bits, want, got);
+      ++failed;
+    }
+    ++checked;
+  };
+  double structured[] = {
+      0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5,
+      2147483647.0, -2147483648.0, 2147483648.0, -2147483649.0,
+      2147483649.0, -2147483647.0, 4294967295.0, -4294967295.0,
+      4294967296.0, -4294967296.0, 4294967297.0, -4294967297.0,
+      8589934592.0, -8589934593.0, 9007199254740992.0, -9007199254740992.0,
+      9007199254740994.0, 18446744073709551616.0, -18446744073709551616.0,
+      1e300, -1e300, 1e308, -1e308, 1e-300, -1e-300, 5e-324, -5e-324,
+      2.2250738585072014e-308, 3.141592653589793, -2.718281828459045,
+      123456789.123, -987654321.987, 65535.0, 65536.0, 16777215.0, 16777216.0,
+      16777217.0, 33554432.0, 1073741824.0, -1073741825.0, 3221225472.0,
+      6442450944.0,
+  };
+  for (double x : structured) check(x);
+  uint64_t special[] = {
+      0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x7FF8000000000000ULL,
+      0xFFF8000000000000ULL, 0x7FF0000000000001ULL, 0x7FF8000000000001ULL,
+      0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL, 0x0000000000000001ULL,
+      0x8000000000000001ULL, 0x0010000000000000ULL, 0x8010000000000000ULL,
+      0x3FF0000000000000ULL, 0xBFF0000000000000ULL, 0x4330000000000000ULL,
+      0xC330000000000000ULL, 0x4340000000000000ULL, 0xC340000000000000ULL,
+      0x43E0000000000000ULL, 0xC3E0000000000000ULL, 0x43F0000000000000ULL,
+      0xC3F0000000000000ULL, 0x4530000000000000ULL, 0xC530000000000000ULL,
+      0x4520000000000000ULL, 0xC520000000000000ULL,
+  };
+  for (uint64_t bits : special) {
+    double x;
+    memcpy(&x, &bits, 8);
+    check(x);
+  }
+  for (int e = -1074; e <= 1023; e += 7) {
+    double base = std::ldexp(1.0, e > 1023 ? 1023 : e);
+    if (e < -1022) base = std::ldexp(1.0, -1074);
+    check(base);
+    check(-base);
+    check(std::nextafter(base, 1e308));
+    check(std::nextafter(-base, -1e308));
+  }
+  for (int e = -60; e <= 100; e++) {
+    double b = std::ldexp(1.0, e);
+    check(b);
+    check(-b);
+    check(b + std::ldexp(1.0, e - 20));
+    check(-(b + std::ldexp(1.0, e - 20)));
+    check(b - std::ldexp(1.0, e - 20));
+    check(-(b - std::ldexp(1.0, e - 20)));
+  }
+  for (int i = 0; i < 2000; i++) {
+    uint64_t bits = rnd64();
+    double x;
+    memcpy(&x, &bits, 8);
+    check(x);
+  }
+  for (int i = 0; i < 3000; i++) {
+    uint64_t m = rnd64() & ((1ULL << 53) - 1);
+    int e = static_cast<int>(rnd64() % 2090) - 1074;
+    double x = std::ldexp(static_cast<double>(m) / static_cast<double>(1ULL << 53) + 1.0,
+                          e > 1023 ? 1023 : e);
+    if (rnd64() & 1) x = -x;
+    if (e < -1022) {
+      uint64_t bits = (rnd64() & 1 ? 0x8000000000000000ULL : 0) | (rnd64() & 0x000FFFFFFFFFFFFFULL);
+      memcpy(&x, &bits, 8);
+    }
+    check(x);
+  }
+  if (failed == 0) {
+    ++g_passed;
+    printf("ok      fjcvtzs_bits: %ld cases vs JS ToInt32, 0 failures\n", checked);
+  } else {
+    ++g_failed;
+    printf("FAILED  fjcvtzs_bits: %ld cases, %ld failures\n", checked, failed);
+  }
+}
+
+}  // namespace
+
+int main() {
+  check_pac();
+  check_pacga();
+  check_branch_auth();
+  check_ldraa();
+  check_ldapur();
+  check_fjcvtzs_emu();
+  check_not_emulated();
+  check_fjcvtzs_bits();
+  printf("isa_emulate_test: %d passed, %d failed\n", g_passed, g_failed);
+  return g_failed == 0 ? 0 : 1;
+}
