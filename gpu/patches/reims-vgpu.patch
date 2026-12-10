@@ -4311,3 +4311,455 @@ index d7198422e99cd769b25ab65323f0fc04622aec60..26015f6de14b14cc2f4b20a3acc24b1e
  newTextureWithDescriptor: implemented
  newTextureWithDescriptor:iosurface:plane: implemented
  newTextureWithDescriptor:iosurface:plane:slice: implemented
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 0a1bad855d5019f66f1d543b08b72c6bad45e5cb..5c849da405035c24b06cb023c7c7d1867dadda39 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -25,6 +25,8 @@ pub(crate) mod compile_helper;
+ /// device's reset waits for the GPU work committed before it (`reims-vgpu`'s graphics device's
+ /// settle).
+ pub use compile_helper::TIME_MOST as COMPILE_HELPER_TIME_MOST;
++#[cfg(target_os = "android")]
++mod android;
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+ mod files;
+ #[cfg(unix)]
+@@ -118,6 +120,11 @@ pub(crate) use wsi::{
+     WINDOW_SPARE_IMAGES, WINDOW_TAKES_MAILBOX, rt_instance_extensions, rt_present_fences,
+ };
+ 
++/// The rt platform's instance with `extensions`: on Android with the Vulkan driver the app
++/// ships, Mesa's Turnip, which libadrenotools loads (`os/android/rt_driver.rs`); elsewhere
++/// rt's `Instance::new`, over the drivers the host's loader finds.
++#[cfg(target_os = "android")]
++pub(crate) use android::rt_instance;
+ /// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
+ /// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
+ /// rt's `Instance::new`, over the drivers the host's loader finds.
+@@ -126,7 +133,7 @@ pub(crate) use macos::rt_instance;
+ /// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
+ /// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
+ /// rt's `Instance::new`, over the drivers the host's loader finds.
+-#[cfg(not(target_os = "macos"))]
++#[cfg(not(any(target_os = "macos", target_os = "android")))]
+ pub(crate) fn rt_instance(
+     extensions: &[&std::ffi::CStr],
+ ) -> Result<metal2vulkan_runtime::Instance, metal2vulkan_runtime::Error> {
+diff --git a/crates/reims-vgpu-vulkan/src/os/android.rs b/crates/reims-vgpu-vulkan/src/os/android.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5748831437ada9c2bfc5ad276319b11b6b5058a3
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/os/android.rs
+@@ -0,0 +1,6 @@
++//! The OS services on Android: Linux's own (`super::linux`: clocks, threads, host VM), and
++//! the rt platform's instance over the Vulkan driver the app ships ([`rt_driver`]).
++
++pub(crate) mod rt_driver;
++
++pub(crate) use rt_driver::rt_instance;
+diff --git a/crates/reims-vgpu-vulkan/src/os/android/rt_driver.rs b/crates/reims-vgpu-vulkan/src/os/android/rt_driver.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c971162ee5138fdce9158c059f1edffa4bf2bea4
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/os/android/rt_driver.rs
+@@ -0,0 +1,400 @@
++//! The rt platform's instance on Android ([`rt_instance`]): over Mesa's Turnip where the app
++//! ships it, else rt's own instance, as on other hosts. rt's floor refuses the system's
++//! Adreno driver where it is below Vulkan 1.3, and rt names no driver itself: the consumer
++//! loads the one it ships and gives it by its `vkGetInstanceProcAddr`
++//! (rt's `Instance::from_entry`, metal2vulkan.patch).
++//!
++//! **The driver** is the Turnip `.so` the app ships (Turnip-Z A650-patched for the Adreno
++//! 650: `libvulkan_freedreno.so`): beside the process's executable, in the app's native
++//! library directory, or in the directory `IDROID_TURNIP_DIR` names, under the name
++//! `IDROID_TURNIP_DRIVER` gives (a developer's override: a development boot's
++//! `HOST_ENV` sets both). Nothing else chooses it:
++//! no search path. Where neither is present, or the one present does not load, the instance
++//! is rt's own (`Instance::new`), as it was before this module, and the device the system's
++//! drivers give, or none, refused at rt's floor. Either way one line at info names the
++//! driver taken, and why rt's own instance was made.
++//!
++//! **The loader** is the system's, as rt's own instance loads it: the driver is an Android
++//! Vulkan HAL module (it exports `HMI`, not the Khronos loader's `vk_icdGetInstanceProcAddr`),
++//! so no ICD manifest or `VK_ICD_FILENAMES` can name it to a loader. libadrenotools loads
++//! it instead: `adrenotools_open_libvulkan()` hooks the system's loader's HAL load inside
++//! this process, and the `vkGetInstanceProcAddr` of the loader it returns is the entry the
++//! instance is made on (`Instance::from_entry`). The hook libraries (`libadrenotools.so`,
++//! `libhook_impl.so`, `libmain_hook.so`) lie beside the executable, in the app's native
++//! library directory, which the hook takes as its `hookLibDir`.
++//!
++//! **Where the build puts them**: beside the host's executable, as native libraries of the
++//! app's package (`scripts/build-apk.sh`), each a library the installer extracts there.
++//! The driver may instead lie in the app's files (`files/gpu/turnip/`), where a developer
++//! put it, and then `IDROID_TURNIP_DIR` names that directory.
++//!
++//! **The libraries stay loaded** for the rest of the process once loaded: rt's contract asks
++//! that the entry's library stay loaded while the instance or anything made from it lives,
++//! and the process's devices live up to its exit.
++
++use std::ffi::{CStr, CString, c_char, c_int, c_void};
++use std::os::unix::ffi::OsStrExt as _;
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++use ash::vk;
++use metal2vulkan_runtime as rt;
++
++/// The log target.
++const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
++
++/// libadrenotools' library, beside the executable.
++const ADRENOTOOLS: &str = "libadrenotools.so";
++
++/// The Turnip driver's library, where `IDROID_TURNIP_DRIVER` names none.
++const DRIVER_DEFAULT: &str = "libvulkan_freedreno.so";
++
++/// The variable naming the directory holding the Turnip driver (a developer's override).
++const ENV_DIR: &str = "IDROID_TURNIP_DIR";
++
++/// The variable naming the Turnip driver's file in that directory (a developer's override).
++const ENV_DRIVER: &str = "IDROID_TURNIP_DRIVER";
++
++/// libadrenotools' feature for a custom driver (`include/adrenotools/priv.h`).
++const ADRENOTOOLS_DRIVER_CUSTOM: c_int = 1;
++
++/// The instance a process's rt platform makes (the module's docs), chosen once.
++static ROUTE: OnceLock<Route<vk::PFN_vkGetInstanceProcAddr>> = OnceLock::new();
++
++/// The instance the rt platform makes, of a driver's entry point `E`.
++#[derive(Debug, PartialEq)]
++enum Route<E> {
++    /// rt's instance over the driver our distribution ships.
++    Shipped {
++        /// The driver's library, loaded.
++        driver: PathBuf,
++        /// Its entry point: the hooked loader's `vkGetInstanceProcAddr`.
++        entry: E,
++    },
++    /// rt's own instance, over the system's drivers, and why.
++    Own(String),
++}
++
++impl<E> Route<E> {
++    /// The line that names the driver taken.
++    fn line(&self) -> String {
++        match self {
++            Self::Shipped { driver, .. } => {
++                format!(
++                    "the rt platform's Vulkan driver: Turnip, {}, loaded by libadrenotools",
++                    driver.display()
++                )
++            }
++            Self::Own(why) => {
++                format!(
++                    "the rt platform's Vulkan driver: the system's, by rt's own instance ({why})"
++                )
++            }
++        }
++    }
++}
++
++/// The rt platform's instance with `extensions` (the module's docs).
++pub(crate) fn rt_instance(extensions: &[&CStr]) -> Result<rt::Instance, rt::Error> {
++    let route = ROUTE.get_or_init(|| {
++        let exe = std::env::current_exe().ok();
++        let dir = std::env::var_os(ENV_DIR).map(PathBuf::from);
++        let driver = std::env::var_os(ENV_DRIVER).and_then(|name| name.into_string().ok());
++        route(
++            exe.as_deref(),
++            dir.as_deref(),
++            driver.as_deref(),
++            |path| path.exists(),
++            load,
++        )
++    });
++    log::info!(target: TARGET, "{}", route.line());
++    match route {
++        Route::Shipped { entry, .. } => {
++            // SAFETY: the entry is the hooked loader's `vkGetInstanceProcAddr`, whose
++            // libraries stay loaded for the rest of the process (the module's docs).
++            let entry = unsafe {
++                ash::Entry::from_static_fn(ash::StaticFn {
++                    get_instance_proc_addr: *entry,
++                })
++            };
++            // SAFETY: the entry is live.
++            unsafe { rt::Instance::from_entry(entry, extensions) }
++        }
++        Route::Own(_) => rt::Instance::new(extensions),
++    }
++}
++
++/// The instance for the executable at `exe` (`None` where its path is unknown): over the
++/// driver the app ships where `exists` finds it and `load` loads it, else rt's own (the
++/// module's docs). `env_dir` names the driver's directory where set, else the executable's;
++/// `env_driver` names the driver's file there where set, else the default.
++fn route<E>(
++    exe: Option<&Path>,
++    env_dir: Option<&Path>,
++    env_driver: Option<&str>,
++    exists: impl Fn(&Path) -> bool,
++    load: impl FnOnce(&Path, &Path, &str) -> Result<E, String>,
++) -> Route<E> {
++    let Some(exe) = exe else {
++        return Route::Own("the executable's path is unknown".to_owned());
++    };
++    let Some(dir) = exe.parent() else {
++        return Route::Own("the executable has no directory".to_owned());
++    };
++    let driver_dir = env_dir.unwrap_or(dir);
++    let driver_name = env_driver.unwrap_or(DRIVER_DEFAULT);
++    let driver = driver_dir.join(driver_name);
++    if !exists(&driver) {
++        return Route::Own(format!(
++            "no {driver_name} beside the executable or in {}",
++            driver_dir.display()
++        ));
++    }
++    if !exists(&dir.join(ADRENOTOOLS)) {
++        return Route::Own(format!(
++            "no {ADRENOTOOLS} beside the executable, so the driver cannot be hooked"
++        ));
++    }
++    match load(dir, driver_dir, driver_name) {
++        Ok(entry) => Route::Shipped { driver, entry },
++        Err(e) => Route::Own(format!("{} does not load: {e}", driver.display())),
++    }
++}
++
++/// libadrenotools' `adrenotools_open_libvulkan` (`include/adrenotools/driver.h`).
++type AdrenotoolsOpenLibvulkan = unsafe extern "C" fn(
++    dlopen_flags: c_int,
++    feature_flags: c_int,
++    tmp_lib_dir: *const c_char,
++    hook_lib_dir: *const c_char,
++    custom_driver_dir: *const c_char,
++    custom_driver_name: *const c_char,
++    file_redirect_dir: *const c_char,
++    user_mapping_handle: *mut *mut c_void,
++) -> *mut c_void;
++
++/// Loads libadrenotools beside the executable and asks it for the hooked loader's
++/// `vkGetInstanceProcAddr`, for the driver at `driver_dir`/`driver_name`; `dlerror`'s text
++/// where either fails. The libraries stay loaded for the rest of the process (the module's
++/// docs), so nothing here is ever closed.
++fn load(
++    hook_dir: &Path,
++    driver_dir: &Path,
++    driver_name: &str,
++) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
++    let hook = hook_dir.join(ADRENOTOOLS);
++    let name = cstring(&hook)?;
++    // SAFETY: a C string; loading the library runs its initialisers, which set up the
++    // library alone.
++    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
++    if handle.is_null() {
++        return Err(dl_error());
++    }
++    // SAFETY: the handle is open; the name a C string.
++    let open = unsafe { libc::dlsym(handle, c"adrenotools_open_libvulkan".as_ptr()) };
++    if open.is_null() {
++        return Err(dl_error());
++    }
++    // SAFETY: the symbol is libadrenotools' function, of the type below.
++    let open = unsafe { std::mem::transmute::<*mut c_void, AdrenotoolsOpenLibvulkan>(open) };
++    let hook_dir = cstring(hook_dir)?;
++    let driver_dir = cstring(&with_slash(driver_dir))?;
++    let driver_name = CString::new(driver_name).map_err(|e| e.to_string())?;
++    // SAFETY: the function is libadrenotools', and every pointer a C string or null, as
++    // its header asks; `tmp_lib_dir` is null, as the hook uses memfd from API 29, and the
++    // file redirect and the GPU mapping import are not asked for.
++    let vulkan = unsafe {
++        open(
++            libc::RTLD_NOW | libc::RTLD_LOCAL,
++            ADRENOTOOLS_DRIVER_CUSTOM,
++            std::ptr::null(),
++            hook_dir.as_ptr(),
++            driver_dir.as_ptr(),
++            driver_name.as_ptr(),
++            std::ptr::null(),
++            std::ptr::null_mut(),
++        )
++    };
++    if vulkan.is_null() {
++        return Err("adrenotools_open_libvulkan returned null".to_owned());
++    }
++    // SAFETY: the handle is open; the name a C string.
++    let symbol = unsafe { libc::dlsym(vulkan, c"vkGetInstanceProcAddr".as_ptr()) };
++    if symbol.is_null() {
++        return Err(dl_error());
++    }
++    // SAFETY: the symbol is the hooked loader's `vkGetInstanceProcAddr`, of the type of
++    // `vkGetInstanceProcAddr`; its library is never closed.
++    Ok(unsafe { std::mem::transmute::<*mut c_void, vk::PFN_vkGetInstanceProcAddr>(symbol) })
++}
++
++/// A path as a C string, or the NUL in it.
++fn cstring(path: &Path) -> Result<CString, String> {
++    CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())
++}
++
++/// `dir` with a trailing slash, as the hook joins the driver's name onto it.
++fn with_slash(dir: &Path) -> PathBuf {
++    let mut out = dir.as_os_str().to_os_string();
++    if !out.as_encoded_bytes().ends_with(b"/") {
++        out.push("/");
++    }
++    PathBuf::from(out)
++}
++
++/// `dlerror`'s text, or a stand-in where it has none.
++fn dl_error() -> String {
++    // SAFETY: `dlerror` answers null or a C string, valid until the next `dl*` call here.
++    let text = unsafe { libc::dlerror() };
++    if text.is_null() {
++        return "no error text".to_owned();
++    }
++    // SAFETY: as above.
++    unsafe { CStr::from_ptr(text) }
++        .to_string_lossy()
++        .into_owned()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The executable the path tests run as.
++    const EXE: &str = "/data/app/dev.idroid.panel-1/lib/arm64/libgpuhost.so";
++
++    /// An `exists` that finds `present` alone.
++    fn only(present: &[&str]) -> impl Fn(&Path) -> bool {
++        let present: Vec<PathBuf> = present.iter().map(PathBuf::from).collect();
++        move |path| present.iter().any(|p| p == path)
++    }
++
++    /// A load that loads anything, answering a `vkGetInstanceProcAddr` that answers nothing.
++    fn loads(_: &Path, _: &Path, _: &str) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
++        Ok(no_entry)
++    }
++
++    /// A `vkGetInstanceProcAddr` that answers nothing.
++    unsafe extern "system" fn no_entry(
++        _: vk::Instance,
++        _: *const c_char,
++    ) -> vk::PFN_vkVoidFunction {
++        None
++    }
++
++    /// The driver beside the executable is taken, with the hook beside it.
++    #[test]
++    fn rt_driver_beside_the_executable() {
++        let exists = only(&[
++            "/data/app/dev.idroid.panel-1/lib/arm64/libvulkan_freedreno.so",
++            "/data/app/dev.idroid.panel-1/lib/arm64/libadrenotools.so",
++        ]);
++        let driver = PathBuf::from("/data/app/dev.idroid.panel-1/lib/arm64/libvulkan_freedreno.so");
++        assert_eq!(
++            route(Some(Path::new(EXE)), None, None, exists, loads),
++            Route::Shipped {
++                driver,
++                entry: no_entry as vk::PFN_vkGetInstanceProcAddr,
++            }
++        );
++    }
++
++    /// The driver in `IDROID_TURNIP_DIR` is taken, under the name `IDROID_TURNIP_DRIVER`
++    /// gives, with the hook still beside the executable.
++    #[test]
++    fn rt_driver_in_turnip_dir() {
++        let exists = only(&[
++            "/data/user/0/dev.idroid.panel/files/gpu/turnip/vulkan.adreno.so",
++            "/data/app/dev.idroid.panel-1/lib/arm64/libadrenotools.so",
++        ]);
++        let driver =
++            PathBuf::from("/data/user/0/dev.idroid.panel/files/gpu/turnip/vulkan.adreno.so");
++        assert_eq!(
++            route(
++                Some(Path::new(EXE)),
++                Some(Path::new("/data/user/0/dev.idroid.panel/files/gpu/turnip")),
++                Some("vulkan.adreno.so"),
++                exists,
++                loads
++            ),
++            Route::Shipped {
++                driver,
++                entry: no_entry as vk::PFN_vkGetInstanceProcAddr,
++            }
++        );
++    }
++
++    /// With no driver shipped, rt's own instance, and nothing loaded; the same where the
++    /// executable's path is unknown. A hook without the driver is not looked at.
++    #[test]
++    fn rt_driver_absent_is_rts_own_instance() {
++        let exists = only(&["/data/app/dev.idroid.panel-1/lib/arm64/libadrenotools.so"]);
++        let never =
++            |_: &Path, _: &Path, _: &str| -> Result<(), String> { panic!("nothing to load") };
++        let own = route(Some(Path::new(EXE)), None, None, exists, never);
++        assert_eq!(
++            own,
++            Route::Own(
++                "no libvulkan_freedreno.so beside the executable or in \
++                 /data/app/dev.idroid.panel-1/lib/arm64"
++                    .to_owned()
++            )
++        );
++        assert!(own.line().contains("the system's, by rt's own instance"));
++        let unknown = route(None, None, None, |_: &Path| true, never);
++        assert_eq!(
++            unknown,
++            Route::Own("the executable's path is unknown".to_owned())
++        );
++    }
++
++    /// With the driver but no hook beside the executable, rt's own instance: the driver
++    /// cannot be hooked.
++    #[test]
++    fn rt_driver_without_hook_is_rts_own_instance() {
++        let exists = only(&["/data/app/dev.idroid.panel-1/lib/arm64/libvulkan_freedreno.so"]);
++        let never =
++            |_: &Path, _: &Path, _: &str| -> Result<(), String> { panic!("nothing to load") };
++        assert!(matches!(
++            route(Some(Path::new(EXE)), None, None, exists, never),
++            Route::Own(why) if why.contains("libadrenotools.so")
++        ));
++    }
++
++    /// With no driver on disk beside a real executable's path, rt's own instance, through
++    /// the real file checks and loader; with a driver there that does not load, rt's own
++    /// instance too, with `dlopen`'s reason. No Turnip is needed.
++    #[test]
++    fn rt_driver_absent_or_broken_on_disk_is_rts_own_instance() {
++        let dir = std::env::temp_dir().join(format!("rvg-rt-driver-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).expect("the directory");
++        let exe = dir.join("libgpuhost.so");
++        assert!(matches!(
++            route(Some(&exe), None, None, |p| p.exists(), load),
++            Route::Own(why) if why.starts_with("no libvulkan_freedreno.so")
++        ));
++        std::fs::write(dir.join(DRIVER_DEFAULT), b"not a library").expect("the file");
++        std::fs::write(dir.join(ADRENOTOOLS), b"not a library").expect("the file");
++        let broken = route(Some(&exe), None, None, |p| p.exists(), load);
++        std::fs::remove_dir_all(&dir).expect("removed");
++        assert!(matches!(
++            &broken,
++            Route::Own(why) if why.contains(DRIVER_DEFAULT) && why.contains("does not load")
++        ));
++    }
++
++    /// The shipped route's line names Turnip, its library and libadrenotools.
++    #[test]
++    fn rt_driver_line_names_the_driver() {
++        let route = Route::Shipped {
++            driver: PathBuf::from("/data/app/dev.idroid.panel-1/lib/arm64/libvulkan_freedreno.so"),
++            entry: no_entry,
++        };
++        assert_eq!(
++            route.line(),
++            "the rt platform's Vulkan driver: Turnip, \
++             /data/app/dev.idroid.panel-1/lib/arm64/libvulkan_freedreno.so, \
++             loaded by libadrenotools"
++        );
++    }
++}
