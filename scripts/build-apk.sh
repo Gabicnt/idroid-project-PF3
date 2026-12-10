@@ -30,19 +30,47 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
-# ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
-# the app puts into the root (app/src/.../Gpu.java).
-if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bundle ]; then
-  STRIP="$(dirname "$CC")/llvm-strip"
+# ikernel, without their debug information. The host side builds on Linux; iOS's side,
+# the Metal bundle, is an asset the app puts into the root (app/src/.../Gpu.java) and
+# needs the iOS SDK (macOS), so the two are packed independently: a missing bundle
+# does not drop the host.
+STRIP="$(dirname "$CC")/llvm-strip"
+if [ -f build/gpu/host/bin/gpu-host ] && [ -f build/gpu/host/lib/libreims_vgpu.so ] \
+    && [ -f build/gpu/host/bin/reims-vgpu-compile ]; then
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
+    lib/arm64-v8a/libreims_vgpu_compile.so)
+else
+  echo "build-apk.sh: no build/gpu/host: the app will draw on the CPU"
+fi
+if [ -d build/gpu/bundle/reims-graphics.bundle ]; then
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
-  (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+  (cd "$O" && zip -q -r base.apk assets/gpu)
 else
-  echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
+  echo "build-apk.sh: no build/gpu/bundle: the Metal bundle needs the iOS SDK (macOS)"
+fi
+# The Turnip driver (Mesa) for the Adreno 650, where it is built (team GPU):
+# the driver's .so, packaged as a native library so the app can point the
+# Vulkan loader at it (app/src/.../Gpu.java). Without it the GPU's host
+# uses the system's Vulkan driver.
+if ls build/gpu/turnip/*.so >/dev/null 2>&1; then
+  cp build/gpu/turnip/*.so "$O/lib/arm64-v8a/"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libvulkan_*.so)
+else
+  echo "build-apk.sh: no build/gpu/turnip: the GPU's host will use the system's Vulkan driver"
+fi
+# The hook libraries that load the Turnip driver into the host's process
+# (libadrenotools, scripts/build-gpu.sh adrenotools): same treatment as the
+# driver — native libraries, extracted beside the host at install.
+if ls build/gpu/adrenotools/*.so >/dev/null 2>&1; then
+  cp build/gpu/adrenotools/*.so "$O/lib/arm64-v8a/"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libadrenotools.so lib/arm64-v8a/libhook_impl.so \
+    lib/arm64-v8a/libmain_hook.so)
+else
+  echo "build-apk.sh: no build/gpu/adrenotools: the GPU's host cannot load a bundled Turnip driver"
 fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
