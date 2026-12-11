@@ -473,17 +473,21 @@ bool probe_hit(ucontext_t* uc) {
            (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
       if (p.reg >= 0) {
         uint64_t a = m.regs[p.reg] + p.off, v = 0, v2 = 0;
-        if (vm::range_in_guest(a, 8)) memcpy(&v, reinterpret_cast<void*>(a), 8);
-        if (p.off2 != INT64_MIN && vm::range_in_guest(v + p.off2, 8))
-          memcpy(&v2, reinterpret_cast<void*>(v + p.off2), 8);
+        // copyin (V2): the probe runs in the SIGTRAP handler, and a bare
+        // memcpy on an unmapped guest page faults the process there.
+        guestmem::copyin(&v, a, 8);
+        if (p.off2 != INT64_MIN) guestmem::copyin(&v2, v + p.off2, 8);
         logf("  [x%d+%#llx] = %#llx%s%#llx", p.reg, (unsigned long long)p.off, (unsigned long long)v,
              p.off2 != INT64_MIN ? " -> " : " ", (unsigned long long)v2);
       }
       poke(p.addr, p.orig);
       p.armed = false;
       if (--p.hits_left > 0 && !is_branch(p.orig)) {
-        memcpy(&p.next_orig, reinterpret_cast<void*>(p.addr + 4), 4);
-        p.rearm_armed = poke(p.addr + 4, kRearmBrk);
+        // Only rearm when the next word was actually read (V2): arming
+        // the rearm breakpoint with a stale next_orig would restore a
+        // wrong word at p.addr + 4.
+        if (guestmem::copyin(&p.next_orig, p.addr + 4, 4))
+          p.rearm_armed = poke(p.addr + 4, kRearmBrk);
       }
       return true;
     }
@@ -555,21 +559,21 @@ bool emulate_sysreg(ucontext_t* uc) {
 }
 
 // Guest memory for the SIGILL emulator (kernel/isa_emulate.h): a load/store
-// only touches the guest's reservation, which is mapped in this process.
+// only touches the guest's reservation — but a page inside it may be
+// unmapped, so the access goes through copyin/copyout (V2): the range
+// check plus the guarded-copy net return false instead of faulting inside
+// the SIGILL handler and killing the process with no crash lines.
 bool isa_mem_load(uint64_t addr, unsigned size, uint64_t* out) {
-  if (!vm::range_in_guest(addr, size)) return false;
   // size is 1, 2, 4 or 8 (the LDAPUR/STLUR family loads bytes and
   // halfwords too); copy exactly that many bytes into the low half.
   uint64_t v = 0;
-  memcpy(&v, reinterpret_cast<void*>(addr), size);
+  if (!guestmem::copyin(&v, addr, size)) return false;
   *out = v;
   return true;
 }
 
 bool isa_mem_store(uint64_t addr, unsigned size, uint64_t value) {
-  if (!vm::range_in_guest(addr, size)) return false;
-  memcpy(reinterpret_cast<void*>(addr), &value, size);
-  return true;
+  return guestmem::copyout(addr, &value, size);
 }
 
 // The SIGILL fallback (Passo 4): an ARMv8.3 PAuth/JSCVT instruction the

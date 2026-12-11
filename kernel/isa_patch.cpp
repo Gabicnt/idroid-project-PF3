@@ -7,9 +7,13 @@
 #include "isa_patch.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include "guestmem.h"
 
 namespace idroid {
 
@@ -322,6 +326,19 @@ bool isa_patch_nzcv_consumer(uint32_t w) {
   if (((w >> 21) & 0xFF) == 0xD4) return true;  // CSEL family
   if (((w >> 21) & 0xFF) == 0xD0) return true;      // ADC/SBC/ADCS/SBCS (read C)
   if (((w >> 21) & 0xFF) == 0xD2) return true;      // CCMP/CCMN
+  // FCCMP/FCCMPE and FCSEL (V31): they read NZCV through their condition,
+  // but bits 28:21 are 0xF1 (S) / 0xF3 (D) / 0xF7 (H), not 0xD4/0xD0/0xD2.
+  // Bits 28:21 alone also match FMOV/FADD/FCMP/... (the whole scalar FP
+  // group), so the op2 field (bits 11:10) is what singles them out: 01 is
+  // the conditional compare, 11 the conditional select — no other
+  // instruction in this bucket has either (verified with the assembler:
+  // fccmp d0, d1, #0, eq = 0x1E610400, fccmpe s0, s1, #0, eq = 0x1E210410,
+  // fccmp h0, h1, #0, eq = 0x1EE10400, fcsel d0, d1, d2, eq = 0x1E620C20,
+  // while fmov/fadd/fcmp/fcvt all have bits 11:10 == 00 or 10).
+  unsigned fp = (w >> 21) & 0xFF;
+  if ((fp == 0xF1 || fp == 0xF3 || fp == 0xF7) &&
+      (((w >> 10) & 0x3) == 0x1 || ((w >> 10) & 0x3) == 0x3))
+    return true;
   if ((w & 0xFFFFFFE0) == 0xD53B4200) return true;   // MRS NZCV
   return false;
 }
@@ -345,6 +362,13 @@ bool isa_patch_fjcv_fast_ok(const uint32_t* after, int nwords) {
     uint32_t w = after[i];
     if (isa_patch_nzcv_consumer(w)) return false;
     if (isa_patch_nzcv_setter(w)) return true;
+    // CBZ/CBNZ/TBZ/TBNZ (V31): conditional branches that do not read NZCV
+    // — but the fall-through is not the only path, so a setter after them
+    // does not kill the flags on the taken path, and a consumer at the
+    // branch target would read the fast entry's wrong flags. Unknown:
+    // no fast entry (the plain stub is always correct).
+    if ((w & 0x7E000000) == 0x34000000) return false;  // CBZ/CBNZ
+    if ((w & 0x7E000000) == 0x36000000) return false;  // TBZ/TBNZ
     // Unconditional control transfer: straight-line flow ends here, the
     // flags are not consumed on this path. B/BL share bits 30:26, so the
     // mask must include bit 31 to tell them apart.
@@ -666,23 +690,106 @@ uint64_t arena_alloc(uint64_t site_pc, uint64_t bytes) {
   return 0;
 }
 
-// Write one word at pc: mprotect RWX -> store -> mprotect RX ->
-// clear_cache. Deliberately NOT vm::write_code: its prepare_write takes
-// memobj's spinlock, which a SA_NODEFER handler must never take. The page
-// ends RX again, as it was; a failed mprotect just means "don't patch".
+// ---- V1: the page a patch writes to, and who else is writing it ----
+
+// One /proc/self/maps line, for host_page_prot below. thread_local so the
+// signal-handler path (patch_write_word) spends no altstack on it — the
+// same shape as memobj.cpp's visit_maps, which already reads the maps
+// from the SIGSEGV handler (open/read are async-signal-safe).
+thread_local char g_maps_chunk[4096];
+thread_local char g_maps_line[256];
+
+// The host protection of the VMA containing addr (PROT_READ|PROT_EXEC
+// when there is none). Only the address range and the permission letters
+// are parsed; the rest of the line is skipped. The lines are sorted by
+// address, so the first one past addr decides.
+int host_page_prot(uint64_t addr) {
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return PROT_READ | PROT_EXEC;
+  int prot = PROT_READ | PROT_EXEC;
+  size_t ll = 0;
+  bool done = false;
+  ssize_t got;
+  auto parse_line = [&]() {
+    g_maps_line[ll] = 0;
+    ll = 0;
+    unsigned long long lo = 0, hi = 0;
+    char perms[8] = {};
+    if (sscanf(g_maps_line, "%llx-%llx %7s", &lo, &hi, perms) < 3) return;
+    if (hi <= addr) return;
+    if (lo <= addr) {
+      prot = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) |
+             (perms[2] == 'x' ? PROT_EXEC : 0);
+    }
+    done = true;  // first mapping past addr: addr is in it or in a gap
+  };
+  while (!done && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
+    for (ssize_t i = 0; i < got && !done; ++i) {
+      if (g_maps_chunk[i] != '\n') {
+        if (ll < sizeof g_maps_line - 1) g_maps_line[ll++] = g_maps_chunk[i];
+        continue;
+      }
+      parse_line();
+    }
+  }
+  if (!done && ll > 0) parse_line();
+  close(fd);
+  return prot;
+}
+
+// One try-lock per page hash: two threads patching different sites on the
+// same page must not interleave mprotect(RWX) -> store -> mprotect(RX);
+// the loser's store would fault on the page the winner already restored
+// (the V1 host SIGSEGV that killed the boot twice). Best-effort: a patch
+// skipped under contention is retried on the next fault at that site (the
+// site keeps trapping until patched). A single try, never a spin, so the
+// signal handler can never block on it; re-entry on the same thread just
+// skips the patch.
+constexpr int kPatchPageLocks = 64;
+std::atomic<uint32_t> g_patch_page_locks[kPatchPageLocks]{};
+
+bool patch_page_try_lock(uint64_t page) {
+  uint32_t idx = patch_hash(page) & (kPatchPageLocks - 1);
+  return g_patch_page_locks[idx].exchange(1, std::memory_order_acquire) == 0;
+}
+
+void patch_page_unlock(uint64_t page) {
+  uint32_t idx = patch_hash(page) & (kPatchPageLocks - 1);
+  g_patch_page_locks[idx].store(0, std::memory_order_release);
+}
+
+// Write one word at pc: save the page's protection, mprotect RWX, store
+// through the guarded copy, restore the saved protection, clear_cache.
+// Deliberately NOT vm::write_code: its prepare_write takes memobj's
+// spinlock, which a SA_NODEFER handler must never take.
+//   - The guarded copy (V1) turns a store that faults — the page restored
+//     by another thread's patch, unmapped under us — into a plain false
+//     instead of a host SIGSEGV killing the process. The address is a
+//     guest code address the caller already range-checked (emulate_sigill),
+//     so the bare guarded copy is the right tool here, not copyin/copyout.
+//   - The saved protection (V1) matters because the page may be RW/RWX (a
+//     JIT page the guest is still writing): restoring RX unconditionally
+//     would fault the JIT's next write to it.
 bool patch_write_word(uint64_t pc, uint32_t word) {
   uint64_t page = pc & ~0xFFFULL;
+  if (!patch_page_try_lock(page)) return false;
+  int orig_prot = host_page_prot(page);
+  bool ok = false;
   if (mprotect(reinterpret_cast<void*>(page), 0x1000,
-               PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-    return false;
+               PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+    ok = guestmem::detail::copy_guarded(reinterpret_cast<void*>(pc), &word, 4);
+    // Restore the saved protection even when the store failed: the page
+    // was RWX only for the store, and a failed restore leaves it RWX,
+    // which is still correct, just less protected. Do not fail the patch
+    // for it.
+    mprotect(reinterpret_cast<void*>(page), 0x1000, orig_prot);
   }
-  memcpy(reinterpret_cast<void*>(pc), &word, 4);
-  // The write landed; if restoring RX fails the page stays RWX, which is
-  // still correct, just less protected. Do not fail the patch for it.
-  mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ | PROT_EXEC);
-  __builtin___clear_cache(reinterpret_cast<char*>(pc),
-                         reinterpret_cast<char*>(pc) + 4);
-  return true;
+  patch_page_unlock(page);
+  if (ok) {
+    __builtin___clear_cache(reinterpret_cast<char*>(pc),
+                            reinterpret_cast<char*>(pc) + 4);
+  }
+  return ok;
 }
 
 // ---- counters: per class, patched sites, top-N PCs ----
@@ -754,9 +861,11 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
   // may have rewritten the site since. A stale fetch just returns true.
   if (e->state.load(std::memory_order_acquire) == 2) {
     uint32_t live = 0;
-    memcpy(&live, reinterpret_cast<void*>(pc), 4);
-    if (live == e->patched) return true;
-    e->state.store(0, std::memory_order_release);  // code changed: reopen
+    // Guarded re-read (V10): the page may have gone away under us; an
+    // unreadable live word reopens the site instead of faulting.
+    bool read = guestmem::detail::copy_guarded(&live, reinterpret_cast<void*>(pc), 4);
+    if (read && live == e->patched) return true;
+    e->state.store(0, std::memory_order_release);  // code changed, or unreadable: reopen
   }
   uint32_t expect_state = 0;
   if (!e->state.compare_exchange_strong(expect_state, 1, std::memory_order_acq_rel)) {
@@ -765,7 +874,10 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
   // Re-read the live word: patching a translation of stale code would
   // resurrect code the JIT already replaced.
   uint32_t live = 0;
-  memcpy(&live, reinterpret_cast<void*>(pc), 4);
+  if (!guestmem::detail::copy_guarded(&live, reinterpret_cast<void*>(pc), 4)) {
+    e->state.store(0, std::memory_order_release);
+    return false;
+  }
   if (live != insn) {
     e->state.store(0, std::memory_order_release);
     return false;
@@ -795,8 +907,11 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
       if (avail > 4) avail = 4;
       if (avail > 0) {
         uint32_t after[4];
-        memcpy(after, reinterpret_cast<void*>(pc + 4), (size_t)avail * 4);
-        fjcv_fast = isa_patch_fjcv_fast_ok(after, avail);
+        // Guarded read (V10): unreadable words mean the plain stub, as
+        // the comment above already says.
+        if (guestmem::detail::copy_guarded(after, reinterpret_cast<void*>(pc + 4),
+                                           (size_t)avail * 4))
+          fjcv_fast = isa_patch_fjcv_fast_ok(after, avail);
       }
     }
     uint64_t stub = arena_alloc(pc, 96 * 4);

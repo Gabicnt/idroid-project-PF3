@@ -18,6 +18,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "guestmem.h"
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
@@ -1003,46 +1004,61 @@ int workq_kq() {
   return g_workq_kq;
 }
 
-// Converts between the user forms and Kev.
-Kev load(uint64_t addr, int which) {
+// Converts between the user forms and Kev. The guest access goes through
+// one guarded copy (V10): a bare memcpy on an unmapped changelist or
+// eventlist page faults the process. False when the guest range is
+// unmapped (the caller answers EFAULT, skips the change, or returns -1).
+// The field-by-field shape is kept because Kev's layout differs from
+// the narrow guest forms (qos/fflags/data sit at different offsets);
+// only the widest form (374, kevent_qos_s) matches Kev exactly and
+// copies straight in/out. The narrow forms go through a stack buffer,
+// so the plain memcpys below never touch guest memory.
+bool load(uint64_t addr, int which, Kev* out) {
   Kev k{};
-  const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
   if (which == 374) {
-    memcpy(&k, p, 72);
+    if (!guestmem::copyin(&k, addr, 72)) return false;
   } else if (which == 369) {  // kevent64_s: ident, filter, flags, fflags, data, udata, ext[2]
-    memcpy(&k.ident, p, 8);
-    memcpy(&k.filter, p + 8, 2);
-    memcpy(&k.flags, p + 10, 2);
-    memcpy(&k.fflags, p + 12, 4);
-    memcpy(&k.data, p + 16, 8);
-    memcpy(&k.udata, p + 24, 8);
-    memcpy(&k.ext[0], p + 32, 16);
+    uint8_t buf[48];
+    if (!guestmem::copyin(buf, addr, 48)) return false;
+    memcpy(&k.ident, buf, 8);
+    memcpy(&k.filter, buf + 8, 2);
+    memcpy(&k.flags, buf + 10, 2);
+    memcpy(&k.fflags, buf + 12, 4);
+    memcpy(&k.data, buf + 16, 8);
+    memcpy(&k.udata, buf + 24, 8);
+    memcpy(&k.ext[0], buf + 32, 16);
   } else {  // struct kevent: ident, filter, flags, fflags, data, udata (32 bytes)
-    memcpy(&k.ident, p, 8);
-    memcpy(&k.filter, p + 8, 2);
-    memcpy(&k.flags, p + 10, 2);
-    memcpy(&k.fflags, p + 12, 4);
-    memcpy(&k.data, p + 16, 8);
-    memcpy(&k.udata, p + 24, 8);
+    uint8_t buf[32];
+    if (!guestmem::copyin(buf, addr, 32)) return false;
+    memcpy(&k.ident, buf, 8);
+    memcpy(&k.filter, buf + 8, 2);
+    memcpy(&k.flags, buf + 10, 2);
+    memcpy(&k.fflags, buf + 12, 4);
+    memcpy(&k.data, buf + 16, 8);
+    memcpy(&k.udata, buf + 24, 8);
   }
-  return k;
+  *out = k;
+  return true;
 }
 
 uint32_t stride(int which) { return which == 374 ? 72 : which == 369 ? 48 : 32; }
 
-void store(uint64_t addr, int which, const Kev& k) {
-  uint8_t* p = reinterpret_cast<uint8_t*>(addr);
+bool store(uint64_t addr, int which, const Kev& k) {
   if (which == 374) {
-    memcpy(p, &k, 72);
-  } else {
-    memcpy(p, &k.ident, 8);
-    memcpy(p + 8, &k.filter, 2);
-    memcpy(p + 10, &k.flags, 2);
-    memcpy(p + 12, &k.fflags, 4);
-    memcpy(p + 16, &k.data, 8);
-    memcpy(p + 24, &k.udata, 8);
-    if (which == 369) memcpy(p + 32, &k.ext[0], 16);
+    return guestmem::copyout(addr, &k, 72);
   }
+  uint8_t buf[48];
+  memcpy(buf, &k.ident, 8);
+  memcpy(buf + 8, &k.filter, 2);
+  memcpy(buf + 10, &k.flags, 2);
+  memcpy(buf + 12, &k.fflags, 4);
+  memcpy(buf + 16, &k.data, 8);
+  memcpy(buf + 24, &k.udata, 8);
+  if (which == 369) {
+    memcpy(buf + 32, &k.ext[0], 16);
+    return guestmem::copyout(addr, buf, 48);
+  }
+  return guestmem::copyout(addr, buf, 32);
 }
 
 // A workloop is a dynamic kqueue: it exists while something refers to it (a knote, the
@@ -1253,7 +1269,12 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   Kev errs[16];
   int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
-    Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
+    Kev ch;
+    if (!load(changes + static_cast<uint64_t>(i) * 72, 374, &ch)) {
+      ILOG(kMissing, "workloop_collect: changelist %#llx unreadable, skipping change %d",
+           (unsigned long long)changes, i);
+      continue;
+    }
     int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch);
     if (err && nerr < 16) {
       ch.flags |= EV_ERROR;
@@ -1271,8 +1292,9 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   for (int i = 0; i < nerr; ++i) evs[i] = errs[i];
   if (other_servicer) {
     // Only the failed changes go back; the servicer picks up what the changes enabled.
-    memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(nerr) * 72);
-    memcpy(reinterpret_cast<void*>(list - 8), &id, 8);
+    if (!guestmem::copyout(list, evs, static_cast<size_t>(nerr) * 72) ||
+        !guestmem::copyout(list - 8, &id, 8))
+      return -1;
     *data_left = data_size;
     return nerr;
   }
@@ -1310,8 +1332,9 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
       }
     }
   }
-  memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
-  memcpy(reinterpret_cast<void*>(list - 8), &id, 8);  // kqueue_id_t before the list
+  if (!guestmem::copyout(list, evs, static_cast<size_t>(n) * 72) ||
+      !guestmem::copyout(list - 8, &id, 8))
+    return -1;  // kqueue_id_t before the list
   *data_left = top - data_buf;
   if (n) ILOG(kTrap, "  wl %#llx served by port %#x", (unsigned long long)id, thread);
   {
@@ -1433,7 +1456,7 @@ trap::Sys workloop_ctl(const uint64_t* a) {
   // struct kqueue_workloop_params { int version, flags; uint64_t id; int pri, pol, cpu_percent, refill_ms; }
   if (a[3] < 16 || !a[2]) return trap::Sys::fail(d::EINVAL_);
   uint64_t id;
-  memcpy(&id, reinterpret_cast<void*>(a[2] + 8), 8);
+  if (!guestmem::copyin(&id, a[2] + 8, 8)) return trap::Sys::fail(d::EINVAL_);
   KevHold h;
   switch (a[0]) {
     case 1:
@@ -1463,7 +1486,8 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
-      Kev ch = load(a[1] + static_cast<uint64_t>(i) * 72, 374);
+      Kev ch;
+      if (!load(a[1] + static_cast<uint64_t>(i) * 72, 374, &ch)) return trap::Sys::fail(d::EFAULT_);
       int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch) : apply(wkq, ch);
       if (err) {
         // As kevent: an error goes into the event list when there is room.
@@ -1473,7 +1497,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
           e.data = err;
           if (ch.filter == EVFILT_WORKLOOP && ch.ext[1])
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
-          store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
+          if (!store(a[3] + static_cast<uint64_t>(out) * 72, 374, e)) return trap::Sys::fail(d::EFAULT_);
           ++out;
         } else if (!first_err) {
           first_err = err;
@@ -1495,13 +1519,16 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     else kq = kq_from_fd(static_cast<int>(a[0]));
     if (kq < 0) return trap::Sys::fail(d::EBADF_);
     for (int i = 0; i < nchanges; ++i) {
-      Kev ch = load(a[1] + static_cast<uint64_t>(i) * stride(which), which);
+      Kev ch;
+      if (!load(a[1] + static_cast<uint64_t>(i) * stride(which), which, &ch))
+        return trap::Sys::fail(d::EFAULT_);
       int err = apply(kq, ch);
       if ((err || (ch.flags & EV_RECEIPT)) && out < nevents) {
         Kev e = ch;
         e.flags = EV_ERROR;
         e.data = err;
-        store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
+        if (!store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e))
+          return trap::Sys::fail(d::EFAULT_);
         ++out;
       } else if (err) {
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
@@ -1529,7 +1556,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   uint64_t data_top = 0, data_bottom = 0;
   if (which == 374 && a[5] && a[6]) {
     uint64_t avail;
-    memcpy(&avail, reinterpret_cast<void*>(a[6]), 8);
+    if (!guestmem::copyin(&avail, a[6], 8)) return trap::Sys::fail(d::EFAULT_);
     data_bottom = a[5];
     data_top = a[5] + avail;
   }
@@ -1549,10 +1576,12 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       }
     }
     if (n > 0) {
-      for (int i = 0; i < n; ++i) store(a[3] + static_cast<uint64_t>(i) * stride(which), which, evs[i]);
+      for (int i = 0; i < n; ++i)
+        if (!store(a[3] + static_cast<uint64_t>(i) * stride(which), which, evs[i]))
+          return trap::Sys::fail(d::EFAULT_);
       if (which == 374 && a[6]) {
         uint64_t left = data_top - data_bottom;
-        memcpy(reinterpret_cast<void*>(a[6]), &left, 8);
+        if (!guestmem::copyout(a[6], &left, 8)) return trap::Sys::fail(d::EFAULT_);
       }
       return trap::Sys::ok(static_cast<uint64_t>(n));
     }
@@ -1579,14 +1608,19 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
   KevHold h;
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
-    Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
+    Kev ch;
+    if (!load(changes + static_cast<uint64_t>(i) * 72, 374, &ch)) {
+      ILOG(kMissing, "workq kevent change %#llx unreadable, skipping change %d",
+           (unsigned long long)changes, i);
+      continue;
+    }
     int err = apply(kq, ch);
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }
   uint64_t top = data_buf + data_size;
   Kev evs[16];
   int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
-  memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
+  if (!guestmem::copyout(list, evs, static_cast<size_t>(n) * 72)) return -1;
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
          (unsigned long long)evs[i].ident, evs[i].filter, evs[i].flags, evs[i].fflags, (long long)evs[i].data);
@@ -1598,7 +1632,12 @@ void workq_apply(uint64_t changes, int nchanges) {
   KevHold h;
   int kq = workq_kq();
   for (int i = 0; i < nchanges; ++i) {
-    Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
+    Kev ch;
+    if (!load(changes + static_cast<uint64_t>(i) * 72, 374, &ch)) {
+      ILOG(kMissing, "workq kevent change %#llx unreadable, skipping change %d",
+           (unsigned long long)changes, i);
+      continue;
+    }
     int err = apply(kq, ch);
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
+#include <thread>
 #include <sys/mman.h>
 
 #include "isa_patch.h"
@@ -254,6 +255,54 @@ void check_fjcv_gate() {
   ok(idroid::isa_patch_nzcv_setter(setter), "gate: cmp is a setter");
   ok(idroid::isa_patch_nzcv_setter(0xD51B4200), "gate: msr nzcv is a setter");
   ok(!idroid::isa_patch_nzcv_setter(other), "gate: ldr is not a setter");
+  // V31 (a): FCCMP/FCCMPE and FCSEL read NZCV through their condition.
+  // Words are assembler-verified (see the comment in
+  // isa_patch_nzcv_consumer).
+  uint32_t fccmp_d = 0x1E610400;   // fccmp d0, d1, #0, eq
+  uint32_t fccmpe_s = 0x1E210410;  // fccmpe s0, s1, #0, eq
+  uint32_t fccmp_h = 0x1EE10400;   // fccmp h0, h1, #0, eq
+  uint32_t fcsel_d = 0x1E620C20;   // fcsel d0, d1, d2, eq
+  uint32_t fcsel_s = 0x1E220C20;   // fcsel s0, s1, s2, eq
+  uint32_t fcsel_h = 0x1EE20C20;   // fcsel h0, h1, h2, eq
+  ok(idroid::isa_patch_nzcv_consumer(fccmp_d), "gate: fccmp d is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fccmpe_s), "gate: fccmpe s is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fccmp_h), "gate: fccmp h is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fcsel_d), "gate: fcsel d is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fcsel_s), "gate: fcsel s is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fcsel_h), "gate: fcsel h is a consumer");
+  ok(!isa_patch_fjcv_fast_ok(&fccmp_d, 1), "gate: fccmp next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&fcsel_d, 1), "gate: fcsel next -> no fast entry");
+  uint32_t seq_f[] = {other, fccmp_d};
+  ok(!isa_patch_fjcv_fast_ok(seq_f, 2), "gate: fccmp at +2 -> no fast entry");
+  // The same top byte must NOT veto plain FP ops: FMOV/FADD/FCMP share
+  // bits 28:21 with FCCMP/FCSEL but have bits 11:10 == 00 or 10.
+  uint32_t fmov = 0x1E604020;  // fmov d0, d1
+  uint32_t fadd = 0x1E622820;  // fadd d0, d1, d2
+  uint32_t fcmp = 0x1E612000;  // fcmp d0, d1
+  ok(!idroid::isa_patch_nzcv_consumer(fmov), "gate: fmov is not a consumer");
+  ok(!idroid::isa_patch_nzcv_consumer(fadd), "gate: fadd is not a consumer");
+  ok(!idroid::isa_patch_nzcv_consumer(fcmp), "gate: fcmp is not a consumer");
+  uint32_t seq_fp[] = {fadd, setter};
+  ok(isa_patch_fjcv_fast_ok(seq_fp, 2), "gate: fadd then setter -> fast entry ok");
+  // V31 (b): CBZ/CBNZ/TBZ/TBNZ are neither consumers nor setters nor
+  // end-of-flow: a setter after them does not kill the flags on the taken
+  // path, so the gate must refuse the fast entry.
+  uint32_t cbz = 0xB40000C0;   // cbz x0, +24
+  uint32_t cbnz = 0xB50000A0;  // cbnz x0, +20
+  uint32_t tbz = 0x36180080;   // tbz w0, #3, +16
+  uint32_t tbnz = 0x37180060;  // tbnz w0, #3, +12
+  uint32_t cbzw = 0x34000040;  // cbz w0, +8
+  ok(!isa_patch_fjcv_fast_ok(&cbz, 1), "gate: cbz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&cbnz, 1), "gate: cbnz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&tbz, 1), "gate: tbz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&tbnz, 1), "gate: tbnz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&cbzw, 1), "gate: cbz w next -> no fast entry");
+  uint32_t seq_cbz[] = {cbz, setter};
+  ok(!isa_patch_fjcv_fast_ok(seq_cbz, 2), "gate: cbz then setter -> no fast entry");
+  uint32_t seq_cbz2[] = {other, cbnz, setter};
+  ok(!isa_patch_fjcv_fast_ok(seq_cbz2, 3), "gate: cbnz at +2 then setter -> no fast entry");
+  uint32_t seq_cbz3[] = {setter, cbz};
+  ok(isa_patch_fjcv_fast_ok(seq_cbz3, 2), "gate: setter before cbz -> fast entry ok");
 }
 
 void check_fjcv_stubs() {
@@ -341,7 +390,7 @@ void check_patch_site() {
              PROT_READ | PROT_WRITE | PROT_EXEC);
   };
   uint8_t* code = static_cast<uint8_t*>(
-      mmap(nullptr, 24576, PROT_READ | PROT_WRITE | PROT_EXEC,
+      mmap(nullptr, 32768, PROT_READ | PROT_WRITE | PROT_EXEC,
            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (code == MAP_FAILED) {
     ok(false, "patch_site: mmap code");
@@ -355,6 +404,13 @@ void check_patch_site() {
   uint32_t live = 0;
   memcpy(&live, reinterpret_cast<void*>(site), 4);
   ok(live == 0xD503201F, "patch_site pacia: site is now nop");
+  // V1: the patch restores the page's original protection. The test pages
+  // are RWX, so a direct write to the site right after patching must
+  // still land — the old code restored RX and this write faulted.
+  uint32_t nopw = 0xD503201F;
+  memcpy(reinterpret_cast<void*>(site), &nopw, 4);
+  memcpy(&live, reinterpret_cast<void*>(site), 4);
+  ok(live == nopw, "patch_site pacia: page still writable after patch (V1)");
   ok(idroid::isa_patch_site(site, pacia), "patch_site pacia again: already patched");
   memcpy(&live, reinterpret_cast<void*>(site), 4);
   ok(live == 0xD503201F, "patch_site pacia again: word unchanged");
@@ -424,7 +480,70 @@ void check_patch_site() {
   ok(idroid::isa_patch_orig(site6) == braa, "patch_orig patched braa: original word");
   ok(idroid::isa_patch_orig(site) == pacia2,
      "patch_orig rewritten site: latest original word");
-  munmap(code, 24576);
+  // V31: fjcvtzs followed by an FCCMP takes the plain stub (correct NZCV),
+  // and fjcvtzs followed by a CBZ takes the plain stub too (the branch
+  // target could consume the fast entry's wrong flags).
+  uint64_t site7 = reinterpret_cast<uint64_t>(code) + 0x6000;
+  uint32_t fccmp = 0x1E610400;  // fccmp d0, d1, #0, eq
+  memcpy(reinterpret_cast<void*>(site7), &fjcv, 4);
+  memcpy(reinterpret_cast<void*>(site7 + 4), &fccmp, 4);
+  ok(idroid::isa_patch_site(site7, fjcv), "patch_site fjcvtzs+fccmp -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site7), 4);
+  uint64_t stub7 = branch_target(site7, live);
+  ok(stub7 != 0, "patch_site fjcvtzs+fccmp: site is now a branch");
+  memcpy(head, reinterpret_cast<void*>(stub7), sizeof head);
+  ok(head[0] == 0xA9BF47F0, "patch_site fjcvtzs+fccmp: plain stub (no fast entry)");
+  uint64_t site8 = reinterpret_cast<uint64_t>(code) + 0x7000;
+  uint32_t cbz = 0xB40000C0;  // cbz x0, +24
+  memcpy(reinterpret_cast<void*>(site8), &fjcv, 4);
+  memcpy(reinterpret_cast<void*>(site8 + 4), &cbz, 4);
+  ok(idroid::isa_patch_site(site8, fjcv), "patch_site fjcvtzs+cbz -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site8), 4);
+  uint64_t stub8 = branch_target(site8, live);
+  ok(stub8 != 0, "patch_site fjcvtzs+cbz: site is now a branch");
+  memcpy(head, reinterpret_cast<void*>(stub8), sizeof head);
+  ok(head[0] == 0xA9BF47F0, "patch_site fjcvtzs+cbz: plain stub (no fast entry)");
+  munmap(code, 32768);
+}
+
+void check_patch_site_race() {
+  // V1: two threads patching different sites on the same page, over and
+  // over. The old code interleaved mprotect(RWX) -> memcpy -> mprotect(RX)
+  // and the loser's memcpy faulted on the page the winner already restored
+  // to RX — the host SIGSEGV that killed the boot twice. The per-page
+  // try-lock serializes the patches and the guarded copy is the net: the
+  // process must survive, and both sites end up patched. The rewrite in
+  // the loop also leans on the V1 protection restore: the page is RWX
+  // (its original protection), so a direct write to it never faults.
+  uint8_t* code = static_cast<uint8_t*>(
+      mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED) {
+    ok(false, "patch_race: mmap code");
+    return;
+  }
+  uint64_t base = reinterpret_cast<uint64_t>(code);
+  uint32_t pacia = 0xDAC10020;
+  auto worker = [&](uint64_t site) {
+    for (int i = 0; i < 200; ++i) {
+      memcpy(reinterpret_cast<void*>(site), &pacia, 4);
+      idroid::isa_patch_site(site, pacia);
+    }
+  };
+  std::thread t1(worker, base + 0x100);
+  std::thread t2(worker, base + 0x200);
+  t1.join();
+  t2.join();
+  // A final single-threaded pass settles any iteration a try-lock skip
+  // left open; both sites must hold the patched word.
+  ok(idroid::isa_patch_site(base + 0x100, pacia), "patch_race: site A patched");
+  ok(idroid::isa_patch_site(base + 0x200, pacia), "patch_race: site B patched");
+  uint32_t live = 0;
+  memcpy(&live, reinterpret_cast<void*>(base + 0x100), 4);
+  ok(live == 0xD503201F, "patch_race: site A is nop");
+  memcpy(&live, reinterpret_cast<void*>(base + 0x200), 4);
+  ok(live == 0xD503201F, "patch_race: site B is nop");
+  munmap(code, 4096);
 }
 
 void check_counters() {
@@ -446,6 +565,7 @@ int main() {
   check_emit_stubs();
   check_fjcv_stubs();
   check_patch_site();
+  check_patch_site_race();
   check_counters();
   printf("isa_patch_test: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;

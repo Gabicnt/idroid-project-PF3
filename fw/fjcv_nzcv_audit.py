@@ -59,6 +59,29 @@ def is_mrs_nzcv(w: int) -> bool:
     return (w & 0xFFFFFFE0) == 0xD53B4200
 
 
+def is_fccmp(w: int) -> bool:
+    # FCCMP/FCCMPE (V31): they read NZCV through their condition. Bits
+    # 28:21 are 0xF1 (S) / 0xF3 (D) / 0xF7 (H) — but that bucket alone also
+    # matches FMOV/FADD/FCMP/..., so bits 11:10 == 01 is what singles out
+    # the conditional compare (assembler: fccmp d0, d1, #0, eq = 0x1E610400,
+    # fccmp h0, h1, #0, eq = 0x1EE10400; fmov/fadd/fcmp have 00 or 10).
+    return ((w >> 21) & 0xFF) in (0xF1, 0xF3, 0xF7) and ((w >> 10) & 0x3) == 0x1
+
+
+def is_fcsel(w: int) -> bool:
+    # FCSEL (V31): same top byte as FCCMP, bits 11:10 == 11
+    # (fcsel d0, d1, d2, eq = 0x1E620C20).
+    return ((w >> 21) & 0xFF) in (0xF1, 0xF3, 0xF7) and ((w >> 10) & 0x3) == 0x3
+
+
+def is_cbranch(w: int) -> bool:
+    # CBZ/CBNZ/TBZ/TBNZ (V31): conditional branches that do not read NZCV —
+    # but the fall-through is not the only path, so a setter after them
+    # does not kill the flags on the taken path. The scan must stop here
+    # instead of continuing to a fall-through setter.
+    return (w & 0x7E000000) in (0x34000000, 0x36000000)
+
+
 def is_msr_nzcv(w: int) -> bool:
     return (w & 0xFFFFFFE0) == 0xD51B4200
 
@@ -89,10 +112,16 @@ def classify(w: int) -> str:
         return "ADC/SBC/NGC"
     if is_ccmp_ccmn(w):
         return "CCMP/CCMN"
+    if is_fccmp(w):
+        return "FCCMP/FCCMPE"
+    if is_fcsel(w):
+        return "FCSEL"
     if is_mrs_nzcv(w):
         return "MRS NZCV"
     if is_msr_nzcv(w) or is_fjcvtzs(w) or is_flag_setting(w):
         return "SETTER"
+    if is_cbranch(w):
+        return "CBRANCH"
     # Unconditional branch/return/call: control leaves the straight line;
     # the flags are not consumed here.
     if (w & 0x7C000000) == 0x14000000:  # B
@@ -112,6 +141,7 @@ def main(cache_dir: str) -> None:
     consumer_within4: dict[str, int] = {}
     setter_first = 0
     branch_first = 0
+    cbranch_first = 0
     neither = 0
     examples: dict[str, list[tuple[str, int, int]]] = {}
     for p in files:
@@ -133,17 +163,21 @@ def main(cache_dir: str) -> None:
                 # setter — but only while the flags are still live and the
                 # flow continues: if the next word already set the flags
                 # or left the straight line, a later consumer cannot see
-                # the fjcvtzs flags, so do not search past it.
+                # the fjcvtzs flags, so do not search past it. A conditional
+                # branch (V31) also stops the walk: a setter in its
+                # fall-through does not kill the flags on the taken path.
                 found = None
+                blocked = None
                 if c == "OTHER":
                     for j in range(2, 5):
                         if i + j >= len(words):
                             break
                         cj = classify(int(words[i + j]))
-                        if cj not in ("SETTER", "BRANCH", "OTHER"):
+                        if cj not in ("SETTER", "BRANCH", "CBRANCH", "OTHER"):
                             found = cj
                             break
-                        if cj in ("SETTER", "BRANCH"):
+                        if cj in ("SETTER", "BRANCH", "CBRANCH"):
+                            blocked = cj
                             break
                 if found:
                     consumer_within4[found] = consumer_within4.get(found, 0) + 1
@@ -153,6 +187,8 @@ def main(cache_dir: str) -> None:
                     setter_first += 1
                 elif c == "BRANCH":
                     branch_first += 1
+                elif c == "CBRANCH" or blocked == "CBRANCH":
+                    cbranch_first += 1
                 else:
                     neither += 1
     print(f"fjcvtzs sites: {sites:,}")
@@ -165,6 +201,7 @@ def main(cache_dir: str) -> None:
         print(f"  {k:28} {v:>6}")
     print(f"\nfirst a SETTER (flags dead, fast path safe): {setter_first}")
     print(f"first a BRANCH/RET (control leaves):         {branch_first}")
+    print(f"blocked by CBZ/CBNZ/TBZ/TBNZ (V31):         {cbranch_first}")
     print(f"neither consumer nor setter within 4:        {neither}")
     for k, v in sorted(examples.items()):
         print(f"\nexample {k}:")
