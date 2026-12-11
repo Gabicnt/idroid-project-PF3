@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +27,7 @@
 #include <arm_neon.h>
 #endif
 #include <ctime>
+#include <mutex>
 #include <vector>
 
 #include "log.h"
@@ -738,6 +741,80 @@ int audio_open(bool cloexec) {
     return -1;
   }
   return pair[1];
+}
+
+// ---- /dev/fsevents: a deaf stub of the FSEvents device ----
+//
+// CarbonCore's fmod_watching opens /dev/fsevents and clones it
+// (FSEVENTS_CLONE, struct fsevent_clone_args: { int8_t *event_list;
+// int32 num_events; int32 event_queue_depth; int32 *fd }, 24 bytes —
+// layout from XNU's bsd/sys/fsevents.h, confirmed against the
+// _fmod_watching disassembly in the dyld cache, where the clone's fd is
+// written through the 4th field and the watcher then read()s it in a loop).
+// The host has no such device, so open used to fail with ENOENT and
+// coreservicesd aborted. Here both the master and the clone are eventfds
+// whose counter stays 0: a read on them blocks forever, so the watcher
+// thread waits without ever seeing an event. Real events (inotify-backed)
+// are a follow-up; for the first boot a deaf watcher is enough.
+namespace {
+std::mutex g_fsevents_lock;
+std::vector<int> g_fsevents_fds;  // host fds handed out as /dev/fsevents (master or clone)
+std::atomic<bool> g_fsevents_logged{false};
+bool fsevents_is_fd_locked(int fd) {
+  for (int f : g_fsevents_fds)
+    if (f == fd) return true;
+  return false;
+}
+}  // namespace
+
+int fsevents_open(bool cloexec) {
+  int fd = eventfd(0, cloexec ? EFD_CLOEXEC : 0);
+  if (fd < 0) return -1;
+  {
+    std::lock_guard<std::mutex> h(g_fsevents_lock);
+    g_fsevents_fds.push_back(fd);
+  }
+  if (!g_fsevents_logged.exchange(true))
+    ILOG(kPath, "fsevents stub: /dev/fsevents opened (deaf watcher, no events)");
+  return fd;
+}
+
+bool fsevents_is_fd(int fd) {
+  std::lock_guard<std::mutex> h(g_fsevents_lock);
+  return fsevents_is_fd_locked(fd);
+}
+
+void fsevents_closed(int fd) {
+  std::lock_guard<std::mutex> h(g_fsevents_lock);
+  auto& v = g_fsevents_fds;
+  v.erase(std::remove(v.begin(), v.end(), fd), v.end());
+}
+
+void fsevents_note_dup(int from, int to) {
+  if (from == to || to < 0) return;
+  std::lock_guard<std::mutex> h(g_fsevents_lock);
+  if (fsevents_is_fd_locked(from) && !fsevents_is_fd_locked(to)) g_fsevents_fds.push_back(to);
+}
+
+int fsevents_clone_fd(int fd) {
+  int flags = 0;
+  {
+    std::lock_guard<std::mutex> h(g_fsevents_lock);
+    if (!fsevents_is_fd_locked(fd)) {
+      errno = ENOTTY;
+      return -1;
+    }
+    if (fcntl(fd, F_GETFD) & FD_CLOEXEC) flags = EFD_CLOEXEC;
+  }
+  // A second, independent eventfd: a read on it blocks forever (the
+  // counter stays 0), so the watcher's read loop waits without events.
+  int clone = eventfd(0, flags);
+  if (clone < 0) return -1;
+  {
+    std::lock_guard<std::mutex> h(g_fsevents_lock);
+    g_fsevents_fds.push_back(clone);
+  }
+  return clone;
 }
 
 void start() {
