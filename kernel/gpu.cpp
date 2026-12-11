@@ -245,7 +245,15 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   return ok;
 }
 
+void end_client();  // below: the client's end here (g_lock held)
+
 // A connection of this process's client for one call, the client opened at the first.
+// Where the host answers an attach with an error, it no longer knows this client: it was
+// restarted, or the client's last connection ended and it dropped the client. The client
+// here is then unusable at the host that is there now, so it is ended and a new one is
+// opened on the same connection's retry, once. An exchange that fails outright is not
+// that: the host did not answer, and the client may still be alive there, so the call
+// fails and the client is kept for the next one.
 int take_connection(uint32_t* generation) {
   std::lock_guard<std::mutex> hold(g_lock);
   *generation = g_generation;
@@ -255,33 +263,45 @@ int take_connection(uint32_t* generation) {
     g_busy.push_back(fd);
     return fd;
   }
-  int fd = dial();
-  if (fd < 0) {
-    logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
-    return -1;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    int fd = dial();
+    if (fd < 0) {
+      logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
+      return -1;
+    }
+    gpulink::Request rq{};
+    rq.magic = gpulink::kMagic;
+    rq.op = g_client ? gpulink::kAttach : gpulink::kOpen;
+    rq.client = g_client;
+    rq.key = g_key;
+    gpulink::Reply rp{};
+    std::vector<uint8_t> bytes;
+    int region = -1;
+    const bool answered = exchange(fd, rq, nullptr, rp, bytes, &region);
+    if (answered && rp.result != 0 && rq.op == gpulink::kAttach && attempt == 0) {
+      if (region >= 0) ::close(region);
+      ::close(fd);
+      logf("ikernel: the GPU's host forgot this client; opening a new one");
+      end_client();
+      *generation = g_generation;
+      continue;
+    }
+    if (!answered || rp.result != 0 || (!g_client && region < 0)) {
+      if (region >= 0) ::close(region);
+      ::close(fd);
+      return -1;
+    }
+    if (!g_client) {
+      g_client = rp.client;
+      g_key = rp.key;
+      g_region_fd = region;
+    } else if (region >= 0) {
+      ::close(region);
+    }
+    g_busy.push_back(fd);
+    return fd;
   }
-  gpulink::Request rq{};
-  rq.magic = gpulink::kMagic;
-  rq.op = g_client ? gpulink::kAttach : gpulink::kOpen;
-  rq.client = g_client;
-  rq.key = g_key;
-  gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
-  int region = -1;
-  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
-    if (region >= 0) ::close(region);
-    ::close(fd);
-    return -1;
-  }
-  if (!g_client) {
-    g_client = rp.client;
-    g_key = rp.key;
-    g_region_fd = region;
-  } else if (region >= 0) {
-    ::close(region);
-  }
-  g_busy.push_back(fd);
-  return fd;
+  return -1;
 }
 
 void give_connection(int fd, uint32_t generation, bool good) {

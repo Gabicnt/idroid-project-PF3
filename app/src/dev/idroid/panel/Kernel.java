@@ -217,6 +217,7 @@ final class Kernel {
      * ended in HOST_EXIT_MS is killed. Not on the main thread: boot's callers run it on their own.
      */
     private static void killAll() {
+        Gpu.stop();  // the watcher stands down before the host is ended on purpose
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
         int self = android.os.Process.myPid();
