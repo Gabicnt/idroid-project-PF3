@@ -157,6 +157,20 @@ int main() {
   symlink("private/var", (root + "/var").c_str());
   idroid::path::set_root(root.c_str());
   idroid::path::set_shm_parent(shm_parent.c_str());
+  // The shared directory persists between runs (it is this test's /tmp
+  // scratch): drop socket files from an earlier run, so the count below
+  // only sees what this run binds.
+  {
+    DIR* dir = opendir(idroid::path::shm_dir());
+    if (dir) {
+      for (dirent* e = readdir(dir); e; e = readdir(dir)) {
+        std::string name = e->d_name;
+        if (name.size() > 5 && name.compare(name.size() - 5, 5, ".sock") == 0)
+          unlink((std::string(idroid::path::shm_dir()) + "/" + name).c_str());
+      }
+      closedir(dir);
+    }
+  }
 
   // 1. socket() creates AF_UNIX sockets; bad protocol/type and a foreign
   // domain still fail with the Darwin errnos.
