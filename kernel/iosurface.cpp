@@ -398,14 +398,43 @@ void init() {
   g->next_id = 1;
 }
 
+// How many refused creates this process has logged: allocation failures, and the compressed
+// formats WebKit is expected to retry as linear, each with a limit of its own. A new process
+// (fork, spawn, exec) starts again at 0.
+static std::atomic<uint32_t> g_fails_logged{0};
+static std::atomic<uint32_t> g_fallbacks_logged{0};
+
 void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
+  g_fails_logged = 0;
+  g_fallbacks_logged = 0;
 }
 
 void reset_after_fork() {
   // Held, perhaps, by a thread of the parent's that is not here.
   new (&g_local_lock) std::mutex();
+  g_fails_logged = 0;
+  g_fallbacks_logged = 0;
+}
+
+// A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
+// folder icon) often starts as one. Said without --log, with the program and what was asked:
+// at most 32 failures and 4 expected fallbacks in a process, so the fallbacks never use up
+// the failures' room.
+void create_failed(const char* why, const Props& p, int32_t ret, bool fallback = false) {
+  const uint32_t limit = fallback ? 4 : 32;
+  uint32_t n = ++(fallback ? g_fallbacks_logged : g_fails_logged);
+  if (n > limit) return;
+  const char* base = strrchr(g_exe_path, '/');
+  char fmt[5] = {static_cast<char>(p.pixel_format >> 24), static_cast<char>(p.pixel_format >> 16),
+                 static_cast<char>(p.pixel_format >> 8), static_cast<char>(p.pixel_format), 0};
+  for (char& c : fmt)
+    if (c && (c < 0x20 || c > 0x7e)) c = '?';
+  logf("ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u size %#llx: %#x%s",
+       base ? base + 1 : g_exe_path, why, (unsigned long long)p.width, (unsigned long long)p.height,
+       p.pixel_format, fmt, p.plane_count, (unsigned long long)p.alloc_size, static_cast<uint32_t>(ret),
+       n == limit ? " (no more of these from this process)" : "");
 }
 
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
@@ -424,10 +453,14 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         const char* base = strrchr(g_exe_path, '/');
         ILOG(kMissing, "IOSurface: pid %d (%s) asked for the Apple lossless format %#x: refused",
              proc::self_pid(), base ? base + 1 : g_exe_path, props->pixel_format);
+        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
       }
       Props p = *props;
-      if (!layout(p)) return kIOReturnBadArgument;
+      if (!layout(p)) {
+        create_failed("no layout", p, kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+      }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
@@ -455,9 +488,16 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             break;
           }
       }
-      if (!id) return kIOReturnNoMemory;
+      if (!id) {
+        create_failed("surface table full", p, kIOReturnNoMemory);
+        return kIOReturnNoMemory;
+      }
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) { drop_global(id); return kIOReturnNoMemory; }
+      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+        drop_global(id);
+        create_failed("cannot map its memory", p, kIOReturnNoMemory);
+        return kIOReturnNoMemory;
+      }
       if (in_ram) {
         // One line per 16 MiB bucket the high-water crosses, so a boot that churns
         // surfaces does not spam the log; the value is the live peak, which is what
