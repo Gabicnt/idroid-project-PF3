@@ -42,12 +42,13 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        File home = home(c);
+        RootSwap.recover(new File(home, "root")); // a stopped install's swap, put back
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         if (panelAnswers()) return State.RUNNING;
         if (liveYoungIkernel()) return State.RUNNING;  // a boot this app did not start, still starting up
         killAll();  // what is left of a boot that no longer serves the panel
-        File home = home(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();

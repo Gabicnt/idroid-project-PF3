@@ -22,8 +22,10 @@ import java.io.InputStreamReader;
  * The downloaded firmware made into the root iOS boots: libfwprep.so (tools/fwprep, a
  * program named as a library like ikernel) decrypts the two images as it reads them,
  * unpacks them, prepares the shared cache, writes the IOKit registry and makes the Data
- * volume, in files/root.new; that becomes files/root when it is all there. An install
- * that stops part way starts over. Run by DownloadService after the download.
+ * volume, in files/root.new; that becomes files/root when it is all there. The swap
+ * is two renames (RootSwap), never a delete-then-rename: a stop part way leaves a root
+ * to boot or recover. An install that stops part way starts over. Run by DownloadService
+ * after the download.
  */
 final class FirmwareInstall {
     private static final String TAG = "iDroid";
@@ -93,6 +95,7 @@ final class FirmwareInstall {
         status.rate = 0;
         status.error = null;
         File home = Kernel.home(context), root = new File(home, "root"), staging = staging(context);
+        RootSwap.recover(root); // a stopped install's swap, put back before fwprep runs
         String libs = context.getApplicationInfo().nativeLibraryDir;
         String lastError = null;
         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
@@ -148,8 +151,7 @@ final class FirmwareInstall {
                 return false;
             }
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
-            if (root.exists() && !deleteTree(root)) throw new IOException("cannot remove the old " + root);
-            if (!staging.renameTo(root)) throw new IOException("cannot rename " + staging);
+            RootSwap.swap(root, staging); // two renames, never delete-then-rename
             status.done = total();
             status.phase = Phase.DONE;
             Log.i(TAG, "firmware installed");
@@ -169,7 +171,7 @@ final class FirmwareInstall {
             if (socketPath != null) socketPath.delete();
             if (local != null) {
                 new File(FirmwareDownload.dir(context), "DeviceTree.d27ap.im4p.local").delete();
-                if (status.phase != Phase.DONE) deleteTree(staging);
+                if (status.phase != Phase.DONE) RootSwap.deleteTree(staging);
             }
         }
     }
@@ -201,13 +203,5 @@ final class FirmwareInstall {
     private static int indexOf(String step) {
         for (int i = 0; i < STEPS.length; i++) if (STEPS[i].equals(step)) return i;
         return -1;
-    }
-
-    private static boolean deleteTree(File f) {
-        if (f.isDirectory() && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
-            File[] all = f.listFiles();
-            if (all != null) for (File c : all) deleteTree(c);
-        }
-        return f.delete() || !f.exists();
     }
 }
