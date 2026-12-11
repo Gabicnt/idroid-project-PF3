@@ -65,6 +65,23 @@ public final class GpuTest {
         }
         failures += check("traversal: nothing escapes", new File(tmp, "evil.txt").exists(), false);
 
+        // The restart storm: three restarts with the oldest inside 60 s is a storm;
+        // fewer, or an oldest outside the window, is not. The ring wraps: after five
+        // restarts the oldest of the last three is the third, not the first.
+        long[] none = new long[3];
+        failures += check("storm: no restarts", Gpu.restartStorm(none, 0, 100000), false);
+        failures += check("storm: two restarts", Gpu.restartStorm(new long[]{0, 1000, 0}, 2, 2000), false);
+        failures += check("storm: three in 59 s",
+                Gpu.restartStorm(new long[]{0, 1000, 2000}, 3, 59999), true);
+        failures += check("storm: three in 60 s",
+                Gpu.restartStorm(new long[]{0, 1000, 2000}, 3, 60000), false);
+        failures += check("storm: three in 61 s",
+                Gpu.restartStorm(new long[]{0, 1000, 2000}, 3, 61000), false);
+        failures += check("storm: five, oldest of last three in 59 s",
+                Gpu.restartStorm(new long[]{3000, 4000, 2000}, 5, 61999), true);
+        failures += check("storm: five, oldest of last three in 60 s",
+                Gpu.restartStorm(new long[]{3000, 4000, 2000}, 5, 62000), false);
+
         if (failures > 0) {
             System.out.println("GpuTest: " + failures + " failures");
             System.exit(1);

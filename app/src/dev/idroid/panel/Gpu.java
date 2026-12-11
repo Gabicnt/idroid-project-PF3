@@ -39,15 +39,122 @@ final class Gpu {
 
     private Gpu() { }
 
+    /** The GPU's host this app process started, if it is up; watched while a boot is live. */
+    private static volatile Process host;
+    /** The host's start, for starting it again where it died. */
+    private static volatile Context hostContext;
+    private static volatile File hostHome;
+    /** Whether a host that dies is started again (cleared where the boot ends it on purpose). */
+    private static volatile boolean watching;
+    /** The boot the watcher serves: a new start replaces it, and the old watcher stands down. */
+    private static volatile int generation;
+
+    /** How many restarts in the window mean the host keeps dying and is left stopped. */
+    private static final int MAX_RESTARTS = 3;
+    private static final long RESTART_WINDOW_MS = 60_000;
+    /** The restarts' times, a ring of the last MAX_RESTARTS, and how many there were. */
+    private static final long[] restartTimes = new long[MAX_RESTARTS];
+    private static int restartCount;
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start (a package built without it, a file `no-gpu` beside
-     * the root, a GPU the library does not take): iOS then draws on the CPU.
+     * the root, a GPU the library does not take): iOS then draws on the CPU. The host is
+     * watched from here on: where it dies while a boot is live, it is started again
+     * (below), so a boot does not silently lose its GPU to a host that went away.
      */
     static List<String> start(Context c, File home) {
+        Process p = startHost(c, home);
+        if (p == null) return Collections.emptyList();
+        host = p;
+        hostContext = c;
+        hostHome = home;
+        watching = true;
+        restartCount = 0;  // a new boot's restarts are its own, not the last one's
+        generation++;
+        watchHost(generation);
+        Log.i(TAG, "the GPU's host is up");
+        return options(c);
+    }
+
+    /**
+     * Stops watching the host: a host that ends from here on is ending on purpose (the
+     * boot ends it in Kernel.killAll), not dying. The host itself is ended by killAll's
+     * scan, as before; this only keeps the watcher from starting it again.
+     */
+    static void stop() {
+        watching = false;
+    }
+
+    /**
+     * Watches the host of `gen`: when it dies while a boot is live, starts it again,
+     * unless it keeps dying. One watcher per start; an older one stands down where a
+     * new start replaced the host it watched.
+     */
+    private static void watchHost(int gen) {
+        Thread watcher = new Thread(() -> {
+            for (;;) {
+                Process current = host;
+                if (current == null) return;
+                int exit;
+                try {
+                    exit = current.waitFor();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (gen != generation || !watching) return;
+                long now = System.currentTimeMillis();
+                if (restartStorm(restartTimes, restartCount, now)) {
+                    Log.w(TAG, "the GPU's host keeps dying: leaving it stopped (files/gpu-host.log)");
+                    watching = false;
+                    return;
+                }
+                restartTimes[restartCount % MAX_RESTARTS] = now;
+                restartCount++;
+                Log.w(TAG, "the GPU's host died (exit " + exit + "): starting it again");
+                if (!watching) return;
+                Process again = startHost(hostContext, hostHome);
+                if (again == null) {
+                    watching = false;
+                    return;
+                }
+                // A new start meanwhile replaced this boot: the restarted host is
+                // redundant, and the new boot has its own. (Its bind would have
+                // failed where the new host already held the socket, so this is
+                // the boot that came after the watcher, not a second host.)
+                if (gen != generation || !watching) {
+                    again.destroy();
+                    return;
+                }
+                host = again;
+                Log.i(TAG, "the GPU's host is up again");
+            }
+        }, "gpu-host-watch");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    /**
+     * Whether the host's restarts are a storm: MAX_RESTARTS of them, the oldest inside
+     * the window. `ring` holds the last MAX_RESTARTS restart times, `count` how many
+     * there were. Pure, for the host test: the clock here is the wall clock, which the
+     * JVM test can read (Kernel.waitGone's Android clock is a stub there).
+     */
+    static boolean restartStorm(long[] ring, int count, long now) {
+        if (count < MAX_RESTARTS) return false;
+        return now - ring[(count - MAX_RESTARTS) % MAX_RESTARTS] < RESTART_WINDOW_MS;
+    }
+
+    /**
+     * Starts the host once and waits until it listens, or null where there is no host
+     * to start or it does not listen in time. The last host's log is kept beside it as
+     * gpu-host.log.prev, so a restart does not throw away what the dead host last said.
+     */
+    private static Process startHost(Context c, File home) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
-        File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        File hostFile = new File(libs, HOST);
+        if (!hostFile.exists() || new File(home, "no-gpu").exists()) return null;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -57,16 +164,17 @@ final class Gpu {
                 // restore the Metal compositor, and the window server would
                 // die in a loop for want of a driver. Draw on the CPU.
                 Log.e(TAG, "the package has no Metal bundle (assets/gpu/reims-graphics.bundle/): drawing on the CPU");
-                return Collections.emptyList();
+                return null;
             }
-            log.delete();
+            File prev = new File(home, "gpu-host.log.prev");
+            if (!log.renameTo(prev)) log.delete();
             File icd = turnipIcd(c, home);
             // The frames go to this app's window through the relay the package carries for a
             // host of another user (the development boot's): for this one it only connects.
             // For debugging, a file gpu-host.args beside the root, one argument a line: the
             // host's options in place of -v (--trace: a line for each command buffer).
             List<String> cmd = new ArrayList<>();
-            cmd.add(host.getPath());
+            cmd.add(hostFile.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
@@ -87,10 +195,7 @@ final class Gpu {
             Process p = b.start();
             // It listens once it has its device: a moment where there is one.
             for (int i = 0; i < 150 && p.isAlive(); i++) {
-                if (says(log, "listening on")) {
-                    Log.i(TAG, "the GPU's host is up");
-                    return options(c);
-                }
+                if (says(log, "listening on")) return p;
                 Thread.sleep(100);
             }
             p.destroy();
@@ -98,7 +203,7 @@ final class Gpu {
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
-        return Collections.emptyList();
+        return null;
     }
 
     enum Probe { YES, NO_HOST, REFUSED }
