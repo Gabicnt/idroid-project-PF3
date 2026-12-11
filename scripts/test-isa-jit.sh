@@ -17,6 +17,6 @@ CXX="${AARCH64_CXX:-$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux
 QEMU="${QEMU:-qemu-aarch64-static}"
 mkdir -p build/host
 "$CXX" -std=c++20 -O2 -static -Wall -Wextra -Werror -I kernel \
-  tests/host/isa_jit_test.cpp kernel/isa_emulate.cpp kernel/isa_patch.cpp \
+  tests/host/isa_jit_test.cpp kernel/isa_emulate.cpp kernel/isa_patch.cpp kernel/log.cpp \
   -o build/host/isa_jit_test
 "$QEMU" -cpu cortex-a76 ./build/host/isa_jit_test
