@@ -892,6 +892,30 @@ int main() {
     r = ipc::port_get_attributes(g_reply, 1, bad_addr(), g_cnt);
     CHECK(r == 1, "bad info should be KERN_INVALID_ADDRESS, got %d", r);
   }
+  std::printf("migtest: 18 done\n");
+  // 19. V24 regression (pf3.8.2 boot): a port-only complex reply must be
+  // exactly 40 bytes (header 24 + count 4 + one port descriptor 12), with
+  // NO NDR record. The V24 change emitted an NDR unconditionally, growing
+  // every port-only reply by 8 bytes; the IOKit stub's __MIG_check__Reply
+  // rejects the 48-byte reply with MIG_REPLY_MISMATCH, so
+  // IOServiceGetMatchingService returned 0 and the launchd_cache_loader
+  // aborted with "Unable to find AMFI". io_registry_get_root_entry (2827)
+  // is the smallest port-only reply: the root object port, no payload.
+  {
+    uint32_t master = ipc::kobject_port(mig::Kobj::kIoMain, 0);
+    std::vector<uint8_t> body(kNdr, kNdr + 8);
+    uint64_t g = guest_mig(2827, body, {}, 0, master);
+    uint64_t r = mig_call(g, 24 + static_cast<uint32_t>(body.size()), kBits, 2827, 4096, master);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "io_registry_get_root_entry should send+receive, got %#llx",
+          (unsigned long long)r);
+    uint32_t size = 0;
+    guest_test::get(&size, g + 4, 4);
+    CHECK(size == 40, "port-only reply should be exactly 40 bytes (no NDR), got %u", size);
+    uint32_t count = 0;
+    guest_test::get(&count, g + 24, 4);
+    CHECK(count == 1, "port-only reply should carry one descriptor, got %u", count);
+  }
+  std::printf("migtest: 19 done\n");
 
   std::printf("migtest: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
