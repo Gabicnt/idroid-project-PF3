@@ -339,19 +339,11 @@ ThreadHost* current_thread() {
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
 
-void log_guest_frames(uint64_t fp) {
-  // Frame-pointer walk through guest frames.
-  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
-    if (next <= fp) break;
-    fp = next;
-  }
-}
-
 namespace {
 
 // Reads guest memory that may not be mapped: false where any of it is not.
+// Above log_guest_frames on purpose: the frame walk reads guest frames and
+// must use this, never a bare dereference (see there).
 bool read_guest(uint64_t addr, void* out, size_t n) {
   iovec local = {out, n}, remote = {reinterpret_cast<void*>(addr), n};
   return process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
@@ -377,6 +369,22 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 }
 
 }  // namespace
+
+void log_guest_frames(uint64_t fp) {
+  // Frame-pointer walk through guest frames. The frames are guest memory:
+  // read them with process_vm_readv, never a bare dereference. A corrupt fp
+  // (an unmapped page inside the guest range, e.g. a smashed stack) used to
+  // fault here, inside the signal handler, re-entering it until the altstack
+  // ran out and the process died with no crash lines at all — exactly the
+  // audiomxd symptom (host signal 11, "ended without notice", no report).
+  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t f[2];
+    if (!read_guest(fp, f, sizeof f)) break;
+    logf("  frame %2d %#llx", i, (unsigned long long)(f[1] & 0x0000007FFFFFFFFFull));
+    if (f[0] <= fp) break;
+    fp = f[0];
+  }
+}
 
 // What the process's libraries left for the crash reporter: each image of the shared cache
 // may have a __crash_info section (crashreporter_annotations_t: a version, then pointers to

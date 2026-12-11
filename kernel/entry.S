@@ -183,6 +183,17 @@ idroid_fast_svc_entry:
 // void idroid_signal_entry(int sig, siginfo_t*, void* ucontext)  (SA_SIGINFO|SA_ONSTACK)
 // lr is the kernel's restorer (rt_sigreturn); it runs with whatever TPIDR_EL0 we
 // restore here, which it does not use.
+//
+// The ThreadHost is found from TPIDR_EL0, never from sp: a faulting thread
+// whose stack is exhausted (or whose sp is corrupt) has sp pointing at
+// unmapped memory, and the old code read the magic from sp & ~(256K - 1),
+// faulting inside the handler before dispatch — the process then died with
+// host signal 11 and no crash lines at all (the audiomxd symptom).
+// TPIDR_EL0 is ThreadHost* for a guest thread and bionic TLS for a host
+// thread; both are mapped, and only a ThreadHost is 256 KiB-aligned with
+// the magic, so the load below cannot fault. (The guest cannot put anything
+// else there: its TPIDR_EL0 reads are rewritten to 0 and nothing in it
+// writes the register.)
     .globl idroid_signal_entry
     .type idroid_signal_entry, %function
 idroid_signal_entry:
@@ -190,16 +201,17 @@ idroid_signal_entry:
     stp x29, x30, [sp, #-32]!
     str x10, [sp, #16]
     mov x29, sp
-    mov x9, sp
-    and x9, x9, #~(0x40000 - 1)         // ThreadHost at the 256 KiB-aligned stack base
-    ldr x10, [x9, #TH_MAGIC]
-    movz x11, #0x4944
-    movk x11, #0x524f, lsl #16
-    cmp x10, x11
+    and x9, x10, #~(0x40000 - 1)        // ThreadHost is 256 KiB-aligned
+    cmp x9, x10
+    b.ne 1f                             // TPIDR is not one: a host thread
+    ldr x11, [x9, #TH_MAGIC]
+    movz x12, #0x4944
+    movk x12, #0x524f, lsl #16
+    cmp x11, x12
     b.ne 1f
     ldr x18, [x9, #TH_X18]
-    ldr x10, [x9, #TH_TPIDR]
-    msr tpidr_el0, x10
+    ldr x11, [x9, #TH_TPIDR]
+    msr tpidr_el0, x11
 1:  bl idroid_signal_dispatch
     ldr x10, [sp, #16]
     msr tpidr_el0, x10                  // back to the interrupted world's value
