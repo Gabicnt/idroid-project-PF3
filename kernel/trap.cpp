@@ -5,6 +5,8 @@
 #include <atomic>
 #include <ctime>
 #include <signal.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -20,7 +22,11 @@ namespace idroid::trap {
 namespace {
 
 // The guest's return addresses: lr, then the frame-pointer chain (frames are in guest
-// memory, which is this process's memory).
+// memory, which is this process's memory). The frames are read with
+// process_vm_readv, never a bare dereference: a corrupt fp (an unmapped page
+// inside the guest range) used to fault here, inside trap dispatch — and,
+// when dispatch runs in the signal handler, inside the handler itself,
+// killing the process with no crash lines (the audiomxd symptom).
 void log_frames(int tid, const ucontext_t* uc) {
   char buf[1024];
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
@@ -28,7 +34,10 @@ void log_frames(int tid, const ucontext_t* uc) {
   uint64_t fp = uc->uc_mcontext.regs[29];
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
-    memcpy(f, reinterpret_cast<void*>(fp), 16);
+    iovec local{&f, sizeof f}, remote{reinterpret_cast<void*>(fp), sizeof f};
+    if (process_vm_readv(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) !=
+        static_cast<ssize_t>(sizeof f))
+      break;
     if (f[1] == 0) break;
     n += snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
     if (n >= static_cast<int>(sizeof buf) - 24 || f[0] <= fp) break;

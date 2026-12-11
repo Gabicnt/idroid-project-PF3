@@ -11,9 +11,11 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <csetjmp>
 #include <cstdint>
 #include <cstring>
 
+#include "guestmem.h"
 #include "log.h"
 #include "vm.h"
 
@@ -178,20 +180,38 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
   // What the hardware would fault on faults here too: unaligned, or not readable (looked at
   // without touching it, so as not to fault in the signal handler).
   if ((addr & (size - 1)) || !vm::range_in_guest(addr, size)) return false;
-  uint64_t probe;
+  uint64_t probe = 0;  // zeroed: the probe below writes only `size` bytes
   iovec local{&probe, size};
   iovec remote{reinterpret_cast<void*>(addr), size};
   const int saved_errno = errno;
   const auto bytes = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
   errno = saved_errno;
   if (bytes != static_cast<ssize_t>(size)) return false;
-  uint64_t value;
-  switch (size) {
-    case 1: value = __atomic_load_n(reinterpret_cast<uint8_t*>(addr), __ATOMIC_ACQUIRE); break;
-    case 2: value = __atomic_load_n(reinterpret_cast<uint16_t*>(addr), __ATOMIC_ACQUIRE); break;
-    case 4: value = __atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_ACQUIRE); break;
-    default: value = __atomic_load_n(reinterpret_cast<uint64_t*>(addr), __ATOMIC_ACQUIRE); break;
+  // The acquire load itself, under the guarded-copy net: a page unmapped
+  // between the probe and the load (a racing munmap) used to fault here,
+  // inside the SIGILL handler, and the process died with no crash lines
+  // (the audiomxd symptom). A fault on the guest address now longjmps
+  // back here and the emulation declines, so the guest gets a reported
+  // illegal instruction instead of a silent death; a fault on a host
+  // address still falls through to the host-fault report, as before.
+  // (The probe above is only the fast reject for an unmapped operand.)
+  guestmem::detail::Guard& g = guestmem::detail::g_guard;
+  if (g.armed) return false;  // nested: never clobber the outer jump buffer
+  g.armed = true;
+  uint64_t value = 0;
+  bool ok = true;
+  if (sigsetjmp(g.jb, 1) == 0) {
+    switch (size) {
+      case 1: value = __atomic_load_n(reinterpret_cast<uint8_t*>(addr), __ATOMIC_ACQUIRE); break;
+      case 2: value = __atomic_load_n(reinterpret_cast<uint16_t*>(addr), __ATOMIC_ACQUIRE); break;
+      case 4: value = __atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_ACQUIRE); break;
+      default: value = __atomic_load_n(reinterpret_cast<uint64_t*>(addr), __ATOMIC_ACQUIRE); break;
+    }
+  } else {
+    ok = false;
   }
+  g.armed = false;
+  if (!ok) return false;
   if (rt != 31) m.regs[rt] = value;
   m.pc += 4;
   return true;
