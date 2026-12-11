@@ -2295,7 +2295,10 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
   Entry* e = entry(name);
   if (!e) return 15;
   uint32_t cnt;
-  memcpy(&cnt, reinterpret_cast<void*>(count_ptr), 4);
+  // count_ptr and info are guest addresses: a bad one used to be memcpy'd
+  // straight, killing the ikernel with a host fault instead of answering
+  // KERN_INVALID_ADDRESS (V10). copyin/copyout range-check and fault safe.
+  if (!guestmem::copyin(&cnt, count_ptr, 4)) return 1;  // KERN_INVALID_ADDRESS
   int32_t out[10] = {};
   uint32_t n = 1;
   Port& p = g->ports[e->port == kDead ? 0 : e->port];
@@ -2309,8 +2312,8 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
     default: break;
   }
   if (n > cnt) n = cnt;
-  memcpy(reinterpret_cast<void*>(info), out, n * 4);
-  memcpy(reinterpret_cast<void*>(count_ptr), &n, 4);
+  if (!guestmem::copyout(info, out, n * 4)) return 1;  // KERN_INVALID_ADDRESS
+  if (!guestmem::copyout(count_ptr, &n, 4)) return 1;  // KERN_INVALID_ADDRESS
   return 0;
 }
 
