@@ -25,8 +25,10 @@ javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" \
   app/src/dev/idroid/panel/HomeReady.java \
   app/src/dev/idroid/panel/GuestFiles.java \
   app/src/dev/idroid/panel/CacheFormat.java \
+  app/src/dev/idroid/panel/LogTail.java \
   tests/host/PanelLinkTest.java tests/host/PanelShmTest.java tests/host/KernelTest.java \
-  tests/host/PanelViewTest.java tests/host/RootSwapTest.java tests/host/GpuTest.java
+  tests/host/PanelViewTest.java tests/host/RootSwapTest.java tests/host/GpuTest.java \
+  tests/host/LogTailTest.java
 # The JVM's IPv6 dual-stack loopback is broken in this sandbox (a client
 # "connects" over IPv4-mapped IPv6 and the server never accepts); force IPv4,
 # the same family the panel link uses on the device (127.0.0.1). android.jar is
@@ -38,3 +40,4 @@ java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.Kern
 java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.PanelViewTest
 java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.RootSwapTest
 java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.GpuTest
+java -Djava.net.preferIPv4Stack=true -cp "$O/classes:$JAR" dev.idroid.panel.LogTailTest
