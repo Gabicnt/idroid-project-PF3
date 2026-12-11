@@ -22,6 +22,7 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+    private final java.util.concurrent.atomic.AtomicBoolean booting = new java.util.concurrent.atomic.AtomicBoolean();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -141,31 +142,65 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        final android.content.Context app = getApplicationContext();
-        new Thread(() -> {  // (it looks for a running system over the network first)
-            boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
-            if (CacheFormat.needsRecache(app) && !Kernel.running()) {
-                // The installed cache is an older fwprep's: prepare it again before
-                // booting, or the boot loops on the FIPS self-test (FirmwareRecache).
-                panel.setStatus(app.getString(R.string.status_reprepare),
-                        app.getString(R.string.status_reprepare_detail));
-                if (!recache(app)) {
-                    panel.setStatus(app.getString(R.string.status_reprepare_failed),
-                            FirmwareRecache.status.error != null ? FirmwareRecache.status.error
-                                    : app.getString(R.string.status_reprepare_failed_detail));
-                    return;
-                }
-            }
-            Kernel.State state = Kernel.boot(app);
-            homeReady.start();  // after the boot: a new one has removed what the last said
-            if (state == Kernel.State.FAILED)
-                panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
-            else if (first)
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
-        }, "boot").start();
+        boot();
         link.start();
         sound = new AudioLink();
         sound.start();
+    }
+
+    /**
+     * The boot: the installed cache prepared again where its format is stale, then
+     * iOS. One at a time. A failed re-prepare leaves the panel on the failure with
+     * a retry (the panel runs this again on a tap) and never boots on the stale
+     * cache; a re-prepare that is not needed boots straight through.
+     */
+    private void boot() {
+        if (!booting.compareAndSet(false, true)) return;
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {  // (it looks for a running system over the network first)
+            try {
+                panel.clearRetry();
+                boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
+                if (CacheFormat.needsRecache(app) && !Kernel.running()) {
+                    // The installed cache is an older fwprep's: prepare it again before
+                    // booting, or the boot loops on the FIPS self-test (FirmwareRecache).
+                    panel.setStatus(app.getString(R.string.status_reprepare),
+                            app.getString(R.string.status_reprepare_detail));
+                    if (!recache(app)) {
+                        // The boot is off until the retry: the flag is cleared before
+                        // the button is offered, so a tap starts a new boot at once.
+                        booting.set(false);
+                        panel.setStatus(app.getString(R.string.status_reprepare_failed),
+                                recacheErrorDetail(app));
+                        panel.setRetry(app.getString(R.string.reprepare_retry), this::boot);
+                        return;
+                    }
+                }
+                panel.clearRetry();
+                Kernel.State state = Kernel.boot(app);
+                homeReady.start();  // after the boot: a new one has removed what the last said
+                if (state == Kernel.State.FAILED)
+                    panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
+                else if (first)
+                    panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            } finally {
+                booting.set(false);
+            }
+        }, "boot").start();
+    }
+
+    /**
+     * Why the re-prepare failed, in plain words: the re-prepare's own error where it
+     * has one (its download's, where the download is what failed), else a nudge to
+     * try again. A bare "fwprep exited with N" says nothing on its own, so it falls
+     * through to the nudge.
+     */
+    private String recacheErrorDetail(android.content.Context app) {
+        String error = FirmwareRecache.status.error;
+        if (error != null && !error.startsWith("fwprep exited with")) return error;
+        if (FirmwareDownload.status.phase == FirmwareDownload.Phase.FAILED && FirmwareDownload.status.error != null)
+            return app.getString(R.string.reprepare_download_failed, FirmwareDownload.status.error);
+        return app.getString(R.string.status_reprepare_failed_detail);
     }
 
     /**
