@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
+#include <thread>
 #include <sys/mman.h>
 
 #include "isa_patch.h"
@@ -403,6 +404,13 @@ void check_patch_site() {
   uint32_t live = 0;
   memcpy(&live, reinterpret_cast<void*>(site), 4);
   ok(live == 0xD503201F, "patch_site pacia: site is now nop");
+  // V1: the patch restores the page's original protection. The test pages
+  // are RWX, so a direct write to the site right after patching must
+  // still land — the old code restored RX and this write faulted.
+  uint32_t nopw = 0xD503201F;
+  memcpy(reinterpret_cast<void*>(site), &nopw, 4);
+  memcpy(&live, reinterpret_cast<void*>(site), 4);
+  ok(live == nopw, "patch_site pacia: page still writable after patch (V1)");
   ok(idroid::isa_patch_site(site, pacia), "patch_site pacia again: already patched");
   memcpy(&live, reinterpret_cast<void*>(site), 4);
   ok(live == 0xD503201F, "patch_site pacia again: word unchanged");
@@ -498,6 +506,46 @@ void check_patch_site() {
   munmap(code, 32768);
 }
 
+void check_patch_site_race() {
+  // V1: two threads patching different sites on the same page, over and
+  // over. The old code interleaved mprotect(RWX) -> memcpy -> mprotect(RX)
+  // and the loser's memcpy faulted on the page the winner already restored
+  // to RX — the host SIGSEGV that killed the boot twice. The per-page
+  // try-lock serializes the patches and the guarded copy is the net: the
+  // process must survive, and both sites end up patched. The rewrite in
+  // the loop also leans on the V1 protection restore: the page is RWX
+  // (its original protection), so a direct write to it never faults.
+  uint8_t* code = static_cast<uint8_t*>(
+      mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED) {
+    ok(false, "patch_race: mmap code");
+    return;
+  }
+  uint64_t base = reinterpret_cast<uint64_t>(code);
+  uint32_t pacia = 0xDAC10020;
+  auto worker = [&](uint64_t site) {
+    for (int i = 0; i < 200; ++i) {
+      memcpy(reinterpret_cast<void*>(site), &pacia, 4);
+      idroid::isa_patch_site(site, pacia);
+    }
+  };
+  std::thread t1(worker, base + 0x100);
+  std::thread t2(worker, base + 0x200);
+  t1.join();
+  t2.join();
+  // A final single-threaded pass settles any iteration a try-lock skip
+  // left open; both sites must hold the patched word.
+  ok(idroid::isa_patch_site(base + 0x100, pacia), "patch_race: site A patched");
+  ok(idroid::isa_patch_site(base + 0x200, pacia), "patch_race: site B patched");
+  uint32_t live = 0;
+  memcpy(&live, reinterpret_cast<void*>(base + 0x100), 4);
+  ok(live == 0xD503201F, "patch_race: site A is nop");
+  memcpy(&live, reinterpret_cast<void*>(base + 0x200), 4);
+  ok(live == 0xD503201F, "patch_race: site B is nop");
+  munmap(code, 4096);
+}
+
 void check_counters() {
   uint64_t before = idroid::isa_patch_total();
   idroid::isa_patch_count(0x1000, 0x9AC23020, true);   // pacga
@@ -517,6 +565,7 @@ int main() {
   check_emit_stubs();
   check_fjcv_stubs();
   check_patch_site();
+  check_patch_site_race();
   check_counters();
   printf("isa_patch_test: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
