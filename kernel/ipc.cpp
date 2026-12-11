@@ -1369,6 +1369,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  // Whether this thread has slept in the queue below. A port (or port set)
+  // that dies while a thread waits in it is MACH_RCV_PORT_DIED in XNU, and
+  // CFRunLoop/libdispatch treat that as normal (they re-loop); a name that
+  // was already invalid on entry is MACH_RCV_INVALID_NAME, which they treat
+  // as fatal and brk on. The old code answered INVALID_NAME for both, which
+  // is what killed bluetoothd's run loop (V6).
+  bool waited = false;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
@@ -1378,7 +1385,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       IpcHold h;
       bool bad;
       uint32_t id = ready_port(name, &bad);
-      if (bad) return MACH_RCV_INVALID_NAME;
+      if (bad) return waited ? MACH_RCV_PORT_DIED : MACH_RCV_INVALID_NAME;
       Entry* e = entry(name);
       Port& waitp = g->ports[e->port];
       if (id) {
@@ -1434,6 +1441,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       }
     }
     shm::wait(&waitp_ptr->seq, seq, left);
+    waited = true;
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
