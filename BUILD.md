@@ -255,8 +255,12 @@ Falta, com o motivo (aviso do próprio `build-apk.sh`):
 
 - `no build/gpu/bundle: the Metal bundle needs the iOS SDK (macOS)` —
   `reims-graphics.bundle` (lado iOS do Metal) só compila com `xcrun` no
-  Mac; sem ele o app não tem o lado guest da GPU. O PF3 não precisa dele
-  (o caminho de GPU é o Turnip embutido), mas o aviso continua.
+  Mac; sem ele o app não tem o lado guest da GPU. **O PF3 precisa dele
+  sim** (corrigido 2026-12-11): sem o bundle o guest só tem o renderer de
+  software e o `SBRendererService` aborta — `NeutrinoCore: Software
+  renderer is unsupported` — e a tela fica preta. O bundle veio do APK
+  oficial v0.3 (ver "Binários guest extraídos" abaixo); a CI do fork fica
+  para depois, para o binário canônico.
 
 ### Binários guest extraídos da release v0.3 do upstream (sem Mac)
 
@@ -288,6 +292,15 @@ Origem (para não virar caixa-preta):
   - `build/guest-dns/idroid-dns` — 52.576 bytes, SHA256
     `176455b3b2f3f80bade6f4853a65769f9136ad7c4a6ce85d354bd978f5f60f1d`
     (extraído no rebase para a v0.3, 2026-12-10; ver abaixo).
+  - `build/gpu/bundle/reims-graphics.bundle/` — o driver Metal guest
+    (reims-vgpu, `RgfxMetalDevice`), 2.470.156 bytes no total, do mesmo APK
+    oficial v0.3 (extraído 2026-12-11, depois do abort do
+    `SBRendererService` sem ele): `reims-graphics` (Mach-O 64-bit arm64e,
+    2.467.248 bytes, SHA256
+    `d5e2113e3d1a1b47d408c1ee769d2ddb88b6469e9a925eed207b08eb79e29aa9`),
+    `Info.plist` (888 bytes) e `wire-version-3` (o host fala wire 3).
+    O `build-apk.sh` o empacota em `assets/gpu/` e o `Gpu.java` o instala
+    em `/System/Library/Extensions/reims-graphics.bundle` a cada boot.
 
 Verificação do que foi extraído (`file` + `llvm-objdump --macho` do NDK):
 
