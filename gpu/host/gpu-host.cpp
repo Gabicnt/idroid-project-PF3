@@ -2697,7 +2697,7 @@ class Host {
   // A swap's surface to the screen: the device draws its own picture of the IOSurface into
   // the window (the image reader's), whose images go to the app. The device answers once it
   // shows it, which nothing here waits for; a surface it refused (it holds no texture of it:
-  // one the CPU drew) is not asked for again until another was shown, and goes the caller's way.
+  // one the CPU drew) is not asked for again for 5 s (V33), and goes the caller's way.
   // Surface 0 is none: the display lets go of the one it showed.
   //
   // `*copied` is 1 where the window's picture of the surface is in one of its images as this
@@ -2715,16 +2715,30 @@ class Host {
     uint64_t before;
     {
       std::lock_guard<std::mutex> hold(present_lock_);
-      if (surface == refused_surface_) return kIOReturnUnsupported;
+      if (surface == refused_surface_) {
+        // (V33): a refusal used to stick forever — one bad surface kept
+        // the compositor from ever asking for it again, even after the
+        // device recovered. Give it 5 s, then ask again.
+        if (std::chrono::steady_clock::now() - refused_since_ < std::chrono::seconds(5))
+          return kIOReturnUnsupported;
+        refused_surface_ = 0;
+      }
       before = display_out_->drawn();
       post_present(surface);
       display_out_->note_presented();
     }
-    if (display_out_->wait_drawn(before, kPresentDrawnMs)) *copied = 1;
-    else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
+    if (display_out_->wait_drawn(before, kPresentDrawnMs)) {
+      *copied = 1;
+      return kIOReturnSuccess;
+    }
+    if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
       say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
-    return kIOReturnSuccess;
+    // (V32): the picture never arrived — say so, instead of success with
+    // *copied=0. The caller falls back to the CPU scan (hostlink::changed)
+    // when the present did not go through, rather than believing the GPU
+    // showed it.
+    return kIOReturnTimeout;
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
@@ -2774,8 +2788,10 @@ class Host {
     if (it == presents_.end()) return false;
     if (status == RGFX_STATUS_OK) {
       refused_surface_ = 0;
+      refused_since_ = {};
     } else {
       refused_surface_ = it->second;
+      refused_since_ = std::chrono::steady_clock::now();
       if (++presents_refused_ <= 10 || presents_refused_ % 256 == 0)
         say("the display: the present of surface %u was answered %u (%u so far)", it->second, status,
             presents_refused_);
@@ -2897,6 +2913,7 @@ class Host {
   uint32_t present_ids_ = 0;
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
+  std::chrono::steady_clock::time_point refused_since_{};  // when it was refused (V33)
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
   uint32_t presents_refused_ = 0;
 
