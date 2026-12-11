@@ -2973,12 +2973,25 @@ static void exit_on_sigterm() {
   }).detach();
 }
 
+// The surfaces' memory, in MiB (the app passes the same value: Gpu.SURFACE_RAM_MIB).
+// A full-screen 1170x2532 BGRA surface is 11993088 bytes (~11.4 MiB, pinned by
+// tests/host/surfacetest.cpp), so 256 MiB holds 22 of them: the Home screen and one
+// app's layers, tiles and front/back buffers at a heavy peak (~150-200 MiB), with
+// room for the surfaces a burst leaves dying — a dead in-RAM surface keeps its part
+// until the GPU is done with it (kernel/iosurface.cpp's reaper only runs when a
+// create finds no room, and surface_gone waits up to 3 s), so during a fast burst
+// the taken set is the live surfaces plus the recent dead. Past the budget a
+// surface takes a file of its own and the GPU copies it, so the boot and the Home
+// keep working, only slower. 1024 MiB let a burst pin a gigabyte of the phone's
+// ~7.5 GiB before anything fell back, and the LMK killed the app instead (pf3.8.8).
+constexpr uint64_t kDefaultSurfaceRamMiB = 256;
+
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
-  uint64_t surface_ram_mib = 1024;
+  uint64_t surface_ram_mib = kDefaultSurfaceRamMiB;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -3014,7 +3027,7 @@ int main(int argc, char** argv) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
-            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
+            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (256; 0: none,\n"
             "                   every surface is copied)\n"
             "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
             "                   long, its encoders, each render pass's first colour, load, store and draws\n"
