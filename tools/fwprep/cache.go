@@ -946,6 +946,12 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 		return failure
 	}
 	if len(open) == 0 {
+		if len(files) > 0 {
+			// Files were there but none opened as a cache (every one failed
+			// to map as one): claiming success would leave the boot on an
+			// unprepared cache while the recache prints done.
+			return fmt.Errorf("no valid shared cache in %s", dir)
+		}
 		// No cache file in the dir: nothing to mark (and nothing to claim).
 		return nil
 	}
@@ -990,10 +996,12 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 		return err
 	}
 	patched := 0
+	seen := 0
 	for _, p := range all {
 		if !cacheFileName.MatchString(filepath.Base(p)) {
 			continue
 		}
+		seen++
 		if err := mapFile(p, func(b []byte) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
@@ -1009,6 +1017,12 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 		}
 	}
 	if patched == 0 {
+		if seen > 0 {
+			// Cache-named files were there but none was a valid cache:
+			// claiming success would mark an unpatched cache as this
+			// fwprep's.
+			return fmt.Errorf("no valid shared cache in %s", dir)
+		}
 		return nil // no cache file in the dir: nothing to mark
 	}
 	return writeCacheFormatMarker(dir, fmt.Sprintf("patch-only lrcpc=%t", opts.hostLRCPC))

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -139,14 +140,16 @@ func TestCorruptHeaderReturnsError(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e.27"), orig, 0o644); err != nil {
 				t.Fatalf("write corrupt copy: %v", err)
 			}
-			// A bad magic is skipped silently (like the loader does),
-			// everything else must be an error.
+			// A bad magic is skipped like the loader does — but where it
+			// is the only file, the prepare must fail: a cache directory
+			// with no valid cache in it is not a prepared cache (V13).
+			// Everything else must be an error too.
 			err = mustNotPanic(t, "prepareCache", func() error {
 				return prepareCache(dir, Options{}, isaRewriteOptions{}, nil)
 			})
 			if c.name == "bad-magic" {
-				if err != nil {
-					t.Errorf("prepareCache on bad-magic file: got error %v; want nil (skip)", err)
+				if err == nil || !strings.Contains(err.Error(), "no valid shared cache") {
+					t.Errorf("prepareCache on bad-magic file: got error %v; want \"no valid shared cache\"", err)
 				}
 				return
 			}

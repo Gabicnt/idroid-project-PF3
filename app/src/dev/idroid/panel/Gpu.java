@@ -51,7 +51,14 @@ final class Gpu {
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
-            installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
+            int installed = installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
+            if (installed == 0) {
+                // The package carries no Metal bundle: the loader would still
+                // restore the Metal compositor, and the window server would
+                // die in a loop for want of a driver. Draw on the CPU.
+                Log.e(TAG, "the package has no Metal bundle (assets/gpu/reims-graphics.bundle/): drawing on the CPU");
+                return Collections.emptyList();
+            }
             log.delete();
             File icd = turnipIcd(c, home);
             // The frames go to this app's window through the relay the package carries for a
@@ -200,26 +207,41 @@ final class Gpu {
     }
 
     /** The bundle's files out of the package into `to`, where they differ. */
-    private static void installBundle(Context c, File to) throws IOException {
+    private static int installBundle(Context c, File to) throws IOException {
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
-                ZipEntry e = all.nextElement();
-                if (e.isDirectory() || !e.getName().startsWith(BUNDLE)) continue;
-                File f = new File(to, e.getName().substring(BUNDLE.length()));
-                if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
-                f.getParentFile().mkdirs();
-                try (InputStream in = apk.getInputStream(e)) {
-                    byte[] bytes = readAll(in);
-                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) continue;
-                    // A new file, not the old one written over: a process that has it mapped keeps its own.
-                    File fresh = new File(f.getPath() + ".new");
-                    try (OutputStream out = new FileOutputStream(fresh)) {
-                        out.write(bytes);
-                    }
-                    if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
+            return installBundle(apk, to);
+        }
+    }
+
+    /**
+     * The bundle's files out of an opened package into `to`, where they differ;
+     * returns how many are in place. Zero means the package carries no bundle
+     * at all — the caller must not start the GPU's host on that.
+     */
+    static int installBundle(ZipFile apk, File to) throws IOException {
+        int installed = 0;
+        for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
+            ZipEntry e = all.nextElement();
+            if (e.isDirectory() || !e.getName().startsWith(BUNDLE)) continue;
+            File f = new File(to, e.getName().substring(BUNDLE.length()));
+            if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
+            f.getParentFile().mkdirs();
+            try (InputStream in = apk.getInputStream(e)) {
+                byte[] bytes = readAll(in);
+                if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) {
+                    installed++;
+                    continue;
                 }
+                // A new file, not the old one written over: a process that has it mapped keeps its own.
+                File fresh = new File(f.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(fresh)) {
+                    out.write(bytes);
+                }
+                if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
+                installed++;
             }
         }
+        return installed;
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

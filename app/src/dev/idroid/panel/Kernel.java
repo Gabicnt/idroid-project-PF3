@@ -11,6 +11,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.file.Files;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -42,12 +43,13 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        File home = home(c);
+        RootSwap.recover(new File(home, "root")); // a stopped install's swap, put back
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) return State.RUNNING;
         if (panelAnswers()) return State.RUNNING;
         if (liveYoungIkernel()) return State.RUNNING;  // a boot this app did not start, still starting up
         killAll();  // what is left of a boot that no longer serves the panel
-        File home = home(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -125,9 +127,26 @@ final class Kernel {
     private static boolean liveYoungIkernel() {
         double uptime = uptime();
         if (uptime < 0) return false;
-        File[] entries = new File("/proc").listFiles();
-        if (entries == null) return false;
-        int self = android.os.Process.myPid();
+        for (int pid : ikernelPids(new File("/proc"), android.os.Process.myPid()))
+            if (isYoung(pid, uptime)) return true;
+        return false;
+    }
+
+    /**
+     * Any ikernel process at all, of any age: liveYoungIkernel only sees a boot
+     * still starting up, but a wedged boot whose panel stopped answering is
+     * still a live iOS, and the recache must not swap the cache directory
+     * under it (DownloadService).
+     */
+    static boolean liveIkernel() {
+        return !ikernelPids(new File("/proc"), android.os.Process.myPid()).isEmpty();
+    }
+
+    /** The ikernel processes under `proc`, whatever their age (not this process). */
+    static java.util.List<Integer> ikernelPids(File proc, int self) {
+        java.util.List<Integer> pids = new java.util.ArrayList<>();
+        File[] entries = proc.listFiles();
+        if (entries == null) return pids;
         for (File e : entries) {
             int pid;
             try {
@@ -137,13 +156,13 @@ final class Kernel {
             }
             if (pid == self) continue;
             try {
-                String exe = Os.readlink("/proc/" + pid + "/exe");
-                if (exe.endsWith("/libikernel.so") && isYoung(pid, uptime)) return true;
-            } catch (ErrnoException | RuntimeException x) {
+                String exe = Files.readSymbolicLink(new File(e, "exe").toPath()).toString();
+                if (exe.endsWith("/libikernel.so")) pids.add(pid);
+            } catch (IOException | RuntimeException x) {
                 // not ours, or gone
             }
         }
-        return false;
+        return pids;
     }
 
     /** The seconds since the device booted, or -1 where /proc/uptime cannot be read. */
@@ -202,6 +221,7 @@ final class Kernel {
         if (entries == null) return;
         int self = android.os.Process.myPid();
         java.util.List<Integer> hosts = new java.util.ArrayList<>();
+        java.util.List<Integer> killed = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -214,6 +234,7 @@ final class Kernel {
                 String exe = Os.readlink("/proc/" + pid + "/exe");
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
+                    killed.add(pid);
                 } else if (exe.endsWith("/" + Gpu.HOST)) {
                     hosts.add(pid);
                 } else {
@@ -243,6 +264,38 @@ final class Kernel {
             }
             if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
         }
+        // The killed ikernels must be gone before the next boot starts, or
+        // the new one binds the panel port while the old one still holds it
+        // and comes up with no panel at all.
+        waitGone(killed, IKERNEL_EXIT_MS);
+    }
+
+    /**
+     * How long a killed ikernel may take to leave /proc (killAll): SIGKILL
+     * ends it at once, so this is only the time the kernel needs to reap
+     * it. Best effort: a stuck pid only costs the wait, the boot goes on.
+     */
+    private static final long IKERNEL_EXIT_MS = 3000;
+
+    /**
+     * Waits (to deadlineMs) for every pid to leave /proc; true when all are
+     * gone. Current time, not uptime: the host test runs this on the JVM,
+     * where the Android clock is a stub that throws.
+     */
+    static boolean waitGone(java.util.List<Integer> pids, long deadlineMs) {
+        long deadline = System.currentTimeMillis() + deadlineMs;
+        for (int pid : pids) {
+            while (new File("/proc/" + pid).exists() && System.currentTimeMillis() < deadline) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException x) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            if (new File("/proc/" + pid).exists()) return false;
+        }
+        return true;
     }
 
     /**

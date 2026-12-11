@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -262,5 +263,46 @@ func TestPrepareCacheTargetLRCPCKeepsLDAPR(t *testing.T) {
 		if w := binary.LittleEndian.Uint32(got[m.foff+0x1004:]); w != want {
 			t.Errorf("hostLRCPC %v: LDAPR word = %#08x, want %#08x", lrcpc, w, want)
 		}
+	}
+}
+
+func TestPrepareCacheNoValidCache(t *testing.T) {
+	// A directory with cache-named files that are not caches at all used to
+	// return success and leave the boot on an unprepared cache, with the
+	// recache printing done. It must fail loudly instead.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(p, make([]byte, 0x400), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := prepareCache(dir, Options{}, isaRewriteOptions{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "no valid shared cache") {
+		t.Errorf("prepareCache (garbage cache file): err %v, want \"no valid shared cache\"", err)
+	}
+	if got := readCacheFormatVersion(dir); got != 0 {
+		t.Errorf("marker written despite the failure: version %d", got)
+	}
+
+	// An empty directory is still a clean no-op: nothing to mark.
+	if err := prepareCache(t.TempDir(), Options{}, isaRewriteOptions{}, nil); err != nil {
+		t.Errorf("prepareCache (empty dir): %v, want nil", err)
+	}
+}
+
+func TestPatchCacheNoValidCache(t *testing.T) {
+	// Same shape as prepareCache: cache-named files, none a valid cache.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(p, make([]byte, 0x400), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := patchCache(dir, isaRewriteOptions{})
+	if err == nil || !strings.Contains(err.Error(), "no valid shared cache") {
+		t.Errorf("patchCache (garbage cache file): err %v, want \"no valid shared cache\"", err)
+	}
+
+	// An empty directory is still a clean no-op.
+	if err := patchCache(t.TempDir(), isaRewriteOptions{}); err != nil {
+		t.Errorf("patchCache (empty dir): %v, want nil", err)
 	}
 }

@@ -140,6 +140,12 @@ public final class DownloadService extends Service {
             failRecache(getString(R.string.reprepare_running));
             return;
         }
+        if (Kernel.liveIkernel()) {
+            // A boot whose panel stopped answering is still a live iOS:
+            // swapping the cache under it would skew dyld between processes.
+            failRecache(getString(R.string.reprepare_running));
+            return;
+        }
         if (!CacheFormat.needsRecache(this)) {
             FirmwareRecache.status.phase = FirmwareRecache.Phase.DONE;
             return;

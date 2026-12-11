@@ -219,10 +219,34 @@ func markMigrated(root, v string) error {
 // newfs_apfs does, once (an image that is there is kept). The files live in the host
 // directory, not in the image: the image is what a raw read of the disk sees, which is what
 // the boot-time fsck checks.
+// diskImageSize is the APFS container's size: what newfs_apfs formats (128 GiB).
+const diskImageSize = 128 << 30
+
+// validDiskImage says whether an existing disk image is one a boot can use:
+// the expected size, with the APFS container magic (NXSB) at offset 32. A
+// format cut short leaves an image that is not one, and keeping it would fail
+// the boot-time fsck forever, surviving reinstalls.
+func validDiskImage(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < diskImageSize {
+		return false
+	}
+	magic := make([]byte, 4)
+	if _, err := f.ReadAt(magic, 32); err != nil {
+		return false
+	}
+	return string(magic) == "NXSB"
+}
+
 func makeDisk(root, ikernel string) error {
 	disks := filepath.Join(filepath.Dir(root), "disks")
 	image := filepath.Join(disks, "disk0s1")
-	if info, err := os.Stat(image); err == nil && info.Size() > 0 {
+	if info, err := os.Stat(image); err == nil && info.Size() > 0 && validDiskImage(image) {
 		return nil
 	}
 	if err := os.MkdirAll(disks, 0o755); err != nil {
@@ -232,7 +256,7 @@ func makeDisk(root, ikernel string) error {
 	if err != nil {
 		return err
 	}
-	err = f.Truncate(128 << 30) // sparse
+	err = f.Truncate(diskImageSize) // sparse
 	f.Close()
 	if err != nil {
 		return err
@@ -249,12 +273,7 @@ func makeDisk(root, ikernel string) error {
 	cmd.Dir = filepath.Dir(root)
 	out, err := cmd.CombinedOutput()
 	os.RemoveAll(scratch)
-	magic := make([]byte, 4)
-	if g, e := os.Open(image); e == nil {
-		g.ReadAt(magic, 32)
-		g.Close()
-	}
-	if string(magic) != "NXSB" {
+	if !validDiskImage(image) {
 		os.Remove(image)
 		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 10))
 	}
