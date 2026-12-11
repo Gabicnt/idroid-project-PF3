@@ -27,6 +27,7 @@
 #include <arm_neon.h>
 #endif
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -639,27 +640,33 @@ void* audio_main(void* arg) {
   // 1 MiB holds may_lag (200 ms, ~35 KB at 44.1 kHz/16-bit/stereo) plus a
   // 64 KiB record with room to spare; a failed append drops the record,
   // the may_lag semantics (a client too far behind loses cycles).
-  audio_ring::Ring<1 << 20> out;
+  // On the heap, not the stack: this thread runs on a default pthread stack
+  // (bionic: 1 MiB minus the signal stack, ~992 KiB), and a 1 MiB stack
+  // object overflows it at the first touch of the frame's low end — which
+  // killed audiomxd with a silent host SIGSEGV on every boot (the faulting
+  // host thread has no ikernel altstack, so the handler never got to log).
+  std::unique_ptr<audio_ring::Ring<1 << 20>> out =
+      std::make_unique<audio_ring::Ring<1 << 20>>();
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
     if (client >= 0) close(client);
     client = -1;
-    out.clear();
+    out->clear();
   };
   while (true) {
     if (client >= 0 && !client_has_format && format[0]) {
       const uint8_t* f = reinterpret_cast<const uint8_t*>(format);
-      out.append(f, sizeof format);  // 16 bytes into an empty 1 MiB ring: always fits
+      out->append(f, sizeof format);  // 16 bytes into an empty 1 MiB ring: always fits
       client_has_format = true;
     }
-    while (client >= 0 && !out.empty()) {
+    while (client >= 0 && !out->empty()) {
       // Send the first contiguous chunk; when the data wraps, the next
       // iteration sends the rest. No memmove: consume only advances the
       // read position (#11).
-      auto seg = out.read_segment();
+      auto seg = out->read_segment();
       ssize_t w = send(client, seg.ptr, seg.len, MSG_NOSIGNAL | MSG_DONTWAIT);
       if (w > 0) {
-        out.consume(static_cast<size_t>(w));
+        out->consume(static_cast<size_t>(w));
       } else if (w < 0 && errno == EINTR) {
         continue;
       } else {
@@ -669,7 +676,7 @@ void* audio_main(void* arg) {
     }
     pollfd fds[3] = {{in, POLLIN, 0},
                      {ls, POLLIN, 0},
-                     {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
+                     {client, static_cast<short>(POLLIN | (out->empty() ? 0 : POLLOUT)), 0}};
     if (poll(fds, 3, -1) < 0) {
       if (errno == EINTR) continue;
       break;
@@ -707,10 +714,10 @@ void* audio_main(void* arg) {
         memcpy(format, f, sizeof f);
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
+      } else if (client >= 0 && client_has_format && out->size() <= may_lag) {
         // A failed append (ring full) drops the record: the may_lag
         // semantics, a client too far behind loses cycles (#11).
-        out.append(record.data(), static_cast<size_t>(r));
+        out->append(record.data(), static_cast<size_t>(r));
       }
     }
   }
@@ -732,6 +739,10 @@ int audio_open(bool cloexec) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  // The audio thread needs only a small stack now that the 1 MiB ring lives
+  // on the heap; say so explicitly, so a host with a small default stack
+  // (bionic: ~1 MiB) behaves the same as the build host (glibc: 8 MiB).
+  pthread_attr_setstacksize(&attr, 256 * 1024);
   int e = create_host_thread(&t, &attr, audio_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
   pthread_attr_destroy(&attr);
   if (e != 0) {
