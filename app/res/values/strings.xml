@@ -149,6 +149,19 @@
     <string name="local_hint">Select the original iPhone 14 IPSW from local storage. Small Apple key requests may still be needed.</string>
 
 
+    <!-- The verbose boot log (VerboseLogView), instead of the splash screen. -->
+    <string name="verbose_show">Verbose log</string>
+    <string name="verbose_title">Boot log — ikernel.log and gpu-host.log</string>
+    <string name="verbose_waiting">Waiting for logs…</string>
+    <string name="verbose_copy">Copy log</string>
+    <string name="verbose_share">Share</string>
+    <string name="verbose_exit">Exit</string>
+    <string name="verbose_copied">Log copied</string>
+    <string name="verbose_copy_failed">Could not read the logs: %1$s</string>
+    <string name="settings_verbose">Verbose boot log</string>
+    <string name="settings_verbose_on">On: the boot log shows instead of the splash screen</string>
+    <string name="settings_verbose_off">Off: the splash screen shows while iOS starts</string>
+
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>

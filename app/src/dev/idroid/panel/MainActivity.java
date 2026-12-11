@@ -5,6 +5,7 @@ package dev.idroid.panel;
 import android.app.Activity;
 import android.os.Bundle;
 import android.view.KeyEvent;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -22,6 +23,7 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private PanelView panel;
     private HomeReady homeReady;
+    private VerboseLogView verboseView;  // the boot log over the splash, where the setting is on
     private final java.util.concurrent.atomic.AtomicBoolean booting = new java.util.concurrent.atomic.AtomicBoolean();
 
     @Override
@@ -45,6 +47,14 @@ public final class MainActivity extends Activity {
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
+        // The verbose boot log: the splash's button turns it on, and iOS's word that
+        // its Home Screen is up turns it off again (syncVerbose).
+        panel.setVerbose(getString(R.string.verbose_show), () -> {
+            VerboseLogView.setEnabled(this, true);
+            syncVerbose();
+        });
+        panel.setReadyListener(ready -> runOnUiThread(this::syncVerbose));
+        syncVerbose();
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
@@ -139,6 +149,30 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /**
+     * The verbose boot log over the splash: shown while the setting is on and iOS
+     * is not up yet, gone once it is (or the setting goes off). The panel stays
+     * underneath, untouched: the boot and the touch go on as they did.
+     */
+    private void syncVerbose() {
+        boolean want = VerboseLogView.enabled(this) && !panel.showsIos();
+        if (want) {
+            if (verboseView == null) {
+                verboseView = new VerboseLogView(this, Kernel.home(this), () -> {
+                    VerboseLogView.setEnabled(this, false);
+                    syncVerbose();
+                });
+                addContentView(verboseView, new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            verboseView.start();
+        } else if (verboseView != null) {
+            verboseView.stop();
+            ((ViewGroup) verboseView.getParent()).removeView(verboseView);
+            verboseView = null;
+        }
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
@@ -146,6 +180,7 @@ public final class MainActivity extends Activity {
         link.start();
         sound = new AudioLink();
         sound.start();
+        syncVerbose();
     }
 
     /**
@@ -242,6 +277,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (verboseView != null) verboseView.stop();  // the tail rests while away; onStart starts it again
         sound.stop();
         link.stop();
         homeReady.stop();

@@ -44,7 +44,7 @@ public final class SettingsActivity extends Activity {
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, verboseDetail;
     private boolean checking, collecting;
 
     @Override
@@ -124,7 +124,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = verboseDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -150,6 +150,8 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        g = group(null);
+        verboseDetail = row(g, getString(R.string.settings_verbose), verboseDetailText(), v -> toggleVerbose());
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
@@ -295,6 +297,16 @@ public final class SettingsActivity extends Activity {
     private void feedback() {
         String issue = getString(R.string.feedback_template, version(), device(this));
         UpdateCheck.open(this, SOURCE + "/issues/new?body=" + Uri.encode(issue));
+    }
+
+    /** The verbose boot log's row: on, the boot's logs show instead of the splash. */
+    private String verboseDetailText() {
+        return getString(VerboseLogView.enabled(this) ? R.string.settings_verbose_on : R.string.settings_verbose_off);
+    }
+
+    private void toggleVerbose() {
+        VerboseLogView.setEnabled(this, !VerboseLogView.enabled(this));
+        if (verboseDetail != null) verboseDetail.setText(verboseDetailText());
     }
 
     /** This device and app, as a Markdown list: a new issue's text, the logs' device.txt. */

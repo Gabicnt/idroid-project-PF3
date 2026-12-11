@@ -80,6 +80,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private String retryLabel;
     private Runnable retryAction;
     private float[] retryBounds;  // {left, top, right, bottom}, in this view's pixels
+    // Guarded by lock: the verbose button at the splash's top right (MainActivity):
+    // its label, what a tap runs, and where it is drawn (null: none given).
+    private String verboseLabel;
+    private Runnable verboseAction;
+    private float[] verboseBounds;  // {left, top, right, bottom}, in this view's pixels
+    /** iOS said its Home Screen is up (or not yet): whoever watches the splash (MainActivity). */
+    interface ReadyListener {
+        void onReady(boolean ready);
+    }
+    private volatile ReadyListener readyListener;
     private PanelLink link;
     private PanelShm shm;  // the memfd reader, where the kernel offers one
 
@@ -167,6 +177,46 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
         if (action != null) action.run();
         return true;
+    }
+
+    /**
+     * The verbose button on the splash: a button with `label`, a tap on which runs
+     * `action` (MainActivity shows the boot log). The button stays: the log's own
+     * "Exit" is what turns it off again.
+     */
+    void setVerbose(String label, Runnable action) {
+        synchronized (lock) {
+            verboseLabel = label;
+            verboseAction = action;
+        }
+        draw();
+    }
+
+    /**
+     * The verbose button's bounds, at the panel's top right corner (`right`, `top`),
+     * from the label's width and the button's height. Pure, so the host test can
+     * check it (PanelViewTest).
+     */
+    static float[] verboseBounds(float right, float top, float labelWidth, float height) {
+        float padX = height * 0.5f;
+        float w = labelWidth + 2 * padX;
+        return new float[] {right - w, top, right, top + height};
+    }
+
+    /** A tap on the verbose button runs it. Main thread. Only while the splash shows. */
+    private boolean tryVerbose(float x, float y) {
+        Runnable action;
+        synchronized (lock) {
+            if (splashStart == 0 || !insideBounds(x, y, verboseBounds)) return false;
+            action = verboseAction;
+        }
+        if (action != null) action.run();
+        return true;
+    }
+
+    /** Whoever is told when iOS says its Home Screen is up (MainActivity). */
+    void setReadyListener(ReadyListener listener) {
+        readyListener = listener;
     }
 
     void setLink(PanelLink link) {
@@ -343,6 +393,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float cy = screen.centerY() - (BootAnimation.TOP + BootAnimation.BOTTOM) / 2 * unit;
         animation.draw(c, screen.centerX(), cy, unit, t);
         float told = Math.max(0, Math.min(1, (t - BootAnimation.INTRO + 0.6f) / 0.6f));
+        drawVerbose(c);  // the log's button, from the start: it is not part of the story
         if (told > 0) {
             float y = cy + BootAnimation.BOTTOM * unit + screen.width() * 0.14f;
             textPaint.setAlpha((int) (200 * told));
@@ -354,6 +405,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             drawRetry(c, detailY, told);
         }
         c.restoreToCount(saved);
+    }
+
+    /**
+     * The verbose button at the panel's top right, where setVerbose gave it a label;
+     * its bounds kept for the touch. Nothing where none was given (its old bounds
+     * cleared, so a stale button is never tappable). Holds lock.
+     */
+    private void drawVerbose(Canvas c) {
+        if (verboseLabel == null) {
+            verboseBounds = null;
+            return;
+        }
+        retryTextPaint.setTextSize(screen.width() * 0.032f);
+        float labelWidth = retryTextPaint.measureText(verboseLabel);
+        float h = screen.width() * 0.055f;
+        float right = screen.right - screen.width() * 0.03f, top = screen.top + screen.width() * 0.03f;
+        verboseBounds = verboseBounds(right, top, labelWidth, h);
+        float[] b = verboseBounds;
+        retryFillPaint.setAlpha(255);
+        retryBorderPaint.setAlpha(255);
+        retryTextPaint.setAlpha(255);
+        float r = screen.width() * 0.015f;
+        c.drawRoundRect(b[0], b[1], b[2], b[3], r, r, retryFillPaint);
+        c.drawRoundRect(b[0], b[1], b[2], b[3], r, r, retryBorderPaint);
+        Paint.FontMetrics fm = retryTextPaint.getFontMetrics();
+        c.drawText(verboseLabel, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2 - (fm.ascent + fm.descent) / 2, retryTextPaint);
     }
 
     /**
@@ -500,6 +577,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         draw();
         post(this::keepMoving);
+        if (readyListener != null) readyListener.onReady(isReady);
     }
 
     // ---- touches ----
@@ -630,9 +708,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
-        // A tap on the retry button (a failed re-prepare) runs it; it is checked
-        // before the animation below, which takes every other touch.
+        // A tap on the retry button (a failed re-prepare) runs it; a tap on the
+        // verbose button shows the boot log; both are checked before the animation
+        // below, which takes every other touch.
         if (action == MotionEvent.ACTION_DOWN && tryRetry(e.getX(), e.getY())) return true;
+        if (action == MotionEvent.ACTION_DOWN && tryVerbose(e.getX(), e.getY())) return true;
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
