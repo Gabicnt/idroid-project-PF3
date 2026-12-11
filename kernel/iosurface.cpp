@@ -74,6 +74,12 @@ struct Table {
 
 Table* g;
 
+// (fix-oom) The surface RAM's live high-water: the farthest end of any surface ever
+// placed in it this boot. The 1024 MiB surface RAM is a cap, not RSS — only live
+// surfaces cost memory — so the next boot's log has to say how much of it the boot
+// really touched before the cap can be cut on a number instead of a guess.
+std::atomic<uint64_t> g_ram_high_water{0};
+
 // This process's mappings (g_local_lock: its threads make and drop them at the same time,
 // the one that shows the display's swaps among them).
 struct Local {
@@ -450,6 +456,19 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       if (!id) return kIOReturnNoMemory;
       Local l;
       if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) { drop_global(id); return kIOReturnNoMemory; }
+      if (in_ram) {
+        // One line per 16 MiB bucket the high-water crosses, so a boot that churns
+        // surfaces does not spam the log; the value is the live peak, which is what
+        // sizes the surface-RAM cap.
+        const uint64_t end = ram_at + ram_len;
+        uint64_t prev = g_ram_high_water.load(std::memory_order_relaxed);
+        while (end > prev &&
+               !g_ram_high_water.compare_exchange_weak(prev, end, std::memory_order_relaxed)) {
+        }
+        if (end > prev && (end >> 24) > (prev >> 24))
+          logf("ikernel: IOSurface RAM high-water: %llu MiB of %llu MiB",
+               (unsigned long long)(end >> 20), (unsigned long long)(ram_size >> 20));
+      }
       uint64_t rid = 0x100001000ull + id;
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;

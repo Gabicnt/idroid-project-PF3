@@ -69,7 +69,7 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              device.cmd_pipeline_barrier2(
                  command,
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825c6b91c6e 100644
+index a4b510afd6e73bde83b9c8b1375d338b150075ef..72fd8f66dfc77855861703e8145d4f3f121cb2d6 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
 @@ -21,16 +21,21 @@
@@ -100,7 +100,12 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..784988530109433f64f2b74df188c825
  //! write.
  //!
  //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
-@@ -167,6 +172,11 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+@@ -163,10 +168,15 @@ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
+ /// for about as many; and past the 62.6 MB KosmicKrisp (the Mac host's driver) writes for a long
+ /// recorded session's 448 pipelines, against 1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers for
+ /// those.
+-pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
++pub(crate) const PIPELINE_CACHE_BOUND: u64 = 64 << 20;
  /// How long pipeline creation stays quiet, no creation running and none ending, before the
  /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
  const QUIET_NANOS: u64 = 20_000_000;
@@ -1435,9 +1440,18 @@ index 6613f2ea0c326f154f0f0bd81895e1574b968384..a1d976fd632f39ca4627c6264f8a2095
      let mut kept = lock(&passes.kept);
      let shape = Shape {
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
+index 66108619bb8535f99482214ce4087aab59bd03ca..969a68d2d27cef4753c39ac86e74854e3fc0a9f9 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -169,7 +169,7 @@ pub(crate) const UPLOAD_ENTRIES: usize = 4096;
+ /// The memory the uploads not yet submitted alone keep, at most: their staging buffers, and the
+ /// textures and blocks released while they held them. A call past it waits for them to complete;
+ /// one call larger than it goes alone.
+-pub(crate) const UPLOAD_BYTES: u64 = 64 << 20;
++pub(crate) const UPLOAD_BYTES: u64 = 32 << 20;
+ 
+ /// The new textures awaiting their home layout, or the resources awaiting their making, at which
+ /// the dead among them are first dropped.
 @@ -1570,7 +1570,8 @@ impl Work {
              // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
              // buffer, which has every usage, `start..end` lies in it, and `zeros` is what

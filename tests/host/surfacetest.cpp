@@ -201,6 +201,25 @@ int main() {
     CHECK(hostlink::span_fits(10, 100, 40, 4000), "small picture should fit");
   }
 
+  // 9. The surface RAM's budget (gpu/host/gpu-host.cpp's default, 256 MiB, and
+  // Gpu.SURFACE_RAM_MIB): a surface's part of it is its allocation plus one
+  // state page (kernel/iosurface.cpp's kStatePage). A full-screen 1170x2532
+  // BGRA surface (§1) costs 11993088 + 4096 bytes, so 256 MiB holds 22 of
+  // them and not 23. The Home screen and one app's layers, tiles and
+  // front/back buffers at a heavy peak are ~150-200 MiB, some 13-17 such
+  // surfaces; 22 leaves room for the surfaces a burst leaves dying (a dead
+  // in-RAM surface keeps its part until the GPU is done with it), and past
+  // the budget a surface takes a file of its own instead of breaking the boot.
+  {
+    iosurface::Props p = bgra(1170, 2532);
+    CHECK(iosurface::layout(p), "budget: the full-screen surface should lay out");
+    const uint64_t full = p.alloc_size + 4096;
+    const uint64_t budget = 256ull << 20;
+    CHECK(22 * full < budget, "256 MiB should hold 22 full-screen surfaces");
+    CHECK(23 * full > budget, "256 MiB should not hold 23 full-screen surfaces");
+    CHECK(17 * full < budget, "256 MiB should hold a heavy peak of 17 full-screen surfaces");
+  }
+
   std::printf("surfacetest: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

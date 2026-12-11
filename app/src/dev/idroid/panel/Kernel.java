@@ -52,6 +52,15 @@ final class Kernel {
         killAll();  // what is left of a boot that no longer serves the panel
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         new File(home, "ikernel.exit").delete();  // the last boot's death, if any: this boot's watcher writes its own
+        // The last boot's log is kept beside it as ikernel.log.prev, as Gpu.startHost
+        // does for gpu-host.log: ProcessBuilder truncates ikernel.log on start, so
+        // without this a boot the system killed (low-memory killer, app killed whole)
+        // leaves no tail behind — its watcher died with the app, and ikernel.exit
+        // was never written. The .prev file survives the app's death: it lives in
+        // the app's files directory, and the next boot only renames it, never reads it.
+        File prev = new File(home, "ikernel.log.prev");
+        File log = new File(home, "ikernel.log");
+        if (!log.renameTo(prev)) log.delete();
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);

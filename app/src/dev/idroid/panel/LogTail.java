@@ -33,6 +33,9 @@ final class LogTail {
     static final String IKERNEL = "ikernel.log", GPU = "gpu-host.log";
     /** The dead GPU host's log (kept by Gpu.startHost) and the ikernel's death note (Kernel). */
     static final String GPU_PREV = "gpu-host.log.prev", IKERNEL_EXIT = "ikernel.exit";
+    /** The previous boot's ikernel log (kept by Kernel.boot, as Gpu keeps the host's):
+     * the tail of a boot the system killed, whose watcher died with the app. */
+    static final String IKERNEL_PREV = "ikernel.log.prev";
     /** How many lines the ring (and the screen) keeps, and how often the files are looked at. */
     static final int MAX_LINES = 2000;
     static final long POLL_MS = 250;
@@ -105,13 +108,19 @@ final class LogTail {
      * contents, so the host test can check it without files. The dead host's log
      * and the ikernel's death note join as further sections, only where they say
      * anything: a host that died leaves its last words in gpu-host.log.prev, and
-     * a guest that died without a log line leaves its exit in ikernel.exit.
+     * a guest that died without a log line leaves its exit in ikernel.exit. The
+     * previous boot's ikernel log joins last, only where it says anything.
      */
     static String copyText(String ikernel, String gpu) {
         return copyText(ikernel, gpu, "", "");
     }
 
     static String copyText(String ikernel, String gpu, String gpuPrev, String ikernelExit) {
+        return copyText(ikernel, gpu, gpuPrev, ikernelExit, "");
+    }
+
+    static String copyText(String ikernel, String gpu, String gpuPrev, String ikernelExit,
+            String ikernelPrev) {
         StringBuilder s = new StringBuilder();
         s.append("== ").append(IKERNEL).append(" ==\n");
         appendContent(s, ikernel, false);
@@ -125,13 +134,18 @@ final class LogTail {
             s.append("== ").append(IKERNEL_EXIT).append(" ==\n");
             appendContent(s, ikernelExit, false);
         }
+        if (!ikernelPrev.isEmpty()) {
+            s.append("== ").append(IKERNEL_PREV).append(" ==\n");
+            appendContent(s, ikernelPrev, false);
+        }
         return s.toString();
     }
 
     /** The whole of the logs in a files directory, for copying. */
     static String copyText(File home) throws IOException {
         return copyText(read(new File(home, IKERNEL)), read(new File(home, GPU)),
-                read(new File(home, GPU_PREV)), read(new File(home, IKERNEL_EXIT)));
+                read(new File(home, GPU_PREV)), read(new File(home, IKERNEL_EXIT)),
+                read(new File(home, IKERNEL_PREV)));
     }
 
     private static String read(File f) throws IOException {
