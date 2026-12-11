@@ -262,3 +262,111 @@ func TestPruneLaunchdCache(t *testing.T) {
 		t.Fatalf("re-prune from .orig: %v", err)
 	}
 }
+
+func TestValidDiskImage(t *testing.T) {
+	dir := t.TempDir()
+	if validDiskImage(filepath.Join(dir, "missing")) {
+		t.Errorf("missing file is valid")
+	}
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if validDiskImage(empty) {
+		t.Errorf("empty file is valid")
+	}
+	// Right magic, wrong size: a format cut short.
+	short := filepath.Join(dir, "short")
+	f, err := os.Create(short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("NXSB"), 32); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if validDiskImage(short) {
+		t.Errorf("short file with the magic is valid")
+	}
+	// Right size, wrong magic.
+	badMagic := filepath.Join(dir, "badmagic")
+	f, err = os.Create(badMagic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(diskImageSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("XXXX"), 32); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if validDiskImage(badMagic) {
+		t.Errorf("full-size file with the wrong magic is valid")
+	}
+	// Right size and magic.
+	good := filepath.Join(dir, "good")
+	f, err = os.Create(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(diskImageSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("NXSB"), 32); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if !validDiskImage(good) {
+		t.Errorf("full-size file with NXSB is not valid")
+	}
+}
+
+func TestMakeDiskReformatsCorruptImage(t *testing.T) {
+	// A fake ikernel that plays newfs_apfs: it records that it ran and
+	// writes the APFS magic where makeDisk checks it.
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	fake := filepath.Join(dir, "fake-ikernel")
+	script := "#!/bin/sh\n" +
+		"echo ran > \"$MARKER\"\n" +
+		"root=\"\"\nprev=\"\"\n" +
+		"for a in \"$@\"; do if [ \"$prev\" = \"--root\" ]; then root=\"$a\"; fi; prev=\"$a\"; done\n" +
+		"printf 'NXSB' | dd of=\"$(dirname \"$root\")/disks/disk0s1\" bs=1 seek=32 conv=notrunc 2>/dev/null\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MARKER", marker)
+
+	root := filepath.Join(dir, "home", "root")
+	image := filepath.Join(dir, "home", "disks", "disk0s1")
+	if err := os.MkdirAll(filepath.Join(dir, "home", "disks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A partial image from a format cut short: kept forever before this
+	// fix, failing the boot-time fsck on every install after.
+	if err := os.WriteFile(image, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeDisk(root, fake); err != nil {
+		t.Fatalf("makeDisk (corrupt image): %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("corrupt image did not trigger a reformat: %v", err)
+	}
+	if !validDiskImage(image) {
+		t.Errorf("image is not valid after the reformat")
+	}
+
+	// A valid image is kept: the formatter must not run again.
+	os.Remove(marker)
+	if err := makeDisk(root, fake); err != nil {
+		t.Fatalf("makeDisk (valid image): %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("valid image was reformatted: %v", err)
+	}
+}
