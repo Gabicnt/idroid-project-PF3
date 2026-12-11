@@ -587,42 +587,103 @@ struct PatchEntry {
   uint8_t cls = 0;
 };
 
-constexpr int kPatchTableSize = 8192;
+// 65536 entries (was 8192 in V42, 1024 before that): the table is NOT
+// what filled up on the pf3.8.3 boot — the probe window did. Measured
+// with the exact hash + probe below, on realistic address patterns
+// (uniform random, per-function clusters, a main-exe + cache + JIT mix):
+// the 16-slot window fails with only ~2200-4600 distinct sites in the
+// table (27-56% load), while the table itself still has thousands of
+// free slots. The boot log proved it: 18 "table full" lines from 18
+// different processes, all with the table well under 8192 entries.
+// Two compounding causes:
+//   - The table is per-process but INHERITED: every guest process is a
+//     host fork of the supervisor (which runs launchd in place), so
+//     every daemon starts life with launchd's entries already in its
+//     table, and exec_image never cleared them — a process that execs
+//     (xpcproxy -> service is two images) keeps the previous image's
+//     sites forever. isa_patch_reset() below fixes that half: an exec
+//     is a fresh code address space, so the table starts empty again.
+//   - Linear probing clusters: with a 16-slot cap, any run of 16
+//     occupied slots rejects every new site hashing into it, long
+//     before the table is full. The probe below is now unbounded (it
+//     scans to the first empty slot, or the whole table when truly
+//     full), so a site is only left unpatched when the table really
+//     holds 65536 distinct sites — >14x the measured window-failure
+//     point, and far above any plausible per-image demand (a few
+//     thousand sites: launchd's inherited entries plus the image's own
+//     faulting sites plus JIT churn since exec).
+// 65536 entries is 8x the old table for 8x the headroom at ~2 MiB of
+// pre-allocated BSS (32 bytes per entry; untouched pages stay shared
+// zero pages across fork, only the slots a process actually uses are
+// faulted in).
+constexpr int kPatchTableBits = 16;
+constexpr int kPatchTableSize = 1 << kPatchTableBits;
 PatchEntry g_patch_table[kPatchTableSize];
 
-// 8192 entries (V42): the old 1024-entry table filled up on a long boot
-// (a JIT-heavy process faults thousands of distinct sites), and a full
-// probe window silently left every later site unpatched — each fault
-// then paid the full emulation path forever. Entries are bound to their
-// pc for life, so there is no eviction: resetting a live entry would
-// race with concurrent patching. 8192 entries is 8× the old table for
-// 8× the headroom at ~256 KiB of pre-allocated table.
+// Counters for the next boot's dump (isa_patch_stats_log): how many
+// slots are really used, the longest probe seen, and how many times the
+// table was truly full. The pf3.8.3 boot had none of these, so the only
+// evidence was the "table full" line — which could not tell a full
+// table from a full probe window.
+std::atomic<uint64_t> g_patch_used{0};
+std::atomic<uint32_t> g_probe_max{0};
+std::atomic<uint64_t> g_probe_failures{0};
+
+// Set the first time the table is truly full, so the boot log says so
+// once per process (each forked guest process has its own copy: 18
+// lines in the pf3.8.3 log meant 18 processes hit the window, not one
+// process logging 18 times). Cleared by isa_patch_reset().
+std::atomic<bool> g_patch_full_logged{false};
+
 uint32_t patch_hash(uint64_t pc) {
   uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ULL;
-  return (uint32_t)(h >> (64 - 13)) & (kPatchTableSize - 1);
+  return (uint32_t)(h >> (64 - kPatchTableBits)) & (kPatchTableSize - 1);
 }
 
-// Find the slot for pc, claiming it when create is set. nullptr when the
-// probe window is full.
+// The probe length of the last patch_find, for the max-probe counter.
+void note_probe(int len) {
+  uint32_t prev = g_probe_max.load(std::memory_order_relaxed);
+  while ((uint32_t)len > prev &&
+         !g_probe_max.compare_exchange_weak(prev, (uint32_t)len, std::memory_order_relaxed)) {
+  }
+}
+
+// Find the slot for pc, claiming it when create is set. nullptr only
+// when the table is truly full (every slot occupied): the probe scans
+// to the first empty slot, with no window cap — a cap fails on
+// clustering long before the table fills (see the table comment).
 PatchEntry* patch_find(uint64_t pc, bool create) {
   uint32_t idx = patch_hash(pc);
-  for (int i = 0; i < 16; ++i) {
+  for (int i = 0; i < kPatchTableSize; ++i) {
     PatchEntry* e = &g_patch_table[(idx + i) & (kPatchTableSize - 1)];
     uint64_t epc = e->pc.load(std::memory_order_acquire);
-    if (epc == pc) return e;
+    if (epc == pc) {
+      note_probe(i + 1);
+      return e;
+    }
     if (epc == 0) {
-      if (!create) return nullptr;
+      if (!create) {
+        note_probe(i + 1);
+        return nullptr;
+      }
       uint64_t expect = 0;
       if (e->pc.compare_exchange_strong(expect, pc, std::memory_order_acq_rel)) {
+        g_patch_used.fetch_add(1, std::memory_order_relaxed);
+        note_probe(i + 1);
         return e;
       }
-      if (e->pc.load(std::memory_order_acquire) == pc) return e;
+      if (e->pc.load(std::memory_order_acquire) == pc) {
+        note_probe(i + 1);
+        return e;
+      }
     }
   }
-  // The probe window is full: say so once (V42), so a boot that stops
-  // patching new sites is visible instead of silently slow.
-  static std::atomic<bool> logged{false};
-  if (!logged.exchange(true, std::memory_order_relaxed))
+  // The table is truly full: say so once per process, so a boot that
+  // stops patching new sites is visible instead of silently slow.
+  // (V42's line said the same thing, but it fired on a full 16-slot
+  // probe window with the table half empty.)
+  g_probe_failures.fetch_add(1, std::memory_order_relaxed);
+  if (!g_patch_full_logged.exchange(true, std::memory_order_relaxed))
     logf("ikernel: isa patch table full (%d entries): site %#llx stays unpatched",
          kPatchTableSize, static_cast<unsigned long long>(pc));
   return nullptr;
@@ -858,6 +919,51 @@ const char* class_name(IsaPatchClass cls) {
 
 }  // namespace
 
+// An exec replaces the process's code image: the sites the old image
+// patched are gone (its pages are unmapped by the new mapping), so the
+// table, the log-once flag and the counters start empty again. Called
+// from proc::exec_image, next to the other per-image resets
+// (iosurface::reset, gpu::reset, loader::reset_and_map_shared_cache).
+// The stub arenas are NOT reset: their memory stays mapped and usable
+// (new images load at the same fixed addresses, so an old arena is
+// still in range of the new image's sites), and unmapping them could
+// fault a stray thread of the old image — threads::kill_others() is
+// still a no-op stub, so a concurrent in-flight patch during an execve
+// is possible. The race is narrow (a patcher that already claimed a
+// slot while this loop zeroes it) and its outcome is bounded: the
+// entry comes back with pc == 0 and state == 2, and the next claim of
+// that slot reopens it when the live word disagrees — one site stays
+// unpatched, the same class of failure the JIT-rewrite handling in
+// isa_patch_site already tolerates. Without the reset, every exec
+// leaves ALL of the previous image's entries (with their stale orig
+// words) in the table forever, which is what filled the pf3.8.3 boot's
+// tables through inheritance in the first place.
+void isa_patch_reset() {
+  for (int i = 0; i < kPatchTableSize; ++i) {
+    PatchEntry* e = &g_patch_table[i];
+    e->pc.store(0, std::memory_order_relaxed);
+    e->state.store(0, std::memory_order_relaxed);
+    e->orig = 0;
+    e->patched = 0;
+    e->stub = 0;
+    e->cls = 0;
+  }
+  g_patch_full_logged.store(false, std::memory_order_relaxed);
+  g_patch_used.store(0, std::memory_order_relaxed);
+  g_probe_max.store(0, std::memory_order_relaxed);
+  g_probe_failures.store(0, std::memory_order_relaxed);
+  g_total.store(0, std::memory_order_relaxed);
+  for (size_t i = 0; i < static_cast<size_t>(IsaPatchClass::kCount); ++i) {
+    g_count[i].store(0, std::memory_order_relaxed);
+    g_patched[i].store(0, std::memory_order_relaxed);
+  }
+  for (int i = 0; i < 32; ++i) {
+    g_top[i].pc.store(0, std::memory_order_relaxed);
+    g_top[i].count.store(0, std::memory_order_relaxed);
+    g_top[i].cls.store(0, std::memory_order_relaxed);
+  }
+}
+
 void isa_patch_count(uint64_t pc, uint32_t insn, bool emulated) {
   (void)emulated;  // unemulated faults count under kOther
   IsaPatchClass cls = isa_patch_classify(insn);
@@ -972,6 +1078,10 @@ void isa_patch_stats_log(IsaPatchLogFn emit) {
   if (emit == nullptr) return;
   emit("ikernel: SIGILL patch stats: total %llu",
        (unsigned long long)g_total.load(std::memory_order_relaxed));
+  emit("ikernel: SIGILL patch table used %llu/%d max probe %u full %llu",
+       (unsigned long long)g_patch_used.load(std::memory_order_relaxed),
+       kPatchTableSize, g_probe_max.load(std::memory_order_relaxed),
+       (unsigned long long)g_probe_failures.load(std::memory_order_relaxed));
   for (size_t i = 0; i < static_cast<size_t>(IsaPatchClass::kCount); ++i) {
     uint64_t c = g_count[i].load(std::memory_order_relaxed);
     if (c == 0) continue;

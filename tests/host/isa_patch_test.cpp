@@ -546,6 +546,145 @@ void check_patch_site_race() {
   munmap(code, 4096);
 }
 
+// ---- patch table scale: the pf3.8.3 boot's failure, reproduced ----
+
+// Mirror of kernel/isa_patch.cpp patch_hash (same constant, same shift
+// for a 65536-entry table). Only used here to PICK test addresses whose
+// hashes collide; if the kernel hash ever changes, the collision test
+// below finds fewer than 64 addresses and fails loudly instead of
+// silently weakening.
+uint32_t patch_hash_mirror(uint64_t pc) {
+  uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ULL;
+  return (uint32_t)(h >> 48) & 0xFFFF;
+}
+
+char g_stats_buf[8192];
+void capture_emit(const char* fmt, ...) {
+  char line[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  size_t used = strlen(g_stats_buf);
+  snprintf(g_stats_buf + used, sizeof g_stats_buf - used, "%s\n", line);
+}
+
+uint64_t stats_used() {
+  g_stats_buf[0] = 0;
+  idroid::isa_patch_stats_log(capture_emit);
+  unsigned long long used = 0;
+  const char* p = strstr(g_stats_buf, "patch table used ");
+  if (p) sscanf(p, "patch table used %llu", &used);
+  return used;
+}
+
+void check_patch_table_scale() {
+  uint32_t pacia = 0xDAC10020;
+  // 64 sites whose hashes all land in ONE 16-slot window. The old
+  // 16-slot probe could claim at most 16 of them: the 17th site's
+  // window was already full, so it stayed unpatched and the boot log
+  // said "table full" with the table half empty. All 64 must patch now.
+  uint8_t* code = static_cast<uint8_t*>(
+      mmap(nullptr, 8 << 20, PROT_READ | PROT_WRITE | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED) {
+    ok(false, "table_scale: mmap code");
+    return;
+  }
+  uint64_t base = reinterpret_cast<uint64_t>(code);
+  uint32_t w0 = patch_hash_mirror(base) & ~15u;
+  uint64_t sites[64];
+  int nfound = 0;
+  for (uint64_t pc = base; pc < base + (8 << 20) && nfound < 64; pc += 4) {
+    uint32_t h = patch_hash_mirror(pc);
+    if (h >= w0 && h < w0 + 16) sites[nfound++] = pc;
+  }
+  char buf[128];
+  snprintf(buf, sizeof buf, "table_scale collision: found %d sites in one 16-slot window", nfound);
+  ok(nfound == 64, buf);
+  bool all = true;
+  for (int i = 0; i < nfound; ++i) {
+    memcpy(reinterpret_cast<void*>(sites[i]), &pacia, 4);
+    if (!idroid::isa_patch_site(sites[i], pacia)) all = false;
+  }
+  ok(all, "table_scale collision: all 64 sites in one window patched");
+  bool words = true;
+  for (int i = 0; i < nfound; ++i) {
+    uint32_t live = 0;
+    memcpy(&live, reinterpret_cast<void*>(sites[i]), 4);
+    if (live != 0xD503201F) words = false;
+    if (idroid::isa_patch_orig(sites[i]) != pacia) words = false;
+  }
+  ok(words, "table_scale collision: all 64 sites are nop with orig pacia");
+  // 10000 distinct sites: past the old table's window-failure point
+  // (~2200-4600 distinct sites, measured with the same hash) and past
+  // the old 8192-entry table size itself. All must patch.
+  uint8_t* code2 = static_cast<uint8_t*>(
+      mmap(nullptr, 1 << 20, PROT_READ | PROT_WRITE | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code2 == MAP_FAILED) {
+    ok(false, "table_scale: mmap code2");
+    munmap(code, 8 << 20);
+    return;
+  }
+  uint64_t base2 = reinterpret_cast<uint64_t>(code2);
+  bool scale = true;
+  for (int i = 0; i < 10000; ++i) {
+    uint64_t site = base2 + (uint64_t)i * 16;
+    memcpy(reinterpret_cast<void*>(site), &pacia, 4);
+    if (!idroid::isa_patch_site(site, pacia)) {
+      scale = false;
+      break;
+    }
+  }
+  ok(scale, "table_scale: 10000 distinct sites patched");
+  // Used count: 7 from check_patch_site + 2 from check_patch_site_race
+  // + 64 collision + 10000 scale = 10073.
+  snprintf(buf, sizeof buf, "table_scale: used %llu (want 10073)",
+           (unsigned long long)stats_used());
+  ok(stats_used() == 10073, buf);
+  munmap(code, 8 << 20);
+  munmap(code2, 1 << 20);
+}
+
+void check_patch_reset() {
+  // The table is cleared by an exec (isa_patch_reset): old sites report
+  // no original word, the used count drops to 0, and fresh sites patch
+  // again. Runs last: it clears the table the earlier checks filled.
+  uint32_t pacia = 0xDAC10020;
+  uint8_t* code = static_cast<uint8_t*>(
+      mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED) {
+    ok(false, "table_reset: mmap code");
+    return;
+  }
+  uint64_t base = reinterpret_cast<uint64_t>(code);
+  uint64_t s1 = base + 0x100, s2 = base + 0x200;
+  memcpy(reinterpret_cast<void*>(s1), &pacia, 4);
+  memcpy(reinterpret_cast<void*>(s2), &pacia, 4);
+  ok(idroid::isa_patch_site(s1, pacia) && idroid::isa_patch_site(s2, pacia),
+     "table_reset: two sites patched before reset");
+  ok(idroid::isa_patch_orig(s1) == pacia, "table_reset: orig present before reset");
+  idroid::isa_patch_reset();
+  ok(idroid::isa_patch_orig(s1) == 0 && idroid::isa_patch_orig(s2) == 0,
+     "table_reset: orig gone after reset");
+  char buf[128];
+  snprintf(buf, sizeof buf, "table_reset: used %llu after reset (want 0)",
+           (unsigned long long)stats_used());
+  ok(stats_used() == 0, buf);
+  uint64_t s3 = base + 0x300, s4 = base + 0x400;
+  memcpy(reinterpret_cast<void*>(s3), &pacia, 4);
+  memcpy(reinterpret_cast<void*>(s4), &pacia, 4);
+  ok(idroid::isa_patch_site(s3, pacia) && idroid::isa_patch_site(s4, pacia),
+     "table_reset: fresh sites patch after reset");
+  ok(idroid::isa_patch_orig(s3) == pacia, "table_reset: orig present after re-patch");
+  snprintf(buf, sizeof buf, "table_reset: used %llu after re-patch (want 2)",
+           (unsigned long long)stats_used());
+  ok(stats_used() == 2, buf);
+  munmap(code, 4096);
+}
+
 void check_counters() {
   uint64_t before = idroid::isa_patch_total();
   idroid::isa_patch_count(0x1000, 0x9AC23020, true);   // pacga
@@ -566,7 +705,9 @@ int main() {
   check_fjcv_stubs();
   check_patch_site();
   check_patch_site_race();
+  check_patch_table_scale();
   check_counters();
+  check_patch_reset();  // last: it clears the table
   printf("isa_patch_test: %d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }
