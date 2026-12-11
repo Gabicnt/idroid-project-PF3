@@ -160,6 +160,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
   if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kFseventsDevice)) return host(hostlink::fsevents_open(lflags & O_CLOEXEC));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -269,8 +270,16 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: {
+      int r = fcntl(fd, F_DUPFD, static_cast<int>(arg));
+      if (r >= 0) hostlink::fsevents_note_dup(fd, r);
+      return host(r);
+    }
+    case 67: {
+      int r = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
+      if (r >= 0) hostlink::fsevents_note_dup(fd, r);
+      return host(r);
+    }
     case 1: return host(fcntl(fd, F_GETFD));
     case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     case 3: {
@@ -974,6 +983,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         kevent::fd_closed(fd);
         net_fd_closed(fd);
+        hostlink::fsevents_closed(fd);
       }
       return host(close(fd));
     }
@@ -1010,15 +1020,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
+    case B_dup: {
+      int r = dup(static_cast<int>(a[0]));
+      if (r >= 0) hostlink::fsevents_note_dup(static_cast<int>(a[0]), r);
+      return host(r);
+    }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
         kevent::fd_closed(to);
         net_fd_closed(to);
+        hostlink::fsevents_closed(to);
       }
-      return host(dup2(from, to));
+      int r = dup2(from, to);
+      if (r >= 0) hostlink::fsevents_note_dup(from, r);
+      return host(r);
     }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
@@ -1196,6 +1213,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2] && !guestmem::guest_zero(a[2], 4)) return Sys::fail(d::EFAULT_);
           return Sys::ok();
+        case 0x80187301u: {  // FSEVENTS_CLONE (struct fsevent_clone_args, 24 bytes:
+          // { int8_t *event_list; int32 num_events; int32 event_queue_depth;
+          // int32 *fd }): the kernel writes the cloned fd through the 4th
+          // field; the watcher then read()s it. The stub hands back a deaf
+          // eventfd (hostlink::fsevents_clone_fd) and reports its number.
+          int fd = static_cast<int>(a[0]);
+          if (!hostlink::fsevents_is_fd(fd)) break;  // not an fsevents fd: ENOTTY below
+          uint64_t args[3];
+          if (!guestmem::copyin(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          int clone = hostlink::fsevents_clone_fd(fd);
+          if (clone < 0) return Sys::fail(d::err(errno));
+          int32_t cfd = clone;
+          if (!guestmem::copyout(static_cast<uint64_t>(args[2]), &cfd, sizeof cfd)) {
+            close(clone);
+            hostlink::fsevents_closed(clone);
+            return Sys::fail(d::EFAULT_);
+          }
+          return Sys::ok();
+        }
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {

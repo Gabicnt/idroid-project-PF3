@@ -129,4 +129,16 @@ void changed(bool shown_by_host = false);
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
 
+// /dev/fsevents: a deaf stub of the FSEvents device (CarbonCore's file watcher).
+// open returns a valid descriptor; the FSEVENTS_CLONE ioctl (0x80187301) hands
+// back a second descriptor that never delivers an event, so the watcher's
+// read blocks forever. Enough to get past coreservicesd's fmod_watching,
+// which aborts when open fails; real events are a follow-up (inotify-backed).
+inline constexpr char kFseventsDevice[] = "/dev/fsevents";
+int fsevents_open(bool cloexec);
+bool fsevents_is_fd(int fd);
+void fsevents_closed(int fd);
+void fsevents_note_dup(int from, int to);
+int fsevents_clone_fd(int fd);  // -1 with errno when fd is not an fsevents fd
+
 }  // namespace idroid::hostlink

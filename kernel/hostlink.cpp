@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +27,8 @@
 #include <arm_neon.h>
 #endif
 #include <ctime>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "log.h"
@@ -636,27 +640,33 @@ void* audio_main(void* arg) {
   // 1 MiB holds may_lag (200 ms, ~35 KB at 44.1 kHz/16-bit/stereo) plus a
   // 64 KiB record with room to spare; a failed append drops the record,
   // the may_lag semantics (a client too far behind loses cycles).
-  audio_ring::Ring<1 << 20> out;
+  // On the heap, not the stack: this thread runs on a default pthread stack
+  // (bionic: 1 MiB minus the signal stack, ~992 KiB), and a 1 MiB stack
+  // object overflows it at the first touch of the frame's low end — which
+  // killed audiomxd with a silent host SIGSEGV on every boot (the faulting
+  // host thread has no ikernel altstack, so the handler never got to log).
+  std::unique_ptr<audio_ring::Ring<1 << 20>> out =
+      std::make_unique<audio_ring::Ring<1 << 20>>();
   std::vector<uint8_t> record(1 << 16);
   auto drop_client = [&] {
     if (client >= 0) close(client);
     client = -1;
-    out.clear();
+    out->clear();
   };
   while (true) {
     if (client >= 0 && !client_has_format && format[0]) {
       const uint8_t* f = reinterpret_cast<const uint8_t*>(format);
-      out.append(f, sizeof format);  // 16 bytes into an empty 1 MiB ring: always fits
+      out->append(f, sizeof format);  // 16 bytes into an empty 1 MiB ring: always fits
       client_has_format = true;
     }
-    while (client >= 0 && !out.empty()) {
+    while (client >= 0 && !out->empty()) {
       // Send the first contiguous chunk; when the data wraps, the next
       // iteration sends the rest. No memmove: consume only advances the
       // read position (#11).
-      auto seg = out.read_segment();
+      auto seg = out->read_segment();
       ssize_t w = send(client, seg.ptr, seg.len, MSG_NOSIGNAL | MSG_DONTWAIT);
       if (w > 0) {
-        out.consume(static_cast<size_t>(w));
+        out->consume(static_cast<size_t>(w));
       } else if (w < 0 && errno == EINTR) {
         continue;
       } else {
@@ -666,7 +676,7 @@ void* audio_main(void* arg) {
     }
     pollfd fds[3] = {{in, POLLIN, 0},
                      {ls, POLLIN, 0},
-                     {client, static_cast<short>(POLLIN | (out.empty() ? 0 : POLLOUT)), 0}};
+                     {client, static_cast<short>(POLLIN | (out->empty() ? 0 : POLLOUT)), 0}};
     if (poll(fds, 3, -1) < 0) {
       if (errno == EINTR) continue;
       break;
@@ -704,10 +714,10 @@ void* audio_main(void* arg) {
         memcpy(format, f, sizeof f);
         may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out.size() <= may_lag) {
+      } else if (client >= 0 && client_has_format && out->size() <= may_lag) {
         // A failed append (ring full) drops the record: the may_lag
         // semantics, a client too far behind loses cycles (#11).
-        out.append(record.data(), static_cast<size_t>(r));
+        out->append(record.data(), static_cast<size_t>(r));
       }
     }
   }
@@ -729,6 +739,10 @@ int audio_open(bool cloexec) {
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  // The audio thread needs only a small stack now that the 1 MiB ring lives
+  // on the heap; say so explicitly, so a host with a small default stack
+  // (bionic: ~1 MiB) behaves the same as the build host (glibc: 8 MiB).
+  pthread_attr_setstacksize(&attr, 256 * 1024);
   int e = create_host_thread(&t, &attr, audio_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
   pthread_attr_destroy(&attr);
   if (e != 0) {
@@ -738,6 +752,80 @@ int audio_open(bool cloexec) {
     return -1;
   }
   return pair[1];
+}
+
+// ---- /dev/fsevents: a deaf stub of the FSEvents device ----
+//
+// CarbonCore's fmod_watching opens /dev/fsevents and clones it
+// (FSEVENTS_CLONE, struct fsevent_clone_args: { int8_t *event_list;
+// int32 num_events; int32 event_queue_depth; int32 *fd }, 24 bytes —
+// layout from XNU's bsd/sys/fsevents.h, confirmed against the
+// _fmod_watching disassembly in the dyld cache, where the clone's fd is
+// written through the 4th field and the watcher then read()s it in a loop).
+// The host has no such device, so open used to fail with ENOENT and
+// coreservicesd aborted. Here both the master and the clone are eventfds
+// whose counter stays 0: a read on them blocks forever, so the watcher
+// thread waits without ever seeing an event. Real events (inotify-backed)
+// are a follow-up; for the first boot a deaf watcher is enough.
+namespace {
+std::mutex g_fsevents_lock;
+std::vector<int> g_fsevents_fds;  // host fds handed out as /dev/fsevents (master or clone)
+std::atomic<bool> g_fsevents_logged{false};
+bool fsevents_is_fd_locked(int fd) {
+  for (int f : g_fsevents_fds)
+    if (f == fd) return true;
+  return false;
+}
+}  // namespace
+
+int fsevents_open(bool cloexec) {
+  int fd = eventfd(0, cloexec ? EFD_CLOEXEC : 0);
+  if (fd < 0) return -1;
+  {
+    std::lock_guard<std::mutex> h(g_fsevents_lock);
+    g_fsevents_fds.push_back(fd);
+  }
+  if (!g_fsevents_logged.exchange(true))
+    ILOG(kPath, "fsevents stub: /dev/fsevents opened (deaf watcher, no events)");
+  return fd;
+}
+
+bool fsevents_is_fd(int fd) {
+  std::lock_guard<std::mutex> h(g_fsevents_lock);
+  return fsevents_is_fd_locked(fd);
+}
+
+void fsevents_closed(int fd) {
+  std::lock_guard<std::mutex> h(g_fsevents_lock);
+  auto& v = g_fsevents_fds;
+  v.erase(std::remove(v.begin(), v.end(), fd), v.end());
+}
+
+void fsevents_note_dup(int from, int to) {
+  if (from == to || to < 0) return;
+  std::lock_guard<std::mutex> h(g_fsevents_lock);
+  if (fsevents_is_fd_locked(from) && !fsevents_is_fd_locked(to)) g_fsevents_fds.push_back(to);
+}
+
+int fsevents_clone_fd(int fd) {
+  int flags = 0;
+  {
+    std::lock_guard<std::mutex> h(g_fsevents_lock);
+    if (!fsevents_is_fd_locked(fd)) {
+      errno = ENOTTY;
+      return -1;
+    }
+    if (fcntl(fd, F_GETFD) & FD_CLOEXEC) flags = EFD_CLOEXEC;
+  }
+  // A second, independent eventfd: a read on it blocks forever (the
+  // counter stays 0), so the watcher's read loop waits without events.
+  int clone = eventfd(0, flags);
+  if (clone < 0) return -1;
+  {
+    std::lock_guard<std::mutex> h(g_fsevents_lock);
+    g_fsevents_fds.push_back(clone);
+  }
+  return clone;
 }
 
 void start() {
