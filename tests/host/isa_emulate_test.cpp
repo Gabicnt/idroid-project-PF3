@@ -145,6 +145,40 @@ void check_branch_auth() {
   r.x[17] = 0x10007cb58;
   ok(idroid::isa_emulate_sigill(0xD71F0A11, &r, &kMem) && r.pc == 0x18c39d940,
      "braa x16, x17 (fsck) -> pc = x16");
+  // The idroid-dns / securityd SIGILL crashes (pf3.8.3, pf3.8.5): the same
+  // word, 0xd71f0a11, at the __auth_stubs of the two daemons, with the
+  // registers the crash reports printed. The emulator must accept the
+  // file word with the crash registers — it does. So the file word is
+  // NOT what the handler declined on the phone: the live word at the
+  // site differs (the site was already patched to BR, and the CPU ran
+  // the stale BRAA from its icache while the patch table still hid the
+  // original word — see tests/host/isa_patch_test.cpp, "patch_orig while
+  // patching"). These vectors pin the emulator half of that conclusion:
+  // if they ever fail, the word itself is the problem again.
+  // pf3.8.5: idroid-dns pid 72, pc 0x10000483c.
+  r = fresh(0x10000483c);
+  r.x[16] = 0x1805bcc84;
+  r.x[17] = 0x10038a1a8;
+  ok(idroid::isa_emulate_sigill(0xD71F0A11, &r, &kMem) && r.pc == 0x1805bcc84,
+     "braa x16, x17 (idroid-dns 8.5) -> pc = x16");
+  // pf3.8.5: securityd pid 67, pc 0x10027cc34.
+  r = fresh(0x10027cc34);
+  r.x[16] = 0x18800800;
+  r.x[17] = 0x10038a1a8;
+  ok(idroid::isa_emulate_sigill(0xD71F0A11, &r, &kMem) && r.pc == 0x18800800,
+     "braa x16, x17 (securityd 8.5) -> pc = x16");
+  // pf3.8.3 (logs-2026-12-11-1629/ikernel.log): idroid-dns pid 76,
+  // pc 0x10000482c; securityd pid 67, pc 0x100280914.
+  r = fresh(0x10000482c);
+  r.x[16] = 0x1805beb10;
+  r.x[17] = 0x100008148;
+  ok(idroid::isa_emulate_sigill(0xD71F0A11, &r, &kMem) && r.pc == 0x1805beb10,
+     "braa x16, x17 (idroid-dns 8.3) -> pc = x16");
+  r = fresh(0x100280914);
+  r.x[16] = 0x18800800;
+  r.x[17] = 0x10038a1a8;
+  ok(idroid::isa_emulate_sigill(0xD71F0A11, &r, &kMem) && r.pc == 0x18800800,
+     "braa x16, x17 (securityd 8.3) -> pc = x16");
   r = fresh(0x2000);
   r.x[5] = 0x3000;
   ok(idroid::isa_emulate_sigill(0xD73F08A6, &r, &kMem) && r.pc == 0x3000 && r.x[30] == 0x2004,

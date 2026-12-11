@@ -9,6 +9,7 @@
 //
 //   scripts/test-isa-patch.sh   (builds with the host C++ compiler, runs here)
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -685,6 +686,83 @@ void check_patch_reset() {
   munmap(code, 4096);
 }
 
+void check_patch_orig_while_patching() {
+  // The idroid-dns / securityd SIGILL deaths (pf3.8.3, pf3.8.5): a BRAA
+  // site, already patched to BR, faulting again on the stale BRAA in a
+  // core's icache. The handler reads the live word (BR, declines),
+  // then retries with the pre-patch word from isa_patch_orig — which
+  // used to return 0 while the patch was still in flight (state 1):
+  // the original word was only published when the patch COMPLETED
+  // (state 2), but the live word becomes BR at the store, microseconds
+  // earlier (two mprotects + clear_cache still to go). In that window
+  // the retry declines silently, isa_compat declines on the live BR,
+  // and the process dies on a SIGILL it should have survived — with no
+  // log line saying why (the retry-target line only fires when the
+  // target check fails, and the "fallback emulated" line is once per
+  // class, already spent on a RETAA elsewhere).
+  //
+  // The invariant: whenever the live word at a site is the patched
+  // word, isa_patch_orig must already return the original word. A
+  // patcher thread re-patches one BRAA site in a loop while a reader
+  // thread spins sampling (live word, isa_patch_orig) pairs: a sample
+  // with live == BR and orig == 0 is the crash condition, observed
+  // live. The window is microseconds and the reader samples every
+  // ~100 ns, so 500 patches give thousands of chances to observe it;
+  // zero observations with a large patched-sample count is the fix.
+  // Runs after check_patch_table_scale: it resets the table, which
+  // would break that check's used-count expectation.
+  uint8_t* code = static_cast<uint8_t*>(
+      mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED) {
+    ok(false, "patch_orig_while_patching: mmap code");
+    return;
+  }
+  uint64_t site = reinterpret_cast<uint64_t>(code) + 0x100;
+  const uint32_t braa = 0xD71F0A11;  // braa x16, x17 (the crash word)
+  const uint32_t br = 0xD61F0200;    // br x16 (its 1:1 patch)
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> race_seen{0};
+  std::atomic<uint64_t> patched_seen{0};
+  std::thread reader([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      uint32_t live = 0;
+      memcpy(&live, reinterpret_cast<void*>(site), 4);
+      if (live != br) continue;
+      uint32_t orig = idroid::isa_patch_orig(site);
+      if (orig == 0)
+        race_seen.fetch_add(1, std::memory_order_relaxed);
+      else
+        patched_seen.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  // Restore the BRAA before each reset, so the reader never sees a
+  // patched live word with orig == 0 from the reset itself (the reset
+  // only clears the table; the code word is restored here first).
+  for (int i = 0; i < 500; ++i) {
+    memcpy(reinterpret_cast<void*>(site), &braa, 4);
+    idroid::isa_patch_reset();
+    if (!idroid::isa_patch_site(site, braa)) {
+      // A try-lock skip under no contention should not happen; keep
+      // going — the final single-threaded patch below settles it.
+    }
+  }
+  stop.store(true, std::memory_order_relaxed);
+  reader.join();
+  // Settle: one last patch so the site ends patched with its orig.
+  memcpy(reinterpret_cast<void*>(site), &braa, 4);
+  idroid::isa_patch_reset();
+  ok(idroid::isa_patch_site(site, braa), "patch_orig_while_patching: site patches");
+  ok(idroid::isa_patch_orig(site) == braa,
+     "patch_orig_while_patching: orig present after patch");
+  char buf[256];
+  snprintf(buf, sizeof buf,
+           "patch_orig_while_patching: race samples %llu patched samples %llu (want race 0)",
+           (unsigned long long)race_seen.load(), (unsigned long long)patched_seen.load());
+  ok(race_seen.load() == 0 && patched_seen.load() > 0, buf);
+  munmap(code, 4096);
+}
+
 void check_counters() {
   uint64_t before = idroid::isa_patch_total();
   idroid::isa_patch_count(0x1000, 0x9AC23020, true);   // pacga
@@ -706,6 +784,7 @@ int main() {
   check_patch_site();
   check_patch_site_race();
   check_patch_table_scale();
+  check_patch_orig_while_patching();  // resets the table: after the used-count check
   check_counters();
   check_patch_reset();  // last: it clears the table
   printf("isa_patch_test: %d passed, %d failed\n", g_passed, g_failed);

@@ -580,7 +580,8 @@ namespace {
 
 struct PatchEntry {
   std::atomic<uint64_t> pc{0};     // 0 = empty; a slot is bound to its pc for life
-  std::atomic<uint32_t> state{0};  // 0 unpatched, 1 patching, 2 patched
+  std::atomic<uint32_t> state{0};  // 0 unpatched, 1 original published (patch in
+                                   // flight), 2 patched, 3 claiming
   uint32_t orig = 0;               // word the site had when it was patched
   uint32_t patched = 0;            // word written at the site (B or 1:1)
   uint64_t stub = 0;               // arena address of the stub (0 for 1:1)
@@ -931,7 +932,7 @@ const char* class_name(IsaPatchClass cls) {
 // still a no-op stub, so a concurrent in-flight patch during an execve
 // is possible. The race is narrow (a patcher that already claimed a
 // slot while this loop zeroes it) and its outcome is bounded: the
-// entry comes back with pc == 0 and state == 2, and the next claim of
+// entry comes back with pc == 0 and state 1, 2 or 3, and the next claim of
 // that slot reopens it when the live word disagrees — one site stays
 // unpatched, the same class of failure the JIT-rewrite handling in
 // isa_patch_site already tolerates. Without the reset, every exec
@@ -987,8 +988,11 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
     if (read && live == e->patched) return true;
     e->state.store(0, std::memory_order_release);  // code changed, or unreadable: reopen
   }
+  // Claim the site (state 3, "claiming"): only the claimer writes the
+  // original word below, so concurrent patchers of the same site can
+  // never publish different words for it.
   uint32_t expect_state = 0;
-  if (!e->state.compare_exchange_strong(expect_state, 1, std::memory_order_acq_rel)) {
+  if (!e->state.compare_exchange_strong(expect_state, 3, std::memory_order_acq_rel)) {
     return false;  // another thread is patching, or just patched it
   }
   // Re-read the live word: patching a translation of stale code would
@@ -1004,6 +1008,18 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
   }
   e->orig = insn;
   e->cls = (uint8_t)cls;
+  // Publish the original word (state 1) BEFORE the patched word is
+  // stored: a thread faulting on the stale pre-patch word (its icache
+  // still holds it) while this patch is in flight reads the live word
+  // — already the patched one once the store lands — and retries with
+  // the original from isa_patch_orig. Until this fix the original was
+  // only visible at state 2, after the store and the icache flush, so
+  // the retry declined in the window between the store and the flush
+  // and the process died on the SIGILL (idroid-dns / securityd,
+  // pf3.8.3 and pf3.8.5, braa x16, x17 at their __auth_stubs). The
+  // release store pairs with the reader's acquire load of the state,
+  // so the word is visible as soon as state 1 is.
+  e->state.store(1, std::memory_order_release);
   bool ok = false;
   uint32_t one = 0;
   if (isa_patch_one_to_one(insn, &one)) {
@@ -1065,10 +1081,13 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
 uint32_t isa_patch_orig(uint64_t pc) {
   PatchEntry* e = patch_find(pc, false);
   if (e == nullptr) return 0;
-  // Committed (state 2, release store in isa_patch_site) means orig and
-  // patched were written before the state became visible; the acquire
-  // load pairs with that release, so orig is safe to read.
-  if (e->state.load(std::memory_order_acquire) != 2) return 0;
+  // State 1 ("original published") or 2 ("patched") both mean the
+  // original word is visible: it is written before the release store
+  // that makes the state 1, and the acquire load pairs with it. State
+  // 3 ("claiming") means the claimer has not verified the live word
+  // yet, and state 0 means no patch: no original to return.
+  uint32_t state = e->state.load(std::memory_order_acquire);
+  if (state != 1 && state != 2) return 0;
   return e->orig;
 }
 
