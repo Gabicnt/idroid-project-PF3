@@ -655,11 +655,18 @@ func runScanJobs(jobs []scanJob) {
 	wg.Wait()
 }
 
-func applyCodePatches(b []byte) (int, error) {
-	done := 0
+// Applies the code patches to one cache file, and reports which patch
+// addresses it applied (V15): a patch that matches no mapping in this
+// file is not an error here — a multi-file cache keeps each library in
+// one file, so QuartzCore's patches live in exactly one of them — but
+// the caller aggregates the addresses over all files and errors when a
+// patch was applied nowhere in a whole cache, so a patch whose address
+// moved is caught instead of silently skipped.
+func applyCodePatches(b []byte) ([]uint64, error) {
+	applied := []uint64{}
 	mappings, err := plainMappings(b)
 	if err != nil {
-		return done, err
+		return applied, err
 	}
 	for _, p := range codePatches {
 		for _, m := range mappings {
@@ -675,10 +682,10 @@ func applyCodePatches(b []byte) (int, error) {
 			// and write past the end.
 			f := fileBytes{b}
 			if err := f.need(off, 4*uint64(len(p.words))); err != nil {
-				return done, fmt.Errorf("patch at %#x: %w", p.addr, err)
+				return applied, fmt.Errorf("patch at %#x: %w", p.addr, err)
 			}
 			if err := f.need(off, 4*uint64(len(p.expect))); err != nil {
-				return done, fmt.Errorf("patch at %#x: %w", p.addr, err)
+				return applied, fmt.Errorf("patch at %#x: %w", p.addr, err)
 			}
 			same := true
 			for i, w := range p.words {
@@ -687,18 +694,38 @@ func applyCodePatches(b []byte) (int, error) {
 			if !same {
 				for i, w := range p.expect {
 					if have := le.Uint32(b[off+uint64(i)*4:]); have != w {
-						return done, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
+						return applied, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
 				for i, w := range p.words {
 					le.PutUint32(b[off+uint64(i)*4:], w)
 				}
 			}
-			done++
+			applied = append(applied, p.addr)
 			break
 		}
 	}
-	return done, nil
+	return applied, nil
+}
+
+// Every code patch must have landed somewhere (V15): a patch whose
+// address moved out of the cache (a firmware change) used to pass
+// silently, and the guest then ran the unpatched code. `wholeCache`
+// says the directory holds the main cache file: only then is a patch
+// that applied nowhere an error — a single subcache legitimately holds
+// no QuartzCore, so there it is only a warning on stderr, where the
+// panel's fwprep.log keeps it.
+func checkPatchesApplied(applied map[uint64]bool, wholeCache bool) error {
+	for _, p := range codePatches {
+		if applied[p.addr] {
+			continue
+		}
+		if wholeCache {
+			return fmt.Errorf("patch at %#x: address not in any mapping", p.addr)
+		}
+		fmt.Fprintf(os.Stderr, "fwprep: warning: patch at %#x: address not in any mapping\n", p.addr)
+	}
+	return nil
 }
 
 // Options are the host-dependent parts of the preparation.
@@ -935,12 +962,26 @@ func prepareCache(dir string, o Options, opts isaRewriteOptions, progress func(d
 	}
 	runScanJobs(jobs)
 	// Phase 3: code patches, sequential, then unmap.
+	applied := map[uint64]bool{}
+	wholeCache := false
 	for _, mf := range open {
-		if _, err := applyCodePatches(mf.b); err != nil && failure == nil {
+		if filepath.Base(mf.path) == "dyld_shared_cache_arm64e" {
+			wholeCache = true
+		}
+		if got, err := applyCodePatches(mf.b); err != nil && failure == nil {
 			failure = fmt.Errorf("%s: %w", filepath.Base(mf.path), err)
+		} else {
+			for _, addr := range got {
+				applied[addr] = true
+			}
 		}
 		mf.close()
 		report()
+	}
+	if failure == nil && len(open) > 0 {
+		if err := checkPatchesApplied(applied, wholeCache); err != nil {
+			failure = err
+		}
 	}
 	if failure != nil {
 		return failure
@@ -997,6 +1038,7 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 	}
 	patched := 0
 	seen := 0
+	applied := map[uint64]bool{}
 	for _, p := range all {
 		if !cacheFileName.MatchString(filepath.Base(p)) {
 			continue
@@ -1010,7 +1052,10 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 			if _, err := rewriteISA(b, opts); err != nil {
 				return err
 			}
-			_, err := applyCodePatches(b)
+			got, err := applyCodePatches(b)
+			for _, addr := range got {
+				applied[addr] = true
+			}
 			return err
 		}); err != nil {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -1024,6 +1069,21 @@ func patchCache(dir string, opts isaRewriteOptions) error {
 			return fmt.Errorf("no valid shared cache in %s", dir)
 		}
 		return nil // no cache file in the dir: nothing to mark
+	}
+	// (V15) every patch must have landed somewhere in a whole cache, as
+	// in prepareCache above: a patch whose address moved out of the
+	// cache is an error, not a silent skip. A single subcache on its
+	// own legitimately holds no QuartzCore, so there it is only a
+	// warning (see checkPatchesApplied).
+	wholeCache := false
+	for _, p := range all {
+		if filepath.Base(p) == "dyld_shared_cache_arm64e" {
+			wholeCache = true
+			break
+		}
+	}
+	if err := checkPatchesApplied(applied, wholeCache); err != nil {
+		return err
 	}
 	return writeCacheFormatMarker(dir, fmt.Sprintf("patch-only lrcpc=%t", opts.hostLRCPC))
 }
