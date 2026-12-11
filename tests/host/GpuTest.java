@@ -7,6 +7,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -81,6 +84,24 @@ public final class GpuTest {
                 Gpu.restartStorm(new long[]{3000, 4000, 2000}, 5, 61999), true);
         failures += check("storm: five, oldest of last three in 60 s",
                 Gpu.restartStorm(new long[]{3000, 4000, 2000}, 5, 62000), false);
+
+        // The host's arguments: no debug file means -v and the 256 MiB surface
+        // RAM; a debug file keeps its flags and gains the surface RAM unless it
+        // names its own value (which is kept, once).
+        List<String> noFile = Gpu.hostArgs(new ArrayList<>());
+        failures += check("args: empty has -v", noFile.contains("-v"), true);
+        failures += check("args: empty has --surface-ram", noFile.contains("--surface-ram"), true);
+        failures += check("args: empty surface RAM is 256",
+                noFile.get(noFile.indexOf("--surface-ram") + 1), "256");
+        List<String> traced = Gpu.hostArgs(new ArrayList<>(Arrays.asList("--trace")));
+        failures += check("args: --trace kept", traced.contains("--trace"), true);
+        failures += check("args: --trace gains --surface-ram", traced.contains("--surface-ram"), true);
+        failures += check("args: --trace surface RAM is 256",
+                traced.get(traced.indexOf("--surface-ram") + 1), "256");
+        List<String> own = Gpu.hostArgs(new ArrayList<>(Arrays.asList("--surface-ram", "512")));
+        failures += check("args: own value kept", own.get(own.indexOf("--surface-ram") + 1), "512");
+        failures += check("args: no second --surface-ram",
+                own.indexOf("--surface-ram") == own.lastIndexOf("--surface-ram"), true);
 
         if (failures > 0) {
             System.out.println("GpuTest: " + failures + " failures");

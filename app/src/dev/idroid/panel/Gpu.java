@@ -35,6 +35,15 @@ final class Gpu {
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
+    /**
+     * The host's surface RAM, in MiB (gpu/host/gpu-host.cpp's default is the same):
+     * 256 MiB holds 22 full-screen 1170x2532 surfaces, the Home screen and one app's
+     * layers, tiles and front/back buffers at a heavy peak, with room for the surfaces
+     * a burst leaves dying; past it a surface takes a file of its own and the GPU
+     * copies it. 1024 MiB let a burst pin a gigabyte before anything fell back, and
+     * the LMK killed the app instead (pf3.8.8).
+     */
+    static final int SURFACE_RAM_MIB = 256;
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
@@ -147,6 +156,24 @@ final class Gpu {
     }
 
     /**
+     * The host's arguments from the debug file's flags: the flags as given, with
+     * -v where the file gives none, and --surface-ram SURFACE_RAM_MIB unless the
+     * file names its own value (the host takes the last --surface-ram, so an
+     * appended default would silently win over the debug value).
+     */
+    static List<String> hostArgs(List<String> flags) {
+        List<String> args = new ArrayList<>(flags);
+        if (args.isEmpty()) args.add("-v");
+        boolean hasRam = false;
+        for (String f : args) if ("--surface-ram".equals(f)) { hasRam = true; break; }
+        if (!hasRam) {
+            args.add("--surface-ram");
+            args.add(Integer.toString(SURFACE_RAM_MIB));
+        }
+        return args;
+    }
+
+    /**
      * Starts the host once and waits until it listens, or null where there is no host
      * to start or it does not listen in time. The last host's log is kept beside it as
      * gpu-host.log.prev, so a restart does not throw away what the dead host last said.
@@ -175,8 +202,7 @@ final class Gpu {
             // host's options in place of -v (--trace: a line for each command buffer).
             List<String> cmd = new ArrayList<>();
             cmd.add(hostFile.getPath());
-            List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-            if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+            cmd.addAll(hostArgs(Kernel.lines(new File(home, "gpu-host.args"))));
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
