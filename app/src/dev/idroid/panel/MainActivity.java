@@ -163,7 +163,7 @@ public final class MainActivity extends Activity {
                 boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
                 if (CacheFormat.needsRecache(app) && !Kernel.running()) {
                     // The installed cache is an older fwprep's: prepare it again before
-                    // booting, or the boot loops on the FIPS self-test (FirmwareRecache).
+                    // booting, or the boot fails on the stale cache (FirmwareRecache).
                     panel.setStatus(app.getString(R.string.status_reprepare),
                             app.getString(R.string.status_reprepare_detail));
                     if (!recache(app)) {
@@ -208,10 +208,22 @@ public final class MainActivity extends Activity {
      * did not start, or did not finish. The service picks it up (its phase leaves IDLE,
      * or it is already running one); a service that never picks it up is a failure, not
      * a boot on a stale cache.
+     *
+     * A re-prepare already running is joined, not restarted: resetting the phase to
+     * IDLE here would wipe the "picked up" signal while the cryptex downloads (the
+     * phase is RUNNING and the service's recaching() is still null until the fwprep
+     * starts), and the service drops the duplicate intent — so a second onStart
+     * during the download used to fail falsely after 30 s while the download went
+     * on behind it. The completion wait also bails out if the service died, so a
+     * stale RUNNING never hangs the boot: it fails and offers the retry instead.
      */
     private boolean recache(android.content.Context app) {
-        FirmwareRecache.status.phase = FirmwareRecache.Phase.IDLE;
-        DownloadService.startRecache(app);
+        boolean already = FirmwareRecache.status.phase == FirmwareRecache.Phase.RUNNING
+                || DownloadService.recaching();
+        if (!already) {
+            FirmwareRecache.status.phase = FirmwareRecache.Phase.IDLE;
+            DownloadService.startRecache(app);
+        }
         long deadline = android.os.SystemClock.uptimeMillis() + 30_000;
         while (FirmwareRecache.status.phase == FirmwareRecache.Phase.IDLE && !DownloadService.recaching()
                 && android.os.SystemClock.uptimeMillis() < deadline) {
@@ -219,6 +231,7 @@ public final class MainActivity extends Activity {
         }
         if (FirmwareRecache.status.phase == FirmwareRecache.Phase.IDLE && !DownloadService.recaching()) return false;
         while (FirmwareRecache.status.phase == FirmwareRecache.Phase.RUNNING || DownloadService.recaching()) {
+            if (!DownloadService.running() && !DownloadService.recaching()) break;  // service died: retry, don't hang
             panel.setStatus(app.getString(R.string.status_reprepare), SetupActivity.recacheStep(app));
             try { Thread.sleep(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
         }
