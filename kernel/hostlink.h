@@ -26,6 +26,8 @@
 //     sees them bunched, and a finger's speed is taken from the times. 0, and a client
 //     that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
+//   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
+//     down, in the units of a scroll event, about a point each), then zeros;
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
@@ -95,10 +97,10 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kDisconnected } kind;
+  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
   uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down
-  float x, y;     // touch
+  float x, y;     // touch; wheel: y, how far
   uint64_t time_ns;  // touch: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);

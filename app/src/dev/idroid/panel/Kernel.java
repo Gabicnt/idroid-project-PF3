@@ -21,14 +21,16 @@ import java.nio.file.Files;
  */
 final class Kernel {
     private static final String TAG = "iDroid";
+    private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     private static Process process;  // the first ikernel process (launchd), if this app process started it
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
     private Kernel() { }
 
+    /** The directory of the device the app is now (Device): files/ for the phone. */
     static File home(Context c) {
-        return c.getFilesDir();
+        return Device.current(c).home(c);
     }
 
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
@@ -69,9 +71,11 @@ final class Kernel {
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
-        java.util.List<String> gpu = Gpu.start(c, home);  // hardware rendering, where the GPU's host starts
+        // Hardware rendering, where the GPU's host starts.
+        boolean phone = Device.current(c) == Device.PHONE;
+        java.util.List<String> gpu = Gpu.start(c, home);
         cmd.addAll(gpu);
-        if (gpu.isEmpty()) {
+        if (phone && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
@@ -163,6 +167,23 @@ final class Kernel {
             Log.w(TAG, "cannot read " + f, e);
         }
         return args;
+    }
+
+    /**
+     * Makes the app another device: the one that runs is powered off and the choice is kept,
+     * both under boot's lock, so a boot asked for meanwhile (an activity that came back while
+     * the switch ran) waits and then starts the new device, never the old one again, and
+     * never takes the old one's last moments for the new one running.
+     */
+    static synchronized void switchTo(Context c, Device d) {
+        killAll();
+        process = null;
+        // The processes are ending, not ended: until the old system's panel link is gone a
+        // boot would take it for a running system of the new device and start nothing.
+        long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
+        while (panelAnswers() && android.os.SystemClock.uptimeMillis() < deadline)
+            android.os.SystemClock.sleep(50);
+        Device.select(c, d);
     }
 
     /** Powers the phone off: ends every guest process. */

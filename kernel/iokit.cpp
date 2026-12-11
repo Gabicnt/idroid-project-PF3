@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "identity.h"
 #include "iokit.h"
 
 #include <sys/mman.h>
@@ -61,8 +62,10 @@ constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
-// The built-in panel the framebuffer service reports (iPhone14,7).
-constexpr uint32_t kPanelWidth = 1170, kPanelHeight = 2532, kPanelPpi = 460;
+// The built-in panel the framebuffer service reports: the root's device's (identity.h).
+#define kPanelWidth (identity::get().panel_width)
+#define kPanelHeight (identity::get().panel_height)
+#define kPanelPpi (identity::get().panel_ppi)
 bool g_panel_on = true;  // as iBoot leaves it, showing the logo
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
@@ -1369,7 +1372,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  constexpr float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
@@ -1449,6 +1452,31 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
   hid_enqueue(d, &q, sizeof q);
 }
 
+// A wheel's turn is a scroll event along y (a watch's Digital Crown: UIKit makes its wheel
+// event of one). The event's data is an axis event's: the three axes as 16.16 fixed point,
+// as IOHIDEventCreateScrollEvent of this firmware stores them.
+struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;
+};
+static_assert(sizeof(HidScrollEventData) == 28);
+
+void wheel_from_host(HidService& d, float turn) {
+  if (!(turn > -4096.f && turn < 4096.f)) return;
+  struct {
+    HidEventHeader h;
+    HidScrollEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(0);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 6;  // scroll
+  q.e.y = static_cast<int32_t>(turn * 65536.f);
+  hid_enqueue(d, &q, sizeof q);
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
@@ -1471,6 +1499,8 @@ void input_from_host(const hostlink::Input& in) {
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
     if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+  } else if (in.kind == hostlink::Input::kWheel) {
+    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) wheel_from_host(*d, in.y);
   }
 }
 
@@ -2055,7 +2085,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel of iPhone14,7: 1170 x 2532 at 460 ppi. Everything else answers
+        // The panel (iPhone14,7's is 1170 x 2532 at 460 ppi). Everything else answers
         // success with zeros.
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
           oscal[0] = kPanelWidth;

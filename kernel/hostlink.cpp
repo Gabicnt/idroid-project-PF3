@@ -51,6 +51,7 @@ constexpr uint32_t kTileMagic = 0x54464449;   // 'IDFT' (tile damage, see hostli
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
+constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kTakesTilesMagic = 0x4C544449;  // 'IDTL'
@@ -116,6 +117,9 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kWheelMagic) {
+      in.kind = Input::kWheel;
+      memcpy(&in.y, &w[0], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;

@@ -16,7 +16,7 @@ import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
 
 /**
- * The iPhone that runs on this device: boots it (Kernel) and shows its screen, on the whole
+ * The iPhone (or the Apple Watch: Device) that runs on this device: boots it (Kernel) and shows its screen, on the whole
  * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
@@ -30,7 +30,18 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private HomeReady homeReady;
     private VerboseLogView verboseView;  // the boot log over the splash, where the setting is on
-    private final java.util.concurrent.atomic.AtomicBoolean booting = new java.util.concurrent.atomic.AtomicBoolean();    private final Runnable reapplyImmersive = () -> {
+    private final java.util.concurrent.atomic.AtomicBoolean booting = new java.util.concurrent.atomic.AtomicBoolean();
+    private boolean watch;
+
+    /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
+    private android.view.View withWatchCase(PanelView panel) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(panel);
+        all.addView(new WatchCase(this, panel, () -> link));
+        return all;
+    }
+
+    private final Runnable reapplyImmersive = () -> {
         if (!hasWindowFocus() || isFinishing() || isInMultiWindowMode()) return;
         if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
         applyImmersiveMode();
@@ -53,6 +64,10 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel);
         panel.setLink(link);
+        watch = Device.current(this) == Device.WATCH;
+        // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
+        if (!watch) homeReady = new HomeReady(this, panel);
+        if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
         // The verbose boot log: the splash's button turns it on, and iOS's word that
@@ -139,8 +154,8 @@ public final class MainActivity extends Activity {
         }
         int usage;
         switch (e.getKeyCode()) {
-            case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
-            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
+            case KeyEvent.KEYCODE_VOLUME_UP: usage = watch ? PanelLink.USAGE_HOME : PanelLink.USAGE_VOLUME_UP; break;
+            case KeyEvent.KEYCODE_VOLUME_DOWN: usage = watch ? PanelLink.USAGE_POWER : PanelLink.USAGE_VOLUME_DOWN; break;
             default: return super.dispatchKeyEvent(e);
         }
         if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
@@ -305,7 +320,7 @@ public final class MainActivity extends Activity {
                 }
                 panel.clearRetry();
                 Kernel.State state = Kernel.boot(app);
-                homeReady.start();  // after the boot: a new one has removed what the last said
+                if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
                 if (state == Kernel.State.FAILED)
                     panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
                 else if (first)
@@ -380,7 +395,7 @@ public final class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         sound.stop();
         link.stop();
-        homeReady.stop();
+        if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel);
         panel.setLink(link);
         super.onStop();

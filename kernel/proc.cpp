@@ -6,6 +6,7 @@
 #include "bsd.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -274,7 +275,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // plus its own previous images' entries forever, and the patch table
   // filled up through inheritance alone (pf3.8.3 boot).
   isa_patch_reset();
-  loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
+  loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(path_buf, &exe)) {
@@ -544,7 +545,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (pa) {
     int count;
     if (!guestmem::copyin(&count, pa + 4, 4)) return trap::Sys::fail(d::EFAULT_);
-    for (int i = 0; i < count && i < 64; ++i) {
+    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
       uint8_t act[24];
       if (!guestmem::copyin(act, pa + 8 + i * 24, sizeof act)) return trap::Sys::fail(d::EFAULT_);
       int type, which;
@@ -803,7 +804,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
 uint32_t persona_of_pid(int32_t pid) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->persona : kNoPersona;
+  if (!p) return kNoPersona;
+  if (p->persona == kNoPersona && !identity::phone()) return kSystemPersona;
+  return p->persona;
 }
 
 bool cred_of_pid(int32_t pid, Cred* out) {

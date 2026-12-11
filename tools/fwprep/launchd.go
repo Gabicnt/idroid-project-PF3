@@ -371,10 +371,11 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("unmarshal launchd.plist: %w", err)
 	}
 
-	pruneLaunchdDoc(doc)
+	watch := isWatch(root)
+	pruneLaunchdDocFor(doc, watch)
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
-	// without them, whatever happens after this.
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
+	// without them, whatever happens after this. (They are built for the phone's system.)
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
 		ownJobs(root, lds)
 	}
 
@@ -388,10 +389,61 @@ func pruneLaunchdCache(root string) error {
 	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
 }
 
-func pruneLaunchdDoc(doc map[string]any) {
+// On a watch the system application is Carousel, and the daemons that keep a phone in
+// touch with its watch are the watch's own: they stay.
+var watchKeepLabels = map[string]bool{
+	"com.apple.Carousel": true,
+}
+var watchOwnLabels = map[string]bool{
+	"com.apple.nanoprefsyncd.2":            true,
+	"com.apple.wcd":                        true,
+	"com.apple.pairedsyncd":                true,
+	"com.apple.bulletindistributord":       true,
+	"com.apple.nanophone":                  true,
+	"com.apple.companioninferenceserviced": true,
+	"com.apple.nanotimekitcompaniond":      true,
+	"com.apple.watchpresenced":             true,
+}
+
+// Disabled on a watch only: healthlited asserts the Mach timebase is the Apple chips' 125/3,
+// and here the guest reads the host's counter, whose rate is the host's.
+var watchDisabledLabels = []string{
+	"com.apple.healthlited",
+}
+
+// isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
+func isWatch(root string) bool {
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
+	if err != nil {
+		return false
+	}
+	var sv struct{ ProductName string }
+	if _, err := plist.Unmarshal(b, &sv); err != nil {
+		return false
+	}
+	return sv.ProductName == "Watch OS"
+}
+
+// disabledLabels are the labels disabled on the root's kind of device.
+func disabledLabels(watch bool) []string {
+	if !watch {
+		return launchdDisabledLabels
+	}
+	var out []string
+	for _, l := range launchdDisabledLabels {
+		if !watchOwnLabels[l] {
+			out = append(out, l)
+		}
+	}
+	return append(out, watchDisabledLabels...)
+}
+
+func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
+
+func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
-		disabled := make(map[string]bool, len(launchdDisabledLabels))
-		for _, l := range launchdDisabledLabels {
+		disabled := map[string]bool{}
+		for _, l := range disabledLabels(watch) {
 			disabled[l] = true
 		}
 		for key, rawJob := range lds {
@@ -400,7 +452,7 @@ func pruneLaunchdDoc(doc map[string]any) {
 				continue
 			}
 			label, _ := job["Label"].(string)
-			if launchdCoreKeepLabels[label] {
+			if launchdCoreKeepLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
 			if disabled[label] {
@@ -440,6 +492,9 @@ func installerJob() map[string]any {
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
+	if isWatch(root) {
+		return nil // iDroid's daemons are built for the phone's system
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if os.IsNotExist(err) {
@@ -509,10 +564,13 @@ func jobCmd(args []string) error {
 	// install. The disabled overrides first, then the cache, which is made again from .orig
 	// with iDroid's jobs in it and stamped only once written (pruneLaunchdCache does nothing
 	// where the stamp is this version): a step that fails leaves the next run to finish it.
-	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil {
+	if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root)); err != nil {
 		return err
 	}
 	if err := pruneLaunchdCache(*root); err != nil {
+		return err
+	}
+	if err := refreshWatchCachePatches(*root); err != nil {
 		return err
 	}
 	return ensureOwnJobs(*root)

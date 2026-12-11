@@ -41,6 +41,13 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
+        if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
+            // fwprep's part of an update all the same: its daemon lists and the cache's code
+            // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
+            daemonJobs(c, root);
+            registry(c, root);
+            return;
+        }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
         daemonJobs(c, root);
@@ -123,7 +130,7 @@ final class GuestFiles {
     private static void registry(Context c, File root) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (!fwprep.exists()) return;
-        File tree = new File(FirmwareDownload.dir(c), "DeviceTree.d27ap.im4p");
+        File tree = new File(FirmwareDownload.dir(c), Device.current(c).deviceTree());
         java.util.List<String> cmd = new java.util.ArrayList<>(
                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
         if (tree.exists()) cmd.add(tree.getPath());

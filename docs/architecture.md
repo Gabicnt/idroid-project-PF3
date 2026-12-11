@@ -77,6 +77,34 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    never the system image; a local IPSW works too (`fwprep recache -local-ipsw`). Bump
    `cacheFormatVersion` (and `CacheFormat.CURRENT_FORMAT`) whenever the prepared bytes change.
 
+### A second device: Apple Watch (experimental)
+
+`fwprep install -device Watch7,1` makes a root out of watchOS 27.2 (24S118) for an Apple
+Watch Series 9 the same way. What differs is the firmware's, and fwprep and ikernel take it
+from the firmware, not from a switch:
+
+- **No OS cryptex.** The shared cache is on the System volume; `ikernel` looks for it in
+  the cryptex first and then there. The code patches are chosen by the cache's UUID.
+- **Identity.** `fwprep registry` writes `System/Library/Caches/idroid/identity` (model,
+  board, system version, panel) beside the registry for a root that is not the phone's;
+  `ikernel` answers `sysctl` and sizes the framebuffer from it, and is the phone without it.
+- **No personas.** A watch's `launchd` spawns nothing into a persona; a process without one
+  is in the system persona there.
+- **Carousel, not SpringBoard**, is kept in the job cache; setup (pairing with a phone) is
+  skipped with the firmware's own `ForceNoBuddy`.
+
+The watch's faces need Metal (without a device NanoTimeKit shows a fallback face): the watch
+draws through the GPU's host as the phone does, where the host takes the phone's GPU, with the
+Metal bundle linked once more for watchOS (`scripts/build-gpu.sh`, `gpu/bundle/compat/watch`);
+on the CPU elsewhere. It is told it runs on its battery (a watch that charges shows Nightstand
+mode when left alone) unless Settings says it is on its charger.
+
+In the app, `Device` names the two devices; the watch's root, firmware and logs are under
+`files/watch/`, the phone's where they always were, and the settings switch between them
+(one runs at a time). The watch's panel is drawn a whole number of times its
+own pixels inside a case (`WatchCase`), whose Digital Crown turns under a finger: the panel
+link's `IDCR` message, which ikernel hands on as a scroll event.
+
 ## Hardware rendering
 
 On devices with a supported Vulkan driver, Metal commands go through

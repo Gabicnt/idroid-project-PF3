@@ -60,8 +60,13 @@ fi
 if [ -d build/gpu/bundle/reims-graphics.bundle ]; then
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
+  # The watch's (build-gpu.sh bundle), where it is built.
+  if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-watch"
+    cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
+  fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
   # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
   # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
   if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then

@@ -32,7 +32,9 @@ final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
     private static final String SOCKET = "@dev.idroid.panel.gpu";
+    /** The Metal bundle: the phone's, and the same marked as watchOS's for the watch. */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
+    private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     /**
@@ -197,7 +199,8 @@ final class Gpu {
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
-            int installed = installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
+            int installed = installBundle(c, Device.current(c) == Device.WATCH ? WATCH_BUNDLE : BUNDLE,
+                    new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             if (installed == 0) {
                 // The package carries no Metal bundle: the loader would still
                 // restore the Metal compositor, and the window server would
@@ -425,9 +428,9 @@ final class Gpu {
     }
 
     /** The bundle's files out of the package into `to`, where they differ. */
-    private static int installBundle(Context c, File to) throws IOException {
+    private static int installBundle(Context c, String from, File to) throws IOException {
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
-            return installBundle(apk, to);
+            return installBundle(apk, from, to);
         }
     }
 
@@ -436,12 +439,12 @@ final class Gpu {
      * returns how many are in place. Zero means the package carries no bundle
      * at all — the caller must not start the GPU's host on that.
      */
-    static int installBundle(ZipFile apk, File to) throws IOException {
+    static int installBundle(ZipFile apk, String from, File to) throws IOException {
         int installed = 0;
         for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
             ZipEntry e = all.nextElement();
-            if (e.isDirectory() || !e.getName().startsWith(BUNDLE)) continue;
-            File f = new File(to, e.getName().substring(BUNDLE.length()));
+            if (e.isDirectory() || !e.getName().startsWith(from)) continue;
+            File f = new File(to, e.getName().substring(from.length()));
             if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
             f.getParentFile().mkdirs();
             try (InputStream in = apk.getInputStream(e)) {

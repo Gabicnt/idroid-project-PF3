@@ -24,9 +24,9 @@ import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 
 /**
- * The firmware, from Apple's servers: of the IPSW (a zip archive, 11.4 GB) only the members
- * iDroid uses, read with byte ranges: the System volume's image, the OS cryptex's (the
- * shared cache) and the phone's device tree. Each goes to files/firmware/NAME.part, from
+ * The firmware, from Apple's servers: of the IPSW (a zip archive, the phone's 11.4 GB) only
+ * the members iDroid uses, read with byte ranges: the System volume's image, the OS cryptex's
+ * (the shared cache; a watch has none) and the device tree. Which they are is the Device's. Each goes to files/firmware/NAME.part, from
  * where it stopped, until it is whole; then its CRC (the zip's) is checked and it is
  * renamed NAME. Run by DownloadService; the guide shows `status`.
  */
@@ -50,6 +50,11 @@ final class FirmwareDownload {
     private static final long[] SIZES = {51588L, CRYPTEX_SIZE, 8388608000L};
     static final long TOTAL = SIZES[0] + SIZES[1] + SIZES[2];
 
+    /** What is downloaded of the firmware of the device the app is now (Device has its members). */
+    static long total(Context c) {
+        return Device.current(c).downloadTotal();
+    }
+
     enum Phase { IDLE, CONNECTING, DOWNLOADING, WAITING, VERIFYING, PAUSED, DONE, FAILED }
 
     /** What the guide and the notification show; written by the download's thread. */
@@ -65,6 +70,7 @@ final class FirmwareDownload {
     static final Status status = new Status();
 
     private final Context context;
+    private final Device device;  // whose firmware this downloads
     private volatile boolean stopped;
     private volatile HttpURLConnection current;
     private String etag;
@@ -72,6 +78,7 @@ final class FirmwareDownload {
 
     FirmwareDownload(Context c) {
         context = c.getApplicationContext();
+        device = Device.current(context);
     }
 
     static File dir(Context c) {
@@ -88,7 +95,7 @@ final class FirmwareDownload {
     }
 
     static boolean downloaded(Context c) {
-        for (String m : MEMBERS) if (!file(c, m).exists()) return false;
+        for (String m : Device.current(c).members) if (!file(c, m).exists()) return false;
         return true;
     }
 
@@ -100,12 +107,12 @@ final class FirmwareDownload {
     /** How much is on the device: what the guide shows before a download starts again. */
     static long have(Context c) {
         long n = 0;
-        for (String m : MEMBERS) n += file(c, m).exists() ? sizeOf(m) : part(c, m).length();
+        for (String m : Device.current(c).members) n += file(c, m).exists() ? sizeOf(c, m) : part(c, m).length();
         return n;
     }
 
     static void delete(Context c) {
-        for (String m : MEMBERS) {
+        for (String m : Device.current(c).members) {
             file(c, m).delete();
             part(c, m).delete();
         }
@@ -113,8 +120,9 @@ final class FirmwareDownload {
         status.done = 0;
     }
 
-    private static long sizeOf(String member) {
-        for (int i = 0; i < MEMBERS.length; i++) if (MEMBERS[i].equals(member)) return SIZES[i];
+    private static long sizeOf(Context c, String member) {
+        Device d = Device.current(c);
+        for (int i = 0; i < d.members.length; i++) if (d.members[i].equals(member)) return d.sizes[i];
         throw new IllegalArgumentException(member);
     }
 
@@ -271,15 +279,15 @@ final class FirmwareDownload {
                 }
                 e += 4 + len;
             }
-            for (int i = 0; i < MEMBERS.length; i++)
-                if (MEMBERS[i].equals(m.name)) {
-                    if (m.compressedSize != SIZES[i] || (m.method != 0 && m.method != 8))
+            for (int i = 0; i < device.members.length; i++)
+                if (device.members[i].equals(m.name)) {
+                    if (m.compressedSize != device.sizes[i] || (m.method != 0 && m.method != 8))
                         throw new Failed(m.name + " is not as expected", false);
                     plan.add(m);
                 }
             p += 46 + nameLen + extraLen + commentLen;
         }
-        if (plan.size() != MEMBERS.length) throw new Failed("the archive lacks members iDroid needs", false);
+        if (plan.size() != device.members.length) throw new Failed("the archive lacks members iDroid needs", false);
         // The smallest first: what goes wrong with the archive shows in seconds, not after gigabytes.
         java.util.Collections.sort(plan, (x, y) -> Long.compare(x.compressedSize, y.compressedSize));
         for (Member m : plan) {
@@ -415,7 +423,7 @@ final class FirmwareDownload {
     /** A range of the archive, `from` to `to` inclusive; from < 0: the last -from bytes. */
     private HttpURLConnection open(long from, long to) throws IOException {
         if (stopped) throw new Stopped();
-        HttpURLConnection c = (HttpURLConnection) new URL(URL_IPSW).openConnection();
+        HttpURLConnection c = (HttpURLConnection) new URL(device.ipswUrl).openConnection();
         current = c;
         c.setConnectTimeout(20000);
         c.setReadTimeout(30000);
@@ -434,7 +442,7 @@ final class FirmwareDownload {
         String range = c.getHeaderField("Content-Range");
         if (range != null && range.contains("/")) {
             String total = range.substring(range.indexOf('/') + 1).trim();
-            if (!total.equals("*") && Long.parseLong(total) != IPSW_SIZE)
+            if (!total.equals("*") && Long.parseLong(total) != device.ipswSize)
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
         }
         if (etag == null) etag = c.getHeaderField("ETag");

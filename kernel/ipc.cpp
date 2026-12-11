@@ -2626,7 +2626,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       // this stack array. Reply still fails loud with MIG_BAD_ARGUMENTS past
       // the buffer, so the rsize check below is only a last resort.
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
-      uint8_t reply[8192];
+      uint8_t reply[8192];  // PF3's V3 size already covers the 4096-byte inband reply (4608) upstream raised this for
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);

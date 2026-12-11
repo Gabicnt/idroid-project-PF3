@@ -31,6 +31,9 @@ bool in_codekeep_image(uint64_t pc);
 
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
+// The guest directory of the firmware's shared cache (the OS cryptex's, or the System
+// volume's where the firmware has no cryptex).
+const char* shared_cache_dir();
 void map_shared_cache(const char* guest_dir);
 
 // Draws the per-boot boothash seed (once per ikernel boot; the value is

@@ -75,7 +75,9 @@ jobs:
       - uses: actions/cache@v6
         id: bundle
         with:
-          path: build/gpu/bundle/reims-graphics.bundle
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
           key: bundle-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
 
       - name: GPU sources
