@@ -2495,6 +2495,19 @@ index b47f824f56d0ebb5174aa571c8bcfbf1de880d59..da427cd13e8d0c1de523cac6d5960ed8
      ExtendedUnormBlend {
          source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
          alpha_operation,
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..0b1a25faf37a93119c138235507385a076be5486 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2423;
++pub const SEMANTICS_VERSION: u32 = 2424;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
 index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..2a511d25b959775992716d81a05cf04b01f4e478 100644
 --- a/crates/metal2vulkan/src/lower/fragment/color.rs
@@ -2774,10 +2787,10 @@ index f37f4fb175114f045b312c975834bca84a998ac7..f20a1ab00efb5d465d505f3a306fdb71
          crate::pipeline::color_writes::word_colors(d.color_attachments, d.alpha_to_coverage, p);
      if v.input_attachments {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab6a681cc1 100644
+index 422325999c73cb9b265c82d70b9346b59225380d..ff63ba962cf4fee08fe154009d24f2cc52342fa2 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -156,9 +156,60 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
+@@ -156,9 +156,63 @@ pub(crate) fn folds(pf: PixelFormat, f: BlendFactor) -> bool {
      factor_value(pf, f, false, 0.0, 0.0).is_some()
  }
  
@@ -2787,7 +2800,10 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
 +/// blending is unavailable for this pipeline shape (the device lacks `dualSrcBlend`, `index`
 +/// reaches `maxFragmentDualSrcAttachments`, or the pipeline attaches more than
 +/// `maxFragmentDualSrcAttachments` color attachments, so a fragment shader writing more than that
-+/// limit would violate `VUID-RuntimeSpirv-Fragment-06427`).
++/// limit would violate `VUID-RuntimeSpirv-Fragment-06427`), and whenever the pipeline attaches
++/// more than one: the alpha lane gives these factors exactly, with no second output, and a
++/// driver that reports dual-source blending for several attachments need not compile it (the
++/// Mali-G715's compiler crashes on Core Animation's three-attachment passes).
 +pub(crate) fn bgr10_uses_first_alpha(
 +    index: u32,
 +    colors: &[Option<ColorAttachmentDescriptor>],
@@ -2801,7 +2817,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
 +    }
 +    let max = u64::from(p.fields().limits.max_fragment_dual_src_attachments);
 +    let count = colors.iter().flatten().count() as u64;
-+    !p.fields().fragment.dual_src_blend || u64::from(index) >= max || count > max
++    !p.fields().fragment.dual_src_blend || u64::from(index) >= max || count > max || count > 1
 +}
 +
 +/// Whether `BGR10_XR` attachment `index` of `colors` on `p` actually writes clamped source alpha
@@ -2840,7 +2856,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      use vk::BlendFactor as V;
      use BlendFactor as F;
      // The color plane reads the source's alpha from the first output's alpha lane, and no
-@@ -175,6 +226,8 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
+@@ -175,6 +229,8 @@ fn read(pf: PixelFormat, f: BlendFactor, alpha: bool) -> Option<Read> {
      Some(match f {
          F::Zero => Read::Constant(V::ZERO),
          F::One => Read::Constant(V::ONE),
@@ -2849,7 +2865,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
          F::SourceAlpha => Read::Synthesized(true, false),
          F::OneMinusSourceAlpha => Read::Synthesized(true, true),
          // An alpha term's source color factor is the source's alpha.
-@@ -218,7 +271,11 @@ fn weighs(op: BlendOperation) -> bool {
+@@ -218,7 +274,11 @@ fn weighs(op: BlendOperation) -> bool {
  /// Where Vulkan reads the destination factors of Metal's blend `b` at an attachment of `pf`,
  /// the color term's and `BGRA10_XR`'s alpha term's (a term whose operation takes no factor reads
  /// none: one), and Vulkan's operations; `None` where the blend is not covered (the module docs).
@@ -2862,7 +2878,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      let rgb_op = operation(b.rgb_operation)?;
      // `BGR10_XR` stores no alpha: its alpha terms are not Metal's to blend.
      let alpha_op = match four(pf) {
-@@ -237,7 +294,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+@@ -237,7 +297,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
          if !folds(pf, src) {
              return None;
          }
@@ -2871,7 +2887,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      }
      Some((out, [rgb_op, alpha_op]))
  }
-@@ -245,7 +302,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
+@@ -245,7 +305,7 @@ fn reads(pf: PixelFormat, b: &ExtendedUnormBlend) -> Option<([Read; 2], [vk::Ble
  /// Whether link blends an attachment of `pf` under Metal's blend `b` (the module docs): its
  /// factors and operations are covered. A blend a device lacks the features for is not told apart.
  pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
@@ -2880,7 +2896,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
  }
  
  /// The value of `X`, the source term the function writes ([`window_holds`]), of Metal's source
-@@ -334,9 +391,21 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
+@@ -334,9 +394,21 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
  /// is Metal's (naming `FormatCause::TwoPlaneBlend` for `RGB10A8_2P_XR10`),
  /// `Unsupported{DualSourceBlending, Feature(DualSrcBlend)}` where a second output gives it and
  /// the device has no dual-source blending, and the descriptor's own errors.
@@ -2902,7 +2918,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
  ) -> Result<Option<ExtendedBlend>, Error> {
      use vk::BlendFactor as V;
      // Metal 4's placeholders resolve to their slot's own default first.
-@@ -355,7 +424,7 @@ pub(crate) fn extended_blend(
+@@ -355,7 +427,7 @@ pub(crate) fn extended_blend(
          return Err(refused());
      }
      let b = ExtendedUnormBlend::of(a);
@@ -2911,7 +2927,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      let synthesized = reads.iter().any(|r| matches!(r, Read::Synthesized(..)));
      let factor = |r: Read| match r {
          Read::Constant(v) => v,
-@@ -366,21 +435,27 @@ pub(crate) fn extended_blend(
+@@ -366,21 +438,27 @@ pub(crate) fn extended_blend(
          Read::Alpha(false) => V::SRC_ALPHA,
          Read::Alpha(true) => V::ONE_MINUS_SRC_ALPHA,
      };
@@ -2946,7 +2962,7 @@ index 422325999c73cb9b265c82d70b9346b59225380d..5ed222d84130833d6a40b745d81bd2ab
      };
      if state.reads_second_output() && !p.fields().fragment.dual_src_blend {
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
-index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..dd50a18249c8ec41abb1d11b6baf6becb3d7c49b 100644
+index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..564ebcf796019b3cd8fab4e64785077f910ddc50 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
 @@ -122,7 +122,7 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
@@ -2958,7 +2974,7 @@ index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..dd50a18249c8ec41abb1d11b6baf6bec
                          assert!(refused, "{what}: uncovered");
                          counted[0] += 1;
                          continue;
-@@ -343,3 +343,78 @@ fn two_plane_blends_split_between_the_planes() {
+@@ -343,3 +343,89 @@ fn two_plane_blends_split_between_the_planes() {
      let e = plane_blend(&two_plane(F::One, F::Source1Alpha, O::Add), &p).expect_err("second");
      assert!(two_plane_refusal(&e), "{e}");
  }
@@ -2989,6 +3005,17 @@ index 451c00c5c27651fa85a4c6020b3c8a63e1a61c95..dd50a18249c8ec41abb1d11b6baf6bec
 +    // Single BGR10_XR attachment on a dual-source profile keeps dual-source blending.
 +    let single = [Some(bgr)];
 +    assert!(!bgr10_uses_first_alpha(0, &single, &p));
++
++    // Two attachments, within a driver's reported limit, still take the first alpha: a driver
++    // reporting dual-source blending for several attachments need not compile it (Mali-G715).
++    let mut wide = p.clone();
++    wide.edit(|f| f.limits.max_fragment_dual_src_attachments = 8);
++    let two = [
++        Some(bgr),
++        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
++    ];
++    assert!(bgr10_uses_first_alpha(0, &two, &wide));
++    assert!(!bgr10_uses_first_alpha(0, &single, &wide));
 +
 +    // Three-attachment pass (e.g. CoreGraphics [BGR10_XR, RGBA16Float, R32Float]) exceeds
 +    // max_dual_src_attachments = 1 and switches to first_alpha.
