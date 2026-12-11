@@ -894,25 +894,9 @@ std::atomic<int> g_ulock_waiters_lock{0};
 }  // namespace
 
 // ---- shared BSD helpers (kernel/bsd.h) ------------------------------------
-// Defined here, after the anonymous namespace above: disk_node and
-// dev_stubs_forget live in it, and stay visible in this scope past its
+// Defined inline in bsd.h, after the anonymous namespace above: disk_node
+// and dev_stubs_forget live in it, and stay visible in this scope past its
 // closing brace.
-
-bool is_stub_device(const char* host_path) {
-  return host_path && (!strcmp(host_path, hostlink::kAudioDevice) ||
-                       !strcmp(host_path, hostlink::kFseventsDevice));
-}
-
-void stub_stat(struct stat* st, const char* host_path) {
-  *st = {};
-  st->st_mode = S_IFCHR | 0666;
-  st->st_nlink = 1;
-  // Distinct fake device numbers: the audio speaker and the fsevents stub.
-  // (dev_t, old Linux encoding: major in the high byte, minor in the low.)
-  st->st_rdev = (0xE0u << 8) | (!strcmp(host_path, hostlink::kAudioDevice) ? 1u : 2u);
-  st->st_ino = 0x400 + (!strcmp(host_path, hostlink::kAudioDevice) ? 1 : 2);
-  st->st_blksize = 4096;
-}
 
 int open_host_path(const char* host_path, int dflags, int mode) {
   int lflags = idroid::darwin::open_flags_to_linux(dflags);

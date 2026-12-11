@@ -45,6 +45,12 @@ bool surface_ram(int*, uint64_t*) { return false; }
 void surface_lock(uint32_t, bool) {}
 bool surface_gone(uint32_t) { return true; }
 }  // namespace gpu
+namespace proc {
+// The lossless-format refusal logs the requesting program; the test
+// never takes that path, but the symbols must link.
+int32_t self_pid() { return 1; }
+}  // namespace proc
+char g_exe_path[1024] = {};
 namespace vm {
 uint64_t allocate(uint64_t, uint64_t, uint64_t) { return 0; }
 void release(uint64_t, uint64_t) {}
