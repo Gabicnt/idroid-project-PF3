@@ -69,9 +69,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final RectF screen = new RectF();
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint retryFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint retryBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint retryTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
     private boolean waking;            // main thread: the touch under way is the side button
     private volatile String status = "", statusDetail = "";  // none for an ordinary boot
+    // Guarded by lock: the retry the panel offers on a failed re-prepare (MainActivity):
+    // its label, what a tap runs, and where it is drawn (null: none offered).
+    private String retryLabel;
+    private Runnable retryAction;
+    private float[] retryBounds;  // {left, top, right, bottom}, in this view's pixels
     private PanelLink link;
     private PanelShm shm;  // the memfd reader, where the kernel offers one
 
@@ -91,6 +99,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
+        retryFillPaint.setColor(Color.rgb(0x3a, 0x3a, 0x3a));
+        retryBorderPaint.setColor(Color.rgb(0x88, 0x88, 0x88));
+        retryBorderPaint.setStyle(Paint.Style.STROKE);
+        retryBorderPaint.setStrokeWidth(2);
+        retryTextPaint.setColor(Color.WHITE);
+        retryTextPaint.setTextAlign(Paint.Align.CENTER);
         java.util.Arrays.fill(pointerOfFinger, -1);
     }
 
@@ -99,6 +113,60 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         status = line;
         statusDetail = detail;
         draw();
+    }
+
+    /**
+     * Offers a retry on the panel, under the status: a button with `label`, a tap on
+     * which runs `action` (MainActivity's boot again). Any thread.
+     */
+    void setRetry(String label, Runnable action) {
+        synchronized (lock) {
+            retryLabel = label;
+            retryAction = action;
+        }
+        draw();
+    }
+
+    /** Takes the retry off the panel. Any thread. */
+    void clearRetry() {
+        synchronized (lock) {
+            retryLabel = null;
+            retryAction = null;
+            retryBounds = null;
+        }
+        draw();
+    }
+
+    /**
+     * The retry button's bounds, from the panel's width, the detail line's y and the
+     * label's width: centered under the detail, with room to tap. Pure, so the host
+     * test can check it (PanelViewTest).
+     */
+    static float[] retryBounds(float width, float centerX, float detailY, float labelWidth) {
+        float padX = width * 0.03f, padY = width * 0.02f;
+        float w = labelWidth + 2 * padX, h = width * 0.04f + 2 * padY;
+        float top = detailY + width * 0.05f;
+        return new float[] {centerX - w / 2, top, centerX + w / 2, top + h};
+    }
+
+    /** Whether (x, y) is on the retry button. Pure, so the host test can check it. */
+    static boolean insideBounds(float x, float y, float[] bounds) {
+        return bounds != null && x >= bounds[0] && x <= bounds[2] && y >= bounds[1] && y <= bounds[3];
+    }
+
+    /** A tap on the retry button runs it (once) and takes it off the panel. Main thread. */
+    private boolean tryRetry(float x, float y) {
+        Runnable action;
+        synchronized (lock) {
+            if (!insideBounds(x, y, retryBounds)) return false;
+            action = retryAction;
+            retryLabel = null;
+            retryAction = null;
+            retryBounds = null;
+        }
+        draw();
+        if (action != null) action.run();
+        return true;
     }
 
     void setLink(PanelLink link) {
@@ -281,9 +349,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             textPaint.setTextSize(screen.width() * 0.045f);
             c.drawText(status, screen.centerX(), y, textPaint);
             textPaint.setTextSize(screen.width() * 0.03f);
-            c.drawText(statusDetail, screen.centerX(), y + screen.width() * 0.07f, textPaint);
+            float detailY = y + screen.width() * 0.07f;
+            c.drawText(statusDetail, screen.centerX(), detailY, textPaint);
+            drawRetry(c, detailY, told);
         }
         c.restoreToCount(saved);
+    }
+
+    /**
+     * The retry button under the detail, where setRetry offered one; its bounds kept
+     * for the touch. Nothing where none was offered (its old bounds cleared, so a
+     * stale button is never tappable). Holds lock.
+     */
+    private void drawRetry(Canvas c, float detailY, float told) {
+        if (retryLabel == null) {
+            retryBounds = null;
+            return;
+        }
+        retryTextPaint.setTextSize(screen.width() * 0.04f);
+        float labelWidth = retryTextPaint.measureText(retryLabel);
+        retryBounds = retryBounds(screen.width(), screen.centerX(), detailY, labelWidth);
+        float[] b = retryBounds;
+        int alpha = (int) (200 * told);
+        retryFillPaint.setAlpha(alpha);
+        retryBorderPaint.setAlpha(alpha);
+        retryTextPaint.setAlpha(alpha);
+        float r = screen.width() * 0.02f;
+        c.drawRoundRect(b[0], b[1], b[2], b[3], r, r, retryFillPaint);
+        c.drawRoundRect(b[0], b[1], b[2], b[3], r, r, retryBorderPaint);
+        Paint.FontMetrics fm = retryTextPaint.getFontMetrics();
+        c.drawText(retryLabel, screen.centerX(), (b[1] + b[3]) / 2 - (fm.ascent + fm.descent) / 2, retryTextPaint);
     }
 
     // ---- the link (its reader thread) ----
@@ -535,6 +630,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onTouchEvent(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
+        // A tap on the retry button (a failed re-prepare) runs it; it is checked
+        // before the animation below, which takes every other touch.
+        if (action == MotionEvent.ACTION_DOWN && tryRetry(e.getX(), e.getY())) return true;
         synchronized (lock) {
             if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
