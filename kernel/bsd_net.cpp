@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bsd_net.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "guestmem.h"
@@ -638,6 +639,24 @@ Sys resolve4(const uint64_t* a) {
   close(fd);
   if (!guestmem::copyout(a[3], len)) return Sys::fail(d::EFAULT_);
   return Sys::ok();
+}
+
+// A guest path that names a Unix socket bound by this boot (V5) has no file
+// in the guest fs: the socket file lives on the host under the boot's shared
+// directory, named by the hash of the resolved guest path. Path operations
+// on it (chmod, unlink) must act on the host file, or they fail with ENOENT
+// even though the socket is bound — launchd asserts on exactly that when it
+// sets up its system logger socket (chmod 0666, then unlink on failure).
+// True (and host_out, a path::kMax buffer, filled) only when the host socket
+// file exists and is a socket; otherwise the caller keeps the guest-fs path.
+bool unix_socket_host_path(const char* guest_path, char* host_out) {
+  std::string host;
+  if (unix_host_path(guest_path, &host, nullptr) != 0) return false;
+  struct stat st;
+  if (stat(host.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) return false;
+  if (host.size() >= path::kMax) return false;
+  strcpy(host_out, host.c_str());
+  return true;
 }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
