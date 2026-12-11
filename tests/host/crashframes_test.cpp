@@ -31,6 +31,7 @@
 
 #include <asm/hwcap.h>
 #include <asm/sigcontext.h>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -41,8 +42,10 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include "guestmem.h"
 #include "isa_compat.h"
 #include "isa_patch.h"
 #include "loader.h"
@@ -98,6 +101,40 @@ void install_hooks() {
   sa.sa_flags = SA_SIGINFO;
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
+}
+
+// In the forked child only: a fault inside a guarded guest copy longjmps
+// back to the copy (what the production signal entry does); any other
+// fault is the bug back.
+void child_on_fault(int sig, siginfo_t* si, void*) {
+  guestmem::guarded_copy_fault(reinterpret_cast<uint64_t>(si->si_addr));
+  _exit(1);
+}
+
+// Forks, runs fn() in the child, and returns the child's exit code, or
+// 128+sig when it died on a signal. The child closes the shared log fd
+// (its crash_report writes would corrupt the parent's read_log) and
+// installs the guarded-copy net as its fault handler.
+template <typename F>
+int run_in_child(F&& fn) {
+  pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    close(kLogFd);
+    struct sigaction sa{};
+    sa.sa_sigaction = child_on_fault;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    fn();
+    _exit(0);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return -1;
 }
 
 // The log goes to fd 1000 (kLogFd); point it at a memfd we read back
@@ -174,6 +211,7 @@ uint32_t isa_patch_orig(uint64_t) { return 0; }
 void isa_patch_stats_log(IsaPatchLogFn) {}
 }  // namespace idroid
 extern "C" void idroid_signal_entry(int, siginfo_t*, void*) {}
+extern "C" void idroid_signal_dispatch(int, siginfo_t*, void*);
 
 int main() {
   install_hooks();
@@ -309,6 +347,61 @@ int main() {
     uc.uc_mcontext.pc = kCode;
     ok(!isa_compat::emulate(&uc),
        "emulate with the live stub word declines (needs emulate_insn)");
+  }
+
+  // ---- V2: isa_mem_load/isa_mem_store in the SIGILL handler ----
+  // LDRAA/LDRAB and LDAPUR/STLUR go through isa_mem_load/store, which used
+  // a bare memcpy guarded only by range_in_guest (bounds, not mapping):
+  // an unmapped operand page inside the guest range faulted inside the
+  // SIGILL handler and killed the process with no crash lines. The fix
+  // reads/writes through copyin/copyout, so the access returns false and
+  // the guest gets a reported illegal instruction instead. Each case runs
+  // in a forked child: a decline _exit(3)s via the stubbed
+  // trap::guest_crashed, a host fault _exit(1)s via child_on_fault, and
+  // success _exit(0)s after the child's checks (exit 2 = the emulation
+  // ran but produced the wrong result).
+  {
+    // ldraa x0, [x1] = 0xF8200420, stlur x0, [x1] = 0xD9000020
+    // (assembler-verified with -march=armv8.4-a).
+    auto dispatch = [](uint32_t insn, uint64_t x0, uint64_t x1) {
+      ucontext_t uc{};
+      uc.uc_mcontext.pc = kCode;
+      uc.uc_mcontext.regs[0] = x0;
+      uc.uc_mcontext.regs[1] = x1;
+      siginfo_t si{};
+      si.si_signo = SIGILL;
+      si.si_code = ILL_ILLOPC;
+      memcpy(reinterpret_cast<void*>(kCode), &insn, sizeof insn);
+      idroid_signal_dispatch(SIGILL, &si, &uc);
+      return uc;  // reached only when the emulation succeeded
+    };
+    int rc = run_in_child([&] {
+      uint64_t want = 0x1122334455667788ull;
+      memcpy(reinterpret_cast<void*>(kData), &want, sizeof want);
+      ucontext_t uc = dispatch(0xF8200420, 0, kData);
+      if (uc.uc_mcontext.regs[0] != want || uc.uc_mcontext.pc != kCode + 4) _exit(2);
+    });
+    ok(rc == 0, "sigill ldraa: mapped operand loads the value");
+    rc = run_in_child([&] {
+      dispatch(0xF8200420, 0, kUnmapped);
+      _exit(2);  // reached only if the emulation wrongly succeeded
+    });
+    ok(rc == 3, "sigill ldraa: unmapped operand declines, no host fault");
+    rc = run_in_child([&] {
+      uint64_t want = 0xAABBCCDDEEFF0011ull;
+      uint64_t zero = 0;
+      memcpy(reinterpret_cast<void*>(kData), &zero, sizeof zero);
+      ucontext_t uc = dispatch(0xD9000020, want, kData);
+      uint64_t got = 0;
+      memcpy(&got, reinterpret_cast<void*>(kData), sizeof got);
+      if (got != want || uc.uc_mcontext.pc != kCode + 4) _exit(2);
+    });
+    ok(rc == 0, "sigill stlur: mapped operand stores the value");
+    rc = run_in_child([&] {
+      dispatch(0xD9000020, 0x1234, kUnmapped);
+      _exit(2);  // reached only if the emulation wrongly succeeded
+    });
+    ok(rc == 3, "sigill stlur: unmapped operand declines, no host fault");
   }
 
   printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
