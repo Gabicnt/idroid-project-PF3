@@ -2410,10 +2410,23 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       // serve() parses the request (bounds + per-routine minimum) and answers
       // MIG_BAD_ARGUMENTS for a malformed one; the buffer is the kernel copy
       // mach_msg made above (#18), so parse() cannot read past it.
-      uint8_t reply[4096];
+      // 8192 bytes: the largest reply a routine can build is io_connect_method
+      // with inband_out=4096 + scalar_out=16 (4276 bytes, V3) — a 4096-byte
+      // buffer dropped that payload silently and let kernel_send over-read
+      // this stack array. Reply still fails loud with MIG_BAD_ARGUMENTS past
+      // the buffer, so the rsize check below is only a last resort.
+      uint8_t reply[8192];
       uint32_t rsize = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
+      if (rsize > sizeof reply) {
+        // serve() must never return more than the buffer it was given; a
+        // lying size here would make kernel_send read past this array.
+        // Dropping the reply beats that — the guest times out instead.
+        logf("ikernel: MIG %u reply size %u exceeds %zu-byte buffer; reply dropped", a.id, rsize,
+             sizeof reply);
+        rsize = 0;
+      }
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if (a.local && rsize) {
         uint64_t r = kernel_send(a.local, local_disp, reply, rsize);
