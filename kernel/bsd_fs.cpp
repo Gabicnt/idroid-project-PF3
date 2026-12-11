@@ -25,6 +25,7 @@
 #include <ctime>
 #include <mutex>
 
+#include "bsd_net.h"
 #include "darwin.h"
 #include "dircount.h"
 #include "fsync_coalesce.h"
@@ -191,6 +192,20 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
   return path::resolve(g, follow, host_out, guest_out, base);
+}
+
+// A path naming a Unix socket bound by this boot (V5) has no file in the
+// guest fs: the socket file lives on the host under the boot's shared
+// directory. Redirect the operation to the host socket file, so chmod/unlink
+// see the socket XNU would have there (launchd chmods its logger socket
+// 0666 right after binding it and asserts when that fails). hp holds the
+// resolved guest-fs host path and gp the resolved guest path; when the
+// redirect applies, hp is replaced by the host socket path.
+bool redirect_unix_socket(const char* gp, char* hp) {
+  char host[path::kMax];
+  if (!unix_socket_host_path(gp, host)) return false;
+  strcpy(hp, host);
+  return true;
 }
 
 // ---- directory entry-count cache (#13) --------------------------------------------
@@ -718,11 +733,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp, gpath))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
+      // A bound Unix socket (V5) has no file in the guest fs: unlink the
+      // host socket file instead. The socket was never counted in a guest
+      // directory, so its parent gets no dircount note.
+      bool redirected = !rmd && redirect_unix_socket(gpath, hp);
       if ((rmd ? rmdir(hp) : unlink(hp)) != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, -1); }
+      if (!redirected) { char parent[path::kMax]; parent_dir(hp, parent); dircount_note(parent, -1); }
       *out = Sys::ok();
       return true;
     }
@@ -766,15 +785,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_chmod_extended: {
       // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
       // not kept.
-      if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = at(d::AT_FDCWD_, a[0], true, hp, gpath))) { *out = Sys::fail(e); return true; }
       int r = 0;
-      if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+      if (static_cast<int32_t>(a[3]) != -1) {
+        // A bound Unix socket (V5): chmod the host socket file (see B_chmod).
+        redirect_unix_socket(gpath, hp);
+        r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+      }
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
     case B_chmod: case B_fchmodat: {
       bool isat = n == B_fchmodat;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp, gpath))) { *out = Sys::fail(e); return true; }
+      // A bound Unix socket (V5) has no file in the guest fs: chmod the
+      // host socket file instead — launchd chmods its logger socket 0666
+      // right after binding it.
+      redirect_unix_socket(gpath, hp);
       int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
