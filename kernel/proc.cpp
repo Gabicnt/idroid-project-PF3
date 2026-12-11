@@ -26,6 +26,7 @@
 #include "guestmem.h"
 #include "darwin.h"
 #include "ipc.h"
+#include "isa_patch.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -246,6 +247,12 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   iosurface::reset();
   gpu::reset();
+  // The new image replaces the process's code: the previous image's
+  // patched sites (and their stale original words) do not survive the
+  // exec — without this, every daemon kept launchd's inherited entries
+  // plus its own previous images' entries forever, and the patch table
+  // filled up through inheritance alone (pf3.8.3 boot).
+  isa_patch_reset();
   loader::reset_and_map_shared_cache("/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld");
   commpage::install();
   loader::Image exe;

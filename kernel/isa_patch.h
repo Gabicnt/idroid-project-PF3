@@ -128,6 +128,18 @@ uint32_t isa_patch_orig(uint64_t pc);
 // Total SIGILL faults seen (emulated or not).
 uint64_t isa_patch_total();
 
+// Clear the patch table, the table-full log-once flag, the per-class
+// counters and the top-N, for a fresh code image: an exec replaces the
+// process's code, so the previous image's patched sites (and their
+// stale original words) must not survive into the new image — every
+// daemon inherits launchd's table across fork, and without this an
+// exec kept the old image's entries forever. Called from
+// proc::exec_image. The stub arenas are NOT cleared (their memory stays
+// mapped and usable by the new image, which loads at the same fixed
+// addresses). See the definition for the narrow race with an in-flight
+// patch on another thread during an execve.
+void isa_patch_reset();
+
 // Log the per-class counters, the patched-site counts, and the top-N
 // faulting PCs through `emit` (the caller supplies its logger — logf in
 // the ikernel, a stderr wrapper in the host tests — so this file stays
