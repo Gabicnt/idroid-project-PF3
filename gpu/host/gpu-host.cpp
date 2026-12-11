@@ -2907,7 +2907,17 @@ class Host {
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
+  // How long a present waits for its picture: 250 ms, not 50. A frame that
+  // takes longer than 50 ms to draw — a pipeline compiling on first use, a
+  // heavy scene — used to time out here, and the caller fell back to the
+  // CPU scan (hostlink::changed): the whole changed region read over the
+  // CPU and sent over the socket, the slowest path and the freeze the user
+  // sees as stutter. Waiting longer for the GPU's own picture (a copy on
+  // the GPU, no CPU read) is cheaper than that scan, and the swap thread
+  // already waits up to a second for the swap's events (kSwapWaitMs), so
+  // 250 ms is well inside its budget. A GPU that is truly stuck still
+  // shows up: the "no picture" line below reports the wait, now 250 ms.
+  static constexpr int kPresentDrawnMs = 250;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   uint32_t present_ids_ = 0;

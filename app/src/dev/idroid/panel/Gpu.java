@@ -303,11 +303,16 @@ final class Gpu {
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
+        // iOS draws as often as this screen refreshes at its fastest, up to
+        // 60 Hz: the Metal-to-Vulkan path cannot sustain more (a 120 Hz phone
+        // makes iOS target 120 frames a second, each with 8 ms to draw, so
+        // frames queue, presents time out and fall back to the CPU scan, and
+        // the picture freezes — the stutter the user sees). A steady 60 is
+        // better than a stuttering 120 target.
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", "60");
         return o;
     }
 

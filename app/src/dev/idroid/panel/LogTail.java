@@ -31,6 +31,8 @@ final class LogTail {
     }
 
     static final String IKERNEL = "ikernel.log", GPU = "gpu-host.log";
+    /** The dead GPU host's log (kept by Gpu.startHost) and the ikernel's death note (Kernel). */
+    static final String GPU_PREV = "gpu-host.log.prev", IKERNEL_EXIT = "ikernel.exit";
     /** How many lines the ring (and the screen) keeps, and how often the files are looked at. */
     static final int MAX_LINES = 2000;
     static final long POLL_MS = 250;
@@ -100,20 +102,36 @@ final class LogTail {
     /**
      * The whole of both logs, for copying: a header per file, then its content in
      * full (the GPU host's lines with their prefix). The pure form takes the files'
-     * contents, so the host test can check it without files.
+     * contents, so the host test can check it without files. The dead host's log
+     * and the ikernel's death note join as further sections, only where they say
+     * anything: a host that died leaves its last words in gpu-host.log.prev, and
+     * a guest that died without a log line leaves its exit in ikernel.exit.
      */
     static String copyText(String ikernel, String gpu) {
+        return copyText(ikernel, gpu, "", "");
+    }
+
+    static String copyText(String ikernel, String gpu, String gpuPrev, String ikernelExit) {
         StringBuilder s = new StringBuilder();
         s.append("== ").append(IKERNEL).append(" ==\n");
         appendContent(s, ikernel, false);
         s.append("== ").append(GPU).append(" ==\n");
         appendContent(s, gpu, true);
+        if (!gpuPrev.isEmpty()) {
+            s.append("== ").append(GPU_PREV).append(" ==\n");
+            appendContent(s, gpuPrev, true);
+        }
+        if (!ikernelExit.isEmpty()) {
+            s.append("== ").append(IKERNEL_EXIT).append(" ==\n");
+            appendContent(s, ikernelExit, false);
+        }
         return s.toString();
     }
 
-    /** The whole of both logs in a files directory, for copying. */
+    /** The whole of the logs in a files directory, for copying. */
     static String copyText(File home) throws IOException {
-        return copyText(read(new File(home, IKERNEL)), read(new File(home, GPU)));
+        return copyText(read(new File(home, IKERNEL)), read(new File(home, GPU)),
+                read(new File(home, GPU_PREV)), read(new File(home, IKERNEL_EXIT)));
     }
 
     private static String read(File f) throws IOException {
