@@ -282,9 +282,19 @@ bool parse(Request& rq) {
       }
     }
   }
-  // The NDR record (8 bytes) must exist before the inline data starts.
-  if (!need(8)) return false;
-  rq.data = p + 8;  // NDR record
+  // The NDR record (8 bytes) precedes the inline data — but a routine with
+  // no input arguments sends a bare 24-byte header with no NDR and no data
+  // at all, and XNU answers those (task_restartable_ranges_synchronize,
+  // task_suspend, ...). Tolerate a missing NDR, as upstream does: with fewer
+  // than 8 bytes left there is no inline data (data = end, data_len = 0),
+  // so arg() reads zero and min_inline still rejects a short message for a
+  // routine that reads arguments.
+  if (end - p >= 8) {
+    p += 8;  // NDR record
+  } else {
+    p = end;
+  }
+  rq.data = p;
   rq.data_len = static_cast<uint32_t>(end - rq.data);
   return true;
 }
@@ -335,9 +345,11 @@ uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
-  // A malformed request (NDR or a descriptor past the end of the message)
-  // or one shorter than its routine's minimum is MIG_BAD_ARGUMENTS, not a
-  // handler reading past the buffer.
+  // A malformed request (a descriptor past the end of the message) or one
+  // shorter than its routine's minimum is MIG_BAD_ARGUMENTS, not a handler
+  // reading past the buffer. (A missing NDR is not malformed: a routine with
+  // no input arguments sends a bare header, and parse() gives it empty
+  // inline data.)
   if (!parse(rq) || rq.data_len < min_inline(rq.id)) {
     n = r.simple(MIG_BAD_ARGUMENTS);
     return 0;

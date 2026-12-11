@@ -21,8 +21,9 @@ struct Request {
   const uint8_t* body;  // after the 24-byte header
   // Filled by parse(): inline data after the descriptors and the NDR record, and the
   // port names carried by port descriptors (in order). data_len is the number of
-  // inline-data bytes available (body length minus descriptors minus the 8-byte NDR);
-  // arg() never reads past it (#19).
+  // inline-data bytes available (body length minus descriptors minus the 8-byte NDR;
+  // 0 when the message carries no NDR — a bare header for a routine with no
+  // input arguments); arg() never reads past it (#19).
   uint64_t kobj_data = 0;  // the destination kernel object's data (task index, ...)
   const uint8_t* data = nullptr;
   uint32_t data_len = 0;
@@ -31,9 +32,13 @@ struct Request {
 };
 
 // Locates the inline data and the port descriptors of a request. Returns false
-// (and leaves data null) when the message is too short or malformed: the NDR
-// record or a descriptor runs past the end of the message (#19). The size
-// comes from rq.size, which mach_msg sets from the validated send size.
+// (and leaves data null) when the message is too short or malformed: a
+// descriptor runs past the end of the message (#19). A missing NDR record is
+// NOT malformed: a routine with no input arguments sends a bare 24-byte
+// header, and parse() then gives it empty inline data (data = end,
+// data_len = 0), as upstream does — arg() reads zero and min_inline still
+// rejects a short message for a routine that reads arguments. The size comes
+// from rq.size, which mach_msg sets from the validated send size.
 bool parse(Request& rq);
 
 // A reply other modules describe: simple (ret + payload) when ret != 0 or there are no
