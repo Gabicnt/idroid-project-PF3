@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  loader::init_boot_seed();  // per-boot boothash seed, inherited across fork
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;

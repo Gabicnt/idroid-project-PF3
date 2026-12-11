@@ -32,6 +32,12 @@ bool in_codekeep_image(uint64_t pc);
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
 void map_shared_cache(const char* guest_dir);
+
+// Draws the per-boot boothash seed (once per ikernel boot; the value is
+// inherited across fork, so every guest process in one boot hashes with the
+// same seed). Called by main(); build_stack() calls it too as a fallback for
+// callers that never went through main().
+void init_boot_seed();
 // Resets guest VM and prepares the shared cache for a fresh exec: when this process
 // inherited pristine read-only/RX shared cache mappings, keeps them intact and only
 // remaps the writable subcache data segments; otherwise performs a full vm::reset +

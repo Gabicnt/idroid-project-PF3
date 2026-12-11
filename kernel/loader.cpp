@@ -13,9 +13,11 @@
 #include <alloca.h>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <utility>
 #include <vector>
 
+#include "boothash.h"
 #include "codekeep.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -56,6 +58,12 @@ vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
 bool g_cache_overflow = false;
+
+// Per-boot boothash seed (kernel/boothash.h): drawn once by the first
+// ikernel process and inherited across fork, so the boothash is stable for
+// one executable within a boot and differs across boots, like XNU's.
+uint64_t g_boot_seed[4] = {};
+std::once_flag g_boot_seed_once;
 
 // [lo, hi) ranges of the codeKeep images (kernel/codekeep.h), computed once
 // per map_shared_cache() from the image list and inherited across fork().
@@ -455,6 +463,13 @@ KnownFile g_known[16];
 int g_nknown;
 }  // namespace
 
+void init_boot_seed() {
+  std::call_once(g_boot_seed_once, [] {
+    if (getrandom(g_boot_seed, sizeof g_boot_seed, 0) != (ssize_t)sizeof g_boot_seed)
+      fatal("boothash seed: %s", strerror(errno));
+  });
+}
+
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
     g_known[g_nknown] = {dev, ino, {}};
@@ -757,7 +772,14 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   snprintf(apple[napple++], 160, "dyld_file=0x%llx,0x%llx", (unsigned long long)g_cache.dev,
            (unsigned long long)g_cache.ino);
   snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
-  snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
+  // A real 20-byte boothash, not zeroes: libmalloc's XZM zone init parses
+  // this as its bucketing key and traps ("invalid executable_boothash
+  // string") on an all-zero value, which killed distnoted, fseventsd,
+  // configd, powerd and cfprefsd on their first malloc (pc 0x18058a498).
+  init_boot_seed();
+  char boothash[41];
+  boothash::compute(g_boot_seed, guest_path, exe.dev, exe.ino, boothash);
+  snprintf(apple[napple++], 160, "executable_boothash=%s", boothash);
   snprintf(apple[napple++], 160, "arm64e_abi=os");
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);
   snprintf(apple[napple++], 160, "stack_guard=0x%llx", (unsigned long long)(rnd[1] & ~0xFFull));
