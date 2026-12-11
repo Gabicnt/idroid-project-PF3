@@ -117,22 +117,24 @@ void battery_after_fork(bool child);
 // The panel is switched on or off (it starts on).
 void power(bool on);
 
-// The picture: what the framebuffer shows now, BGRA rows of bytes_per_row bytes. The link
+// The picture: what the framebuffer shows now, BGRA8 or RGBA16F rows. The link
 // reads it between lock and unlock (lock: false if there is none), when it is told the
 // picture changed and has a client to send it to: at most kMaxFps times a second, and
 // not at all if what it reads is what it sent last.
 struct Picture {
-  const uint8_t* bgra;
+  const uint8_t* pixels;
   uint32_t width, height;
   uint64_t bytes_per_row;
-  uint64_t alloc_size;  // bytes of pixels behind bgra (#21)
+  uint64_t alloc_size;  // bytes of pixels behind `pixels` (#21)
+  bool rgba16f;  // pixels are 16-bit float RGBA (8 bytes each), not BGRA8
 };
 // Whether the picture's pixels fit in its allocation (#21): the last byte
-// scan() / scan_tiles() read is (height-1)*bytes_per_row + width*4 - 1, so
-// the span (height-1)*bytes_per_row + width*4 must not exceed alloc_size.
+// scan() / scan_tiles() read is (height-1)*bytes_per_row + width*bpp - 1, so
+// the span (height-1)*bytes_per_row + width*bpp must not exceed alloc_size.
 // Overflow-safe: a span that does not fit in a u64 does not fit.
-inline bool span_fits(uint32_t width, uint32_t height, uint64_t bytes_per_row, uint64_t alloc_size) {
-  uint64_t row = static_cast<uint64_t>(width) * 4;
+inline bool span_fits(uint32_t width, uint32_t height, uint64_t bytes_per_row, uint64_t alloc_size,
+                      uint64_t bpp) {
+  uint64_t row = static_cast<uint64_t>(width) * bpp;
   if (height <= 1) return row <= alloc_size;  // one row (or none) — no stride step
   if (bytes_per_row > (UINT64_MAX - row) / (height - 1)) return false;
   return (static_cast<uint64_t>(height) - 1) * bytes_per_row + row <= alloc_size;

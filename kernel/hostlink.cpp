@@ -165,7 +165,7 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height,
   // The picture must fit in its allocation (#21): a stride the creation path
   // let through (or a surface made another way) must not make this read past
   // the end of the mapping. Skip the frame instead.
-  if (!span_fits(p.width, p.height, p.bytes_per_row, p.alloc_size)) {
+  if (!span_fits(p.width, p.height, p.bytes_per_row, p.alloc_size, p.rgba16f ? 8 : 4)) {
     logf("hostlink: front picture %ux%u stride %llu does not fit in %llu bytes, skipping frame",
          p.width, p.height, (unsigned long long)p.bytes_per_row, (unsigned long long)p.alloc_size);
     unlock();
@@ -183,7 +183,22 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height,
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
   for (uint32_t y = 0; y < p.height; ++y) {
-    const uint8_t* s = p.bgra + y * p.bytes_per_row;
+    const uint8_t* s = p.pixels + y * p.bytes_per_row;
+    if (p.rgba16f) {
+      for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
+        __fp16 ch[4];
+        memcpy(ch, s, sizeof ch);
+        for (int c = 0; c < 3; ++c) {
+          float v = ch[c];
+          d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
+        }
+        d[3] = 0xff;
+        uint32_t px;
+        memcpy(&px, d, 4);
+        h0 = (h0 ^ px) * kPrime;
+      }
+      continue;
+    }
     uint32_t x = 0;
 #ifdef __aarch64__
     for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
@@ -213,7 +228,7 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height,
       d[3] = 0xff;
     }
   }
-  if (tile_prev) tile::baseline(p.bgra, p.width, p.height, p.bytes_per_row, tile_prev);
+  if (tile_prev) tile::baseline(p.pixels, p.width, p.height, p.bytes_per_row, tile_prev);
   unlock();
   *width = p.width;
   *height = p.height;
@@ -233,13 +248,20 @@ int scan_tiles(std::vector<uint8_t>* out, std::vector<tile::Tile>* tiles, uint32
   if (!lock || !unlock || !lock(&p)) return -2;
   // Same span check as scan(): tile::damage reads the picture the same way
   // (#21), so a stride that does not fit must skip the frame here too.
-  if (!span_fits(p.width, p.height, p.bytes_per_row, p.alloc_size)) {
+  if (!span_fits(p.width, p.height, p.bytes_per_row, p.alloc_size, p.rgba16f ? 8 : 4)) {
     logf("hostlink: front picture %ux%u stride %llu does not fit in %llu bytes, skipping frame",
          p.width, p.height, (unsigned long long)p.bytes_per_row, (unsigned long long)p.alloc_size);
     unlock();
     return -2;
   }
-  int n = tile::damage(p.bgra, p.width, p.height, p.bytes_per_row, out, tiles, prev);
+  // tile::damage reads BGRA8; a 16-bit float picture has no tile form, so the
+  // caller sends the whole frame through scan(), which converts it (and seeds
+  // the tile baseline from the converted frame).
+  if (p.rgba16f) {
+    unlock();
+    return -1;
+  }
+  int n = tile::damage(p.pixels, p.width, p.height, p.bytes_per_row, out, tiles, prev);
   unlock();
   *width = p.width;
   *height = p.height;

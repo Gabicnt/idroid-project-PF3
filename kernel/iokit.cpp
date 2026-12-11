@@ -988,13 +988,22 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       return;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
-    // The stride must hold a full row of pixels (#21): a surface whose
-    // creation let an impossible stride through is barred here, before the
-    // panel link ever reads it. layout() is the first net; this is the second.
-    if (!w || !h || w > 8192 || h > 8192 || lay.bytes_per_element != 4 ||
-        lay.bytes_per_row < static_cast<uint64_t>(w) * 4) {
-      ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element, stride %llu", swap_id,
-           surface_id, w, h, lay.bytes_per_element, (unsigned long long)lay.bytes_per_row);
+    const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+    const uint64_t bpp = rgba16f ? 8 : 4;
+    const uint64_t row_bytes = uint64_t{w} * bpp;
+    uint64_t tail_rows = 0;
+    const bool valid_layout =
+        w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+        lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.bytes_per_row >= row_bytes &&
+        !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+        tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+    if (!valid_layout) {
+      ILOG(kMissing,
+           "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
+           swap_id, surface_id, w, h, lay.bytes_per_element,
+           static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
+           lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
       iosurface::unhold(surface_id);
       return;
     }
@@ -1003,7 +1012,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, lay.alloc_size};
+      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, lay.alloc_size, rgba16f};
     }
     if (old) iosurface::unhold(old);
   }
