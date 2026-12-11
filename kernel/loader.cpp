@@ -152,6 +152,9 @@ void map_cache_file(const char* host_path, bool first) {
     g_cache.dynamic_size = rd<uint64_t>(hdr + 0x1F8);
     struct stat st;
     fstat(fd, &st);
+    // The first file's size bounds the codeKeep header reads (V4): the
+    // header and the image list live in this file.
+    g_cache.file_size = static_cast<uint64_t>(st.st_size);
     // As the guest's stat reports it: dyld compares the two.
     g_cache.dev = static_cast<uint32_t>(trap::volume_dev(host_path));
     g_cache.ino = st.st_ino;
@@ -350,6 +353,13 @@ void patch_shared_cache_fast_svc() {
   uint32_t images[2];  // imagesOffset, imagesCount
   memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
   if (images[1] > 20000) return;
+  // The image list lives in the first cache file and the paths in the shared
+  // region: bound both reads, or a corrupt header faults the loader here
+  // (V4). The header itself is the first 0x200 bytes, which map_cache_file
+  // already read off disk.
+  if (images[0] == 0 || images[0] > (1u << 20)) return;
+  if (static_cast<uint64_t>(images[0]) + static_cast<uint64_t>(images[1]) * 32 > g_cache.file_size)
+    return;
 
   std::vector<std::pair<uint64_t, uint32_t>> word_patches;
   size_t total_svc = 0, total_tpidr = 0;
@@ -357,7 +367,16 @@ void patch_shared_cache_fast_svc() {
   for (uint32_t idx = 0; idx < images[1]; ++idx) {
     struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
-    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
+    // The path lives in the imagesText mapping, inside the shared region:
+    // bound the read to the region and never strcmp past a NUL (V4).
+    char name[256];
+    uint32_t path_off = info.path_offset;
+    if (path_off >= g_cache.size) continue;
+    uint64_t avail = g_cache.size - path_off;
+    size_t nlen = avail < sizeof name - 1 ? static_cast<size_t>(avail) : sizeof name - 1;
+    std::memcpy(name, reinterpret_cast<const void*>(base + path_off), nlen);
+    name[nlen] = '\0';
+    if (std::memchr(name, '\0', nlen) == nullptr) continue;
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
                    strcmp(name, "/usr/lib/dyld") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
@@ -521,16 +540,29 @@ void map_shared_cache(const char* guest_dir) {
   // run-time patcher must never rewrite. The image list lives in the first
   // mapping, so it is readable here; the ranges are inherited across fork().
   g_ncodekeep = codekeep_ranges(reinterpret_cast<void*>(g_cache.base), g_cache.base,
-                                g_codekeep, kMaxCodeKeep);
+                                g_codekeep, kMaxCodeKeep, g_cache.file_size);
+  if (g_ncodekeep == 0) {
+    // Fail-open would be silent and fatal later: with no ranges every PC
+    // looks patchable, including libcorecrypto, and FIPS_POST fails the
+    // boot. A real 27.2.1 cache always lists libcorecrypto, so zero ranges
+    // here means the image list is unreadable or the two codeKeep lists are
+    // out of sync — fail the boot loudly instead of booting into a FIPS
+    // failure (V4).
+    fatal("codeKeep: no codeKeep images in the shared cache at %#llx (first file %llu bytes): "
+          "refusing to boot fail-open — libcorecrypto would be patchable and FIPS_POST would fail",
+          (unsigned long long)g_cache.base, (unsigned long long)g_cache.file_size);
+  }
   for (int i = 0; i < g_ncodekeep; ++i)
     ILOG(kLoad, "codeKeep range [%#llx, %#llx)", (unsigned long long)g_codekeep[i][0],
          (unsigned long long)g_codekeep[i][1]);
 }
 
 // Whether pc is inside a codeKeep image (kernel/codekeep.h). The ranges are
-// computed once per map_shared_cache(); before the cache is mapped (or when
-// the image list was not sane) the answer is false, and every PC is treated
-// as patchable, as before.
+// computed once per map_shared_cache(); before the cache is mapped the
+// answer is false, and every PC is treated as patchable, as before — but a
+// mapped cache always has ranges now: map_shared_cache fatals when the
+// image list yields none (V4), so a zero count here only ever means "not
+// mapped yet".
 bool in_codekeep_image(uint64_t pc) {
   for (int i = 0; i < g_ncodekeep; ++i)
     if (pc >= g_codekeep[i][0] && pc < g_codekeep[i][1]) return true;

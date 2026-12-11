@@ -10,6 +10,7 @@ namespace idroid::loader {
 struct SharedCache {
   uint64_t base = 0;   // mapped address of the first subcache header
   uint64_t size = 0;   // shared region size (end of the last mapping - base)
+  uint64_t file_size = 0;  // size of the first cache file on the host (bounds the header reads)
   uint8_t uuid[16] = {};
   uint64_t dyld_entry = 0;  // dyldInCacheEntry
   uint64_t dyld_mh = 0;     // dyldInCacheMH
