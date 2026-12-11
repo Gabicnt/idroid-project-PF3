@@ -192,6 +192,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   // the posix_spawn file actions.
   int fd = open_host_path(host_path, dflags, mode);
   if (fd < 0 && errno == ENXIO) return Sys::fail(d::ENXIO_);
+  if (!strcmp(host_path, hostlink::kAudioDevice)) {
+    // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
+    // so nothing else may hold it first.
+    if (strcmp(g_exe_path, "/usr/libexec/audiomxd")) return Sys::fail(d::EPERM_);
+  }
   return host(fd);
 }
 
@@ -997,6 +1002,7 @@ int open_host_path(const char* host_path, int dflags, int mode) {
     return fd;
   }
   if (!strcmp(host_path, hostlink::kAudioDevice)) return hostlink::audio_open(lflags & O_CLOEXEC);
+  if (!strcmp(host_path, hostlink::kVolumeDevice)) return hostlink::volume_open(lflags & O_CLOEXEC);
   if (!strcmp(host_path, hostlink::kFseventsDevice)) return hostlink::fsevents_open(lflags & O_CLOEXEC);
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) idroid::darwin::set_guest_mode(nullptr, fd, want);
