@@ -20,9 +20,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <utility>
 #include <vector>
 
+#include "bsd.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
@@ -142,29 +144,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
-  int lflags = d::open_flags_to_linux(dflags);
-  if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
-    logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
-         g_exe_path, host_path);
-    lflags &= ~O_TRUNC;
-  }
-  uint32_t want = static_cast<uint32_t>(mode) & 07777;
-  bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
-  bool creating = (lflags & O_CREAT) && access(host_path, F_OK) != 0;
-  bool raw;
-  uint32_t rdev;
-  char image[path::kMax];
-  if (disk_node(host_path, &raw, &rdev, image)) {
-    int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
-    ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
-    return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
-  }
-  if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
-  if (!strcmp(host_path, hostlink::kFseventsDevice)) return host(hostlink::fsevents_open(lflags & O_CLOEXEC));
-  int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
-  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
-  if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
-  ILOG(kPath, "open %s -> %d", host_path, fd);
+  // (V38): the disk/stub dispatch lives in open_host_path, shared with
+  // the posix_spawn file actions.
+  int fd = open_host_path(host_path, dflags, mode);
+  if (fd < 0 && errno == ENXIO) return Sys::fail(d::ENXIO_);
   return host(fd);
 }
 
@@ -176,6 +159,15 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   d::stat64_ gs{};
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
+    d::stat_from_linux(st, &gs);
+    if (!guestmem::copyout(out, &gs, sizeof gs)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
+  // (V37): the stubs exist for the guest but not on the host — stat must
+  // say so (a character device), like the disk nodes above, instead of
+  // ENOENT.
+  if (r != 0 && errno == ENOENT && is_stub_device(host_path)) {
+    stub_stat(&st, host_path);
     d::stat_from_linux(st, &gs);
     if (!guestmem::copyout(out, &gs, sizeof gs)) return Sys::fail(d::EFAULT_);
     return Sys::ok();
@@ -383,6 +375,97 @@ Sys do_fcntl(const uint64_t* a) {
   }
 }
 
+// ---- /dev stub entries for readdir (V37) ---------------------------------
+// The stubs exist for the guest but not on the host, so a listing of /dev
+// must synthesize them — once per open of the directory, so a caller that
+// reads to the end sees them exactly once and then EOF. The set is keyed
+// by (fd, device, inode): a close forgets its fd, so a reused number does
+// not inherit the "already listed" state of a dead directory.
+struct DevStubListed {
+  int fd;
+  dev_t dev;
+  ino_t ino;
+};
+std::vector<DevStubListed> g_dev_stubs_listed;
+std::mutex g_dev_stubs_lock;
+
+bool dev_dir_fd(int fd, dev_t* dev, ino_t* ino) {
+  char proc[64], host[path::kMax];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, host, sizeof host - 1);
+  if (n <= 0) return false;
+  host[n] = 0;
+  if (strcmp(host, "/dev") != 0) return false;  // the guest's /dev is the host's
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+  *dev = st.st_dev;
+  *ino = st.st_ino;
+  return true;
+}
+
+bool dev_stubs_emit(int fd, uint64_t out, size_t cap, size_t* used) {
+  dev_t dev;
+  ino_t ino;
+  if (!dev_dir_fd(fd, &dev, &ino)) return false;
+  {
+    std::lock_guard<std::mutex> hold(g_dev_stubs_lock);
+    for (const auto& e : g_dev_stubs_listed)
+      if (e.fd == fd && e.dev == dev && e.ino == ino) return false;
+  }
+  // The two stubs, as getdirentries64 records (same layout as the host
+  // entries below): a character device each, with seek offsets past any
+  // real directory offset so telldir/seekdir never collides with them.
+  // Both must fit, or neither is listed: a half-listed /dev would lose
+  // the second stub forever (this fd is marked only once it is done).
+  static const char* kNames[] = {"fsevents", "idroid-audio"};
+  size_t recs[2];
+  for (int k = 0; k < 2; ++k) {
+    size_t namlen = strlen(kNames[k]);
+    recs[k] = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};
+  }
+  if (*used + recs[0] + recs[1] > cap) return false;
+  for (int k = 0; k < 2; ++k) {
+    size_t namlen = strlen(kNames[k]);
+    uint8_t r[280] = {};
+    uint64_t ino_fake = 0x400 + static_cast<uint64_t>(k) + 1;
+    uint64_t seek = 0x7ffffffffffffff0ull + static_cast<uint64_t>(k);
+    uint16_t reclen = static_cast<uint16_t>(recs[k]), nl = static_cast<uint16_t>(namlen);
+    memcpy(r, &ino_fake, 8);
+    memcpy(r + 8, &seek, 8);
+    memcpy(r + 16, &reclen, 2);
+    memcpy(r + 18, &nl, 2);
+    r[20] = DT_CHR;
+    memcpy(r + 21, kNames[k], namlen + 1);
+    if (!guestmem::copyout(out + *used, r, recs[k])) return *used > 0;
+    *used += recs[k];
+  }
+  {
+    std::lock_guard<std::mutex> hold(g_dev_stubs_lock);
+    g_dev_stubs_listed.push_back({fd, dev, ino});
+  }
+  return true;
+}
+
+void dev_stubs_forget(int fd) {
+  std::lock_guard<std::mutex> hold(g_dev_stubs_lock);
+  for (size_t i = 0; i < g_dev_stubs_listed.size(); ++i)
+    if (g_dev_stubs_listed[i].fd == fd) {
+      g_dev_stubs_listed.erase(g_dev_stubs_listed.begin() + static_cast<long>(i));
+      return;
+    }
+}
+
+void dev_stubs_note_dup(int from, int to) {
+  std::lock_guard<std::mutex> hold(g_dev_stubs_lock);
+  for (const auto& e : g_dev_stubs_listed)
+    if (e.fd == from) {
+      for (const auto& f : g_dev_stubs_listed)
+        if (f.fd == to) return;
+      g_dev_stubs_listed.push_back({to, e.dev, e.ino});
+      return;
+    }
+}
+
 Sys do_getdirentries64(const uint64_t* a) {
   int fd = static_cast<int>(a[0]);
   size_t cap = a[2];
@@ -392,7 +475,14 @@ Sys do_getdirentries64(const uint64_t* a) {
     off_t pos = lseek(fd, 0, SEEK_CUR);
     long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
     if (n < 0) return Sys::fail(d::err(errno));
-    if (n == 0) break;
+    if (n == 0) {
+      // End of the host directory: a listing of /dev also names the
+      // two stubs (V37). Once per open — dev_stubs_emit() remembers
+      // the fd, so the next call reads nothing more and the guest
+      // sees EOF.
+      dev_stubs_emit(fd, a[1], cap, &used);
+      break;
+    }
     long i = 0;
     bool full = false;
     while (i < n) {
@@ -803,6 +893,63 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 }  // namespace
 
+// ---- shared BSD helpers (kernel/bsd.h) ------------------------------------
+// Defined here, after the anonymous namespace above: disk_node and
+// dev_stubs_forget live in it, and stay visible in this scope past its
+// closing brace.
+
+bool is_stub_device(const char* host_path) {
+  return host_path && (!strcmp(host_path, hostlink::kAudioDevice) ||
+                       !strcmp(host_path, hostlink::kFseventsDevice));
+}
+
+void stub_stat(struct stat* st, const char* host_path) {
+  *st = {};
+  st->st_mode = S_IFCHR | 0666;
+  st->st_nlink = 1;
+  // Distinct fake device numbers: the audio speaker and the fsevents stub.
+  // (dev_t, old Linux encoding: major in the high byte, minor in the low.)
+  st->st_rdev = (0xE0u << 8) | (!strcmp(host_path, hostlink::kAudioDevice) ? 1u : 2u);
+  st->st_ino = 0x400 + (!strcmp(host_path, hostlink::kAudioDevice) ? 1 : 2);
+  st->st_blksize = 4096;
+}
+
+int open_host_path(const char* host_path, int dflags, int mode) {
+  int lflags = idroid::darwin::open_flags_to_linux(dflags);
+  if ((lflags & O_TRUNC) && is_log_file(-1, host_path)) {
+    logf("ikernel: pid %d (%s) opens the kernel log with O_TRUNC (%s): not truncated", proc::self_pid(),
+         g_exe_path, host_path);
+    lflags &= ~O_TRUNC;
+  }
+  uint32_t want = static_cast<uint32_t>(mode) & 07777;
+  bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
+  bool creating = (lflags & O_CREAT) && access(host_path, F_OK) != 0;
+  bool raw;
+  uint32_t rdev;
+  char image[path::kMax];
+  if (disk_node(host_path, &raw, &rdev, image)) {
+    int fd = open(image, (lflags & O_ACCMODE) | O_CLOEXEC);
+    ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
+    if (fd < 0 && errno == ENOENT) errno = ENXIO;
+    return fd;
+  }
+  if (!strcmp(host_path, hostlink::kAudioDevice)) return hostlink::audio_open(lflags & O_CLOEXEC);
+  if (!strcmp(host_path, hostlink::kFseventsDevice)) return hostlink::fsevents_open(lflags & O_CLOEXEC);
+  int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
+  if (fd >= 0 && narrow) idroid::darwin::set_guest_mode(nullptr, fd, want);
+  if (fd >= 0 && creating) idroid::darwin::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
+  ILOG(kPath, "open %s -> %d", host_path, fd);
+  return fd;
+}
+
+void note_fd_closed(int fd) {
+  if (fd < 0) return;
+  kevent::fd_closed(fd);
+  net_fd_closed(fd);
+  hostlink::fsevents_closed(fd);
+  dev_stubs_forget(fd);
+}
+
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
@@ -980,11 +1127,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
       if (fd == kLogFd) return Sys::fail(d::EBADF_);
-      if (fd >= 0) {
-        kevent::fd_closed(fd);
-        net_fd_closed(fd);
-        hostlink::fsevents_closed(fd);
-      }
+      if (fd >= 0) note_fd_closed(fd);  // (V38): the fd-tracking hooks
       return host(close(fd));
     }
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
@@ -1023,18 +1166,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: {
       int r = dup(static_cast<int>(a[0]));
       if (r >= 0) hostlink::fsevents_note_dup(static_cast<int>(a[0]), r);
+      if (r >= 0) dev_stubs_note_dup(static_cast<int>(a[0]), r);  // (V37)
       return host(r);
     }
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]);
       if (to == kLogFd) return Sys::fail(d::EBADF_);
       if (from != to && to >= 0 && fcntl(from, F_GETFD) >= 0) {
-        kevent::fd_closed(to);
-        net_fd_closed(to);
-        hostlink::fsevents_closed(to);
+        note_fd_closed(to);  // (V38): the fd-tracking hooks
       }
       int r = dup2(from, to);
       if (r >= 0) hostlink::fsevents_note_dup(from, r);
+      if (r >= 0) dev_stubs_note_dup(from, r);  // (V37)
       return host(r);
     }
     case B_fstat64: {
@@ -1109,6 +1252,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
+      if (is_stub_device(hp)) {
+        // (V37): a character device — existence, read and write yes,
+        // execute no.
+        int m = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+        return (m & 1) ? Sys::fail(d::EACCES_) : Sys::ok();
+      }
       return host(access(hp, static_cast<int>(n == B_access ? a[1] : a[2]) & 7));
     }
     case B_access_extended: {

@@ -25,6 +25,7 @@
 #include <ctime>
 #include <mutex>
 
+#include "bsd.h"
 #include "bsd_net.h"
 #include "darwin.h"
 #include "dircount.h"
@@ -416,6 +417,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
   struct stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (options & 1 /*FSOPT_NOFOLLOW*/) ? lstat(host_path, &st) : stat(host_path, &st);
+  // (V37): the stubs exist for the guest but not on the host — answer
+  // with a synthesized character device instead of ENOENT.
+  if (r != 0 && errno == ENOENT && fd < 0 && is_stub_device(host_path)) {
+    stub_stat(&st, host_path);
+    r = 0;
+  }
   if (r != 0) return Sys::fail(d::err(errno));
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
   bool need_mode = (common & 0x20000u) != 0;

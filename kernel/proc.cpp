@@ -2,7 +2,9 @@
 
 #include "proc.h"
 
+#include "bsd.h"
 #include "gpu.h"
+#include "hostlink.h"
 #include "iokit.h"
 #include "iosurface.h"
 
@@ -589,7 +591,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&mode, act + 12, 2);
           char hp[path::kMax];
           if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
-            int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
+            // (V38): open_host_path, not a bare open(): a spawn action
+            // opening /dev/fsevents, /dev/idroid-audio or a disk node
+            // gets the stub or the image, as do_open gives it.
+            int nfd = trap::open_host_path(hp, oflag, mode);
             if (nfd >= 0 && nfd != fd) {
               dup2(nfd, fd);
               close(nfd);
@@ -597,8 +602,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
+        case 1: trap::note_fd_closed(fd); close(fd); break;              // CLOSE
+        case 2: {  // DUP2
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (fd != nfd && nfd >= 0 && nfd < 1024) trap::note_fd_closed(nfd);
+          if (dup2(fd, nfd) >= 0 && nfd >= 0 && nfd < 1024) hostlink::fsevents_note_dup(fd, nfd);
+          break;
+        }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -607,7 +618,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) close(fd);
+      if (!keep[fd] && fd != kLogFd) {
+        trap::note_fd_closed(fd);  // (V38): the fd-tracking hooks
+        close(fd);
+      }
   }
   if (flags & 0x400) setsid();  // SETSID
   if (setexec) note_exec();
