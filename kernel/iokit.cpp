@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "gpu.h"
+#include "guestmem.h"
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
@@ -485,9 +486,12 @@ void load() {
     return;
   }
   std::vector<uint8_t> buf;
-  uint8_t tmp[65536];
+  // Heap, not a 64 KiB stack array: load() can run on a workqueue worker
+  // whose whole host stack is 64 KiB, so the array alone exhausted it and
+  // faulted the host (V25, same class as the audiomxd ring bug).
+  std::vector<uint8_t> tmp(65536);
   ssize_t r;
-  while ((r = read(fd, tmp, sizeof tmp)) > 0) buf.insert(buf.end(), tmp, tmp + r);
+  while ((r = read(fd, tmp.data(), tmp.size())) > 0) buf.insert(buf.end(), tmp.begin(), tmp.begin() + r);
   close(fd);
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
@@ -756,7 +760,15 @@ bool prop_bytes(const Value& v, std::string* out) {
 }
 
 // OOL replies keep their bytes alive until the reply is copied (synchronously).
-std::vector<uint8_t> g_ool;
+// Thread-local: serve() hands kernel_send a pointer into this buffer, and the
+// copy happens on the same thread right after serve() returns — but two
+// threads serving IOKit at once (backboardd asks for properties every few
+// frames) must not share one buffer, or one's reply is copied from the
+// other's bytes, or from a vector the other just reallocated (V9).
+// mach_vm_read already keeps its OOL the same way (mig.cpp). A ReplySpec
+// cannot own the bytes instead: it dies when serve() returns, before
+// kernel_send copies them.
+thread_local std::vector<uint8_t> g_ool;
 
 void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
   g_ool = bytes;
@@ -1577,7 +1589,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          // buf is a guest address: copy out guarded, or a bad one faults
+          // the ikernel instead of answering BadArgument (V10).
+          if (!guestmem::copyout(buf, bytes.data(), bytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -1608,7 +1625,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2888) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
         if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          // buf is a guest address: copy out guarded, or a bad one faults
+          // the ikernel instead of answering BadArgument (V10).
+          if (!guestmem::copyout(buf, bytes.data(), bytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -1738,8 +1760,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> scalars = rd.scalars();
       std::string inband = rd.inband();
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
-      if (ool_in && ool_in_size && ool_in_size <= (64u << 20))
-        inband.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
+      // ool_in is a guest address: copy it in guarded instead of reading it
+      // straight, or an unmapped (or host) address faults the ikernel —
+      // or feeds host memory to a GPU/IOSurface method (V8).
+      if (ool_in && ool_in_size) {
+        if (ool_in_size > (64u << 20)) { out.ret = kIOReturnBadArgument; return true; }
+        inband.assign(static_cast<size_t>(ool_in_size), '\0');
+        if (!guestmem::copyin(inband.data(), ool_in, static_cast<size_t>(ool_in_size))) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+      }
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
@@ -1802,7 +1833,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          // ool_addr is a guest address: the range check above is not
+          // enough — an unmapped page in range still faults a bare memcpy,
+          // so copy out guarded (V10).
+          if (!guestmem::copyout(ool_addr, so.data(), so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_written = so.size();
           inband_out = 0;
         } else {

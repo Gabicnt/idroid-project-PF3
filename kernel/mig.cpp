@@ -149,7 +149,14 @@ class Reply {
     complex_ = complex;
   }
   void put(const void* p, uint32_t n) {
-    if (size_ + n <= cap_) memcpy(out_ + size_, p, n);
+    // A put that does not fit is dropped, but it still counts toward size_ —
+    // and finish() turns the whole reply into MIG_BAD_ARGUMENTS instead of
+    // delivering a truncated message with a lying size (V3): the old code
+    // dropped the payload silently while size_ kept counting it, so
+    // kernel_send read past the reply buffer and handed the guest stack
+    // garbage with RetCode 0. The 64-bit sum cannot wrap on a 32-bit count.
+    if (static_cast<uint64_t>(size_) + n <= cap_) memcpy(out_ + size_, p, n);
+    else overflow_ = true;
     size_ += n;
   }
   void put_ndr() {
@@ -157,6 +164,19 @@ class Reply {
     put(kNdr, 8);
   }
   uint32_t finish() {
+    if (overflow_) {
+      // The reply did not fit the buffer (see put): answer MIG_BAD_ARGUMENTS
+      // instead of a truncated message. A simple reply is 36 bytes, so it
+      // always fits a buffer that held a header at all; a buffer smaller
+      // than that cannot carry any reply, so report none.
+      ILOG(kMissing, "MIG %u reply overflowed its %u-byte buffer: MIG_BAD_ARGUMENTS", rq_.id, cap_);
+      overflow_ = false;
+      if (cap_ < 36) return 0;
+      header(false);
+      put_ndr();
+      int32_t ret = MIG_BAD_ARGUMENTS;
+      put(&ret, 4);
+    }
     // Received header: remote = null, local = the reply port, id = request + 100.
     uint32_t bits = (MACH_MSG_TYPE_MOVE_SEND_ONCE << 8) | (complex_ ? MACH_MSGH_BITS_COMPLEX : 0);
     uint32_t h[6] = {bits, size_, 0, rq_.local, 0, rq_.id + 100};
@@ -171,6 +191,7 @@ class Reply {
   uint32_t cap_;
   uint32_t size_ = 0;
   bool complex_ = false;
+  bool overflow_ = false;  // a put did not fit: finish() answers MIG_BAD_ARGUMENTS (V3)
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }

@@ -1369,6 +1369,13 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  // Whether this thread has slept in the queue below. A port (or port set)
+  // that dies while a thread waits in it is MACH_RCV_PORT_DIED in XNU, and
+  // CFRunLoop/libdispatch treat that as normal (they re-loop); a name that
+  // was already invalid on entry is MACH_RCV_INVALID_NAME, which they treat
+  // as fatal and brk on. The old code answered INVALID_NAME for both, which
+  // is what killed bluetoothd's run loop (V6).
+  bool waited = false;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
@@ -1378,7 +1385,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       IpcHold h;
       bool bad;
       uint32_t id = ready_port(name, &bad);
-      if (bad) return MACH_RCV_INVALID_NAME;
+      if (bad) return waited ? MACH_RCV_PORT_DIED : MACH_RCV_INVALID_NAME;
       Entry* e = entry(name);
       Port& waitp = g->ports[e->port];
       if (id) {
@@ -1434,6 +1441,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       }
     }
     shm::wait(&waitp_ptr->seq, seq, left);
+    waited = true;
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
@@ -2287,7 +2295,10 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
   Entry* e = entry(name);
   if (!e) return 15;
   uint32_t cnt;
-  memcpy(&cnt, reinterpret_cast<void*>(count_ptr), 4);
+  // count_ptr and info are guest addresses: a bad one used to be memcpy'd
+  // straight, killing the ikernel with a host fault instead of answering
+  // KERN_INVALID_ADDRESS (V10). copyin/copyout range-check and fault safe.
+  if (!guestmem::copyin(&cnt, count_ptr, 4)) return 1;  // KERN_INVALID_ADDRESS
   int32_t out[10] = {};
   uint32_t n = 1;
   Port& p = g->ports[e->port == kDead ? 0 : e->port];
@@ -2301,8 +2312,8 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
     default: break;
   }
   if (n > cnt) n = cnt;
-  memcpy(reinterpret_cast<void*>(info), out, n * 4);
-  memcpy(reinterpret_cast<void*>(count_ptr), &n, 4);
+  if (!guestmem::copyout(info, out, n * 4)) return 1;  // KERN_INVALID_ADDRESS
+  if (!guestmem::copyout(count_ptr, &n, 4)) return 1;  // KERN_INVALID_ADDRESS
   return 0;
 }
 
@@ -2410,10 +2421,23 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       // serve() parses the request (bounds + per-routine minimum) and answers
       // MIG_BAD_ARGUMENTS for a malformed one; the buffer is the kernel copy
       // mach_msg made above (#18), so parse() cannot read past it.
-      uint8_t reply[4096];
+      // 8192 bytes: the largest reply a routine can build is io_connect_method
+      // with inband_out=4096 + scalar_out=16 (4276 bytes, V3) — a 4096-byte
+      // buffer dropped that payload silently and let kernel_send over-read
+      // this stack array. Reply still fails loud with MIG_BAD_ARGUMENTS past
+      // the buffer, so the rsize check below is only a last resort.
+      uint8_t reply[8192];
       uint32_t rsize = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize);
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
+      if (rsize > sizeof reply) {
+        // serve() must never return more than the buffer it was given; a
+        // lying size here would make kernel_send read past this array.
+        // Dropping the reply beats that — the guest times out instead.
+        logf("ikernel: MIG %u reply size %u exceeds %zu-byte buffer; reply dropped", a.id, rsize,
+             sizeof reply);
+        rsize = 0;
+      }
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if (a.local && rsize) {
         uint64_t r = kernel_send(a.local, local_disp, reply, rsize);
