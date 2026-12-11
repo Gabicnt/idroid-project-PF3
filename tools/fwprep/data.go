@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -268,13 +269,21 @@ func makeDisk(root, ikernel string) error {
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
 		return err
 	}
-	cmd := exec.Command(ikernel, "--root", root, "--scratch", scratch, "--panel-port", "0",
+	// (V16) newfs_apfs runs the guest kernel under ikernel: a hang there
+	// used to hang this call forever. Bound it to 10 minutes — a format
+	// of a 128 GiB sparse image finishes in seconds when it works.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ikernel, "--root", root, "--scratch", scratch, "--panel-port", "0",
 		"/sbin/newfs_apfs", "-C", "-v", "System", "/dev/disk0s1")
 	cmd.Dir = filepath.Dir(root)
 	out, err := cmd.CombinedOutput()
 	os.RemoveAll(scratch)
 	if !validDiskImage(image) {
 		os.Remove(image)
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("newfs_apfs timed out after 10m: %s", lastLines(out, 10))
+		}
 		return fmt.Errorf("newfs_apfs did not format disk0s1 (%v): %s", err, lastLines(out, 10))
 	}
 	return nil
