@@ -616,13 +616,46 @@ bool emulate_sigill(ucontext_t* uc) {
       // patched (isa_patch_site below is a no-op for it), and the guest
       // resumes at the emulated target instead of crashing.
       uint32_t orig = isa_patch_orig(pc);
-      if (orig == 0 || orig == insn || !isa_emulate_sigill(orig, &regs, &mem)) {
+      if (orig == 0 || orig == insn) {
         isa_patch_count(pc, insn, false);
         return false;
       }
-      insn = orig;  // count/log/patch the word actually emulated
+      if ((orig & 0xFFFFFC00) == 0x1E7E0000) {
+        // FJCVTZS via the upstream jscvt, not the PF3 emulator (V30):
+        // jscvt accumulates the FPSR exception bits like the hardware,
+        // while the PF3 emulator only writes NZCV and the ucontext glue
+        // does not carry FPSR. emulate_insn writes the ucontext
+        // directly, so there is no regs write-back on this path.
+        if (!isa_compat::emulate_insn(uc, orig)) {
+          isa_patch_count(pc, insn, false);
+          return false;
+        }
+        insn = orig;  // count/log/patch the word actually emulated
+      } else {
+        if (!isa_emulate_sigill(orig, &regs, &mem)) {
+          isa_patch_count(pc, insn, false);
+          return false;
+        }
+        // Validate the branch target before resuming there (boot sweep,
+        // 2026-12-11): a BRAA/BLRAA/RETAA target that is not mapped
+        // would die with SIGSEGV at the target instead of SIGILL at the
+        // site. range_in_guest is only a bounds check, so also require
+        // the page to be marked used (the loader marks every cache
+        // mapping, so a real cache target passes). Decline with a clear
+        // log instead of jumping blind.
+        if (isa_patch_classify(orig) == IsaPatchClass::kBrAuth &&
+            (!vm::range_in_guest(regs.pc, 4) || vm::is_free(regs.pc, 4))) {
+          logf("ikernel: SIGILL retry target %#llx not mapped (site %#llx orig %#x)",
+               (unsigned long long)regs.pc, (unsigned long long)pc, (unsigned)orig);
+          isa_patch_count(pc, insn, false);
+          return false;
+        }
+        insn = orig;  // count/log/patch the word actually emulated
+        isa_regs_to_ucontext(&regs, uc);
+      }
+    } else {
+      isa_regs_to_ucontext(&regs, uc);
     }
-    isa_regs_to_ucontext(&regs, uc);
   }
   isa_patch_count(pc, insn, true);
   static std::atomic<bool> logged[static_cast<size_t>(IsaPatchClass::kCount)]{};

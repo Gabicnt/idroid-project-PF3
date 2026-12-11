@@ -242,6 +242,12 @@ bool emulate(ucontext_t* uc) {
   // handler, and let the caller crash-report the guest.
   if (!vm::range_in_guest(m.pc, 4)) return false;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  return emulate_insn(uc, insn);
+}
+
+bool emulate_insn(ucontext_t* uc, uint32_t insn) {
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
+  auto& m = uc->uc_mcontext;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {

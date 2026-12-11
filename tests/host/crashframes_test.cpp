@@ -30,6 +30,7 @@
 // anywhere in the test fails it outright (the old code dies on case 2).
 
 #include <asm/hwcap.h>
+#include <asm/sigcontext.h>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -151,6 +152,7 @@ namespace vm {
 bool write_code(uint64_t, const void*, size_t) { return false; }
 bool write_held(uint64_t) { return false; }
 void note_ro_cache_write(uint64_t, uint64_t) {}
+bool is_free(uint64_t, uint64_t) { return true; }
 }  // namespace vm
 namespace proc {
 int32_t self_pid() { return 1; }
@@ -168,6 +170,7 @@ bool on_write_fault(uint64_t) { return false; }
 bool isa_patch_site(uint64_t, uint32_t) { return false; }
 void isa_patch_count(uint64_t, uint32_t, bool) {}
 IsaPatchClass isa_patch_classify(uint32_t) { return IsaPatchClass::kOther; }
+uint32_t isa_patch_orig(uint64_t) { return 0; }
 void isa_patch_stats_log(IsaPatchLogFn) {}
 }  // namespace idroid
 extern "C" void idroid_signal_entry(int, siginfo_t*, void*) {}
@@ -259,6 +262,53 @@ int main() {
       ok(!isa_compat::emulate(&uc) && uc.uc_mcontext.pc == kCode,
          "ldapr: unaligned operand declines without faulting");
     }
+  }
+
+  // ---- isa_compat::emulate_insn with FJCVTZS (V30) ----
+  // The stale-icache retry calls emulate_insn with the pre-patch word
+  // while the live word at the PC is already the patched stub (a B).
+  // jscvt must still convert correctly AND accumulate the FPSR
+  // exception bits (the PF3 emulator only writes NZCV).
+  {
+    // fjcvtzs w1, d0; d0 = 1.5 -> 1, inexact.
+    uint32_t fjcv = 0x1E7E0001;
+    uint32_t stub = 0x14000000;  // b . (the patched stub branch)
+    memcpy(reinterpret_cast<void*>(kCode), &stub, sizeof stub);
+    ucontext_t uc{};
+    uc.uc_mcontext.pc = kCode;
+    uc.uc_mcontext.regs[1] = 0xdead;
+    // fpsimd context at the start of __reserved.
+    auto* fp = reinterpret_cast<fpsimd_context*>(uc.uc_mcontext.__reserved);
+    fp->head.magic = FPSIMD_MAGIC;
+    fp->head.size = sizeof(fpsimd_context);
+    fp->fpsr = 0;
+    fp->fpcr = 0;
+    // d0 = 1.5
+    uint64_t bits = 0x3FF8000000000000ull;
+    memcpy(&fp->vregs[0], &bits, sizeof bits);
+    bool handled = isa_compat::emulate_insn(&uc, fjcv);
+    ok(handled && uc.uc_mcontext.regs[1] == 1 && uc.uc_mcontext.pc == kCode + 4,
+       "emulate_insn fjcvtzs: converts with the pre-patch word, live word is a stub");
+    ok(handled && fp->fpsr == (1u << 4),
+       "emulate_insn fjcvtzs: FPSR accumulates Inexact (V30)");
+    ok(handled && (uc.uc_mcontext.pstate & 0x40000000u) == 0,
+       "emulate_insn fjcvtzs: NZCV Z=0 (inexact)");
+    // Exact value: d0 = 2.0 -> 2, no exception, Z=1.
+    bits = 0x4000000000000000ull;  // 2.0
+    memcpy(&fp->vregs[0], &bits, sizeof bits);
+    fp->fpsr = 0;
+    uc.uc_mcontext.pc = kCode;
+    uc.uc_mcontext.regs[1] = 0xdead;
+    uc.uc_mcontext.pstate = 0;
+    handled = isa_compat::emulate_insn(&uc, fjcv);
+    ok(handled && uc.uc_mcontext.regs[1] == 2 && fp->fpsr == 0 &&
+           (uc.uc_mcontext.pstate & 0x40000000u) != 0,
+       "emulate_insn fjcvtzs: exact value, no FPSR bits, Z=1");
+    // emulate() with the live stub word declines (it is not fjcvtzs),
+    // proving the retry needs emulate_insn, not emulate.
+    uc.uc_mcontext.pc = kCode;
+    ok(!isa_compat::emulate(&uc),
+       "emulate with the live stub word declines (needs emulate_insn)");
   }
 
   printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
