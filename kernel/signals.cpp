@@ -777,9 +777,17 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // syscall, instead of killing the process. This runs before the host-fault
   // check below on purpose: the faulting pc is host code (the memcpy), so
   // without this the copy would die as a "host fault". A fault on a host
-  // address inside a copy is still a host bug and falls through.
+  // address inside a copy is still a host bug and falls through. It is a
+  // no-op when no copy is armed, so the cas32 recovery below still runs.
   if (sig == SIGSEGV || sig == SIGBUS)
     guestmem::guarded_copy_fault(reinterpret_cast<uint64_t>(si->si_addr));
+  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  if ((sig == SIGSEGV || sig == SIGBUS) &&
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+    return;
+  }
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
