@@ -83,6 +83,12 @@ public final class LogTailTest {
                 "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n== gpu-host.log.prev ==\n[gpu] p1\n== ikernel.exit ==\ne1\n");
         failures += check("prev lines prefixed, exit lines not",
                 LogTail.copyText("", "", "p\n", "e\n").contains("[gpu] e"), false);
+        failures += check("ikernel prev section",
+                LogTail.copyText("a\n", "g\n", "", "", "old boot\n"),
+                "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n== ikernel.log.prev ==\nold boot\n");
+        failures += check("all sections",
+                LogTail.copyText("a\n", "g\n", "p1\n", "e1\n", "o1\n"),
+                "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n== gpu-host.log.prev ==\n[gpu] p1\n== ikernel.exit ==\ne1\n== ikernel.log.prev ==\no1\n");
         return failures;
     }
 

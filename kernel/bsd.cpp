@@ -204,6 +204,10 @@ Sys do_mmap(const uint64_t* a) {
   bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
+  // (fix-oom) As in vm::map_anon: guest anonymous memory is demand-paged, so do not
+  // charge commit for it — a burst of guest allocations under memory pressure must not
+  // fail the mmap with ENOMEM while pages are still free.
+  if (anon) lflags |= MAP_NORESERVE;
   if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
   memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared

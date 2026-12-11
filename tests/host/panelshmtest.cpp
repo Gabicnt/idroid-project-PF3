@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
   check(r == (ssize_t)sizeof hello, "hello arrives whole");
   check(hello[0] == kHello && hello[1] == 128, "hello magic and tile size");
   const uint32_t slot_bytes = hello[2], memfd_bytes = hello[3];
-  check(slot_bytes == 16u << 20 && memfd_bytes == 2 * slot_bytes, "hello slot sizes");
+  check(slot_bytes == 12u << 20 && memfd_bytes == 2 * slot_bytes, "hello slot sizes");
   cmsghdr* c = CMSG_FIRSTHDR(&msg);
   check(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS, "hello carries the fd");
   int memfd = -1;

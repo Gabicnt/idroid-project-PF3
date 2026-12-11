@@ -350,7 +350,12 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+  // (fix-oom) Guest anonymous memory is demand-paged over the PROT_NONE reservation, and
+  // XNU lets a large allocation succeed and kills on touch (jetsam) rather than refusing
+  // it up front: do not charge commit for it, so a burst of guest allocations under
+  // memory pressure fails on touch (like iOS) instead of failing the mmap with
+  // KERN_NO_SPACE while pages are still free. Untouched pages cost no RSS either way.
+  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
     return 3;
   mark(addr, len, true);
   *addr_io = addr;

@@ -364,7 +364,9 @@ void* listen_main(void*) {
 constexpr uint32_t kTileHelloMagic = 0x48504449;  // 'IDPH'
 constexpr uint32_t kTileFrameMagic = 0x4d464449;  // 'IDFM'
 constexpr uint32_t kResyncMagic = 0x52464449;    // 'IDFR'
-constexpr size_t kSlotBytes = 16u << 20;         // one full frame, with room (1170x2532x4 ~ 11.3 MiB)
+constexpr size_t kSlotBytes = 12u << 20;         // one full frame, with room (1170x2532x4 ~ 11.3 MiB).
+// A bigger frame does not need a bigger slot: serve_panel_shm sends it inline over the
+// socket instead (see below), so 12 MiB is a cap on shared memory, not on picture size.
 constexpr int kShmSlots = 2;
 
 // Sends `p` on the stream socket, attaching `sendfd` with SCM_RIGHTS on the
