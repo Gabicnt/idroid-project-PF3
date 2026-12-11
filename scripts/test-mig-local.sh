@@ -7,7 +7,11 @@
 # message shorter than its routine's minimum with MIG_BAD_ARGUMENTS before
 # dispatch. Builds with the NDK for aarch64 and runs under
 # qemu-aarch64-static (ipc.cpp has an aarch64 asm in the timer path, so it
-# cannot build for the host x86_64).
+# cannot build for the host x86_64). Since the V3/V8/V9/V10 fixes it also
+# links the real kernel/iokit.cpp (plus path.cpp/darwin.cpp for the
+# registry file and the Unix-socket path translation) against a synthetic
+# registry, so the IOKit serve() path is exercised for real instead of
+# through a stub.
 set -e
 cd "$(dirname "$0")/.."
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
@@ -15,7 +19,8 @@ CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang+
 mkdir -p build/host
 if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    -Ikernel tests/host/migtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/mig.cpp -o build/host/migtest
+    -Ikernel tests/host/migtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/mig.cpp \
+    kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/migtest
 elif [ -x build/host/migtest ]; then
   # The CI's arm64 runner has no NDK (it has none for arm64 Linux): the
   # build job compiles migtest and carries it in the android-arm64
