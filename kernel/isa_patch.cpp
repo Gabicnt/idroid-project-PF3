@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "guestmem.h"
+#include "log.h"
 
 namespace idroid {
 
@@ -586,12 +587,19 @@ struct PatchEntry {
   uint8_t cls = 0;
 };
 
-constexpr int kPatchTableSize = 1024;
+constexpr int kPatchTableSize = 8192;
 PatchEntry g_patch_table[kPatchTableSize];
 
+// 8192 entries (V42): the old 1024-entry table filled up on a long boot
+// (a JIT-heavy process faults thousands of distinct sites), and a full
+// probe window silently left every later site unpatched — each fault
+// then paid the full emulation path forever. Entries are bound to their
+// pc for life, so there is no eviction: resetting a live entry would
+// race with concurrent patching. 8192 entries is 8× the old table for
+// 8× the headroom at ~256 KiB of pre-allocated table.
 uint32_t patch_hash(uint64_t pc) {
   uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ULL;
-  return (uint32_t)(h >> (64 - 10)) & (kPatchTableSize - 1);
+  return (uint32_t)(h >> (64 - 13)) & (kPatchTableSize - 1);
 }
 
 // Find the slot for pc, claiming it when create is set. nullptr when the
@@ -611,6 +619,12 @@ PatchEntry* patch_find(uint64_t pc, bool create) {
       if (e->pc.load(std::memory_order_acquire) == pc) return e;
     }
   }
+  // The probe window is full: say so once (V42), so a boot that stops
+  // patching new sites is visible instead of silently slow.
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true, std::memory_order_relaxed))
+    logf("ikernel: isa patch table full (%d entries): site %#llx stays unpatched",
+         kPatchTableSize, static_cast<unsigned long long>(pc));
   return nullptr;
 }
 
