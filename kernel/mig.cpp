@@ -116,12 +116,18 @@ class Reply {
       memcpy(d + 12, &sp.ool_len, 4);
       put(d, 16);
     }
-    // The NDR record is always present in a complex reply, even with no
-    // inline payload (V24): a future OOL-only reply would otherwise be
-    // malformed and the client would answer MIG_REPLY_MISMATCH. Every
-    // caller today attaches a payload, so this changes no live reply.
-    put_ndr();
+    // MIG puts an NDR record after the descriptors only when inline data
+    // follows (as Reply::ports does): a port-only reply is header + count +
+    // descriptors, with no NDR. Emitting one unconditionally (V24) grew
+    // every port-only reply by 8 bytes, and the client's
+    // __MIG_check__Reply rejects the oversized reply with
+    // MIG_REPLY_MISMATCH — which is what killed the pf3.8.2 boot (the
+    // launchd_cache_loader could not find AMFI because
+    // get_matching_service answered 48 bytes instead of 40). Every live
+    // OOL reply carries an inline payload (a size/count), so the
+    // payload-empty case has no OOL caller today.
     if (!sp.payload.empty()) {
+      put_ndr();
       put(sp.payload.data(), static_cast<uint32_t>(sp.payload.size()));
     }
     return finish();
