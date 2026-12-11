@@ -73,6 +73,16 @@ public final class LogTailTest {
         failures += check("no trailing newline", LogTail.copyText("a", "g"),
                 "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n");
         failures += check("crlf in copy", LogTail.copyText("a\r\n", ""), "== ikernel.log ==\na\n== gpu-host.log ==\n");
+        // The dead host's log and the ikernel's death note join only where they
+        // say anything; absent, the copy is exactly the two logs.
+        failures += check("prev section", LogTail.copyText("a\n", "g\n", "p1\n", ""),
+                "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n== gpu-host.log.prev ==\n[gpu] p1\n");
+        failures += check("exit section", LogTail.copyText("a\n", "g\n", "", "ended: exit 137\n"),
+                "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n== ikernel.exit ==\nended: exit 137\n");
+        failures += check("prev and exit sections", LogTail.copyText("a\n", "g\n", "p1\n", "e1\n"),
+                "== ikernel.log ==\na\n== gpu-host.log ==\n[gpu] g\n== gpu-host.log.prev ==\n[gpu] p1\n== ikernel.exit ==\ne1\n");
+        failures += check("prev lines prefixed, exit lines not",
+                LogTail.copyText("", "", "p\n", "e\n").contains("[gpu] e"), false);
         return failures;
     }
 

@@ -44,6 +44,23 @@ public final class KernelTest {
                 Kernel.waitGone(Collections.singletonList(Integer.valueOf(ownPid())), 200), false);
         failures += check("waitGone: empty", Kernel.waitGone(Collections.<Integer>emptyList(), 100), true);
 
+        // exitMeaning: what an ikernel exit value says about its death (128 + the
+        // signal where a signal killed it).
+        failures += check("exitMeaning: 0", Kernel.exitMeaning(0), "exited normally");
+        failures += check("exitMeaning: 1", Kernel.exitMeaning(1), "exited with code 1");
+        failures += check("exitMeaning: 137 is SIGKILL",
+                Kernel.exitMeaning(137).contains("SIGKILL"), true);
+        failures += check("exitMeaning: 137 names the low-memory killer",
+                Kernel.exitMeaning(137).contains("low-memory"), true);
+        failures += check("exitMeaning: 139 is SIGSEGV",
+                Kernel.exitMeaning(139).contains("SIGSEGV"), true);
+        failures += check("exitMeaning: 134 is SIGABRT",
+                Kernel.exitMeaning(134).contains("SIGABRT"), true);
+        failures += check("exitMeaning: 143 is SIGTERM",
+                Kernel.exitMeaning(143).contains("SIGTERM"), true);
+        failures += check("exitMeaning: 130 is signal 2",
+                Kernel.exitMeaning(130).contains("signal 2"), true);
+
         if (failures > 0) {
             System.out.println("KernelTest: " + failures + " failures");
             System.exit(1);
@@ -77,6 +94,14 @@ public final class KernelTest {
     private static int check(String name, boolean got, boolean want) {
         if (got != want) {
             System.out.println("KernelTest: " + name + ": " + got + ", want " + want);
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int check(String name, String got, String want) {
+        if (!got.equals(want)) {
+            System.out.println("KernelTest: " + name + ": \"" + got + "\", want \"" + want + "\"");
             return 1;
         }
         return 0;

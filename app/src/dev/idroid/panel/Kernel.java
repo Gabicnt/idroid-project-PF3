@@ -51,6 +51,7 @@ final class Kernel {
         if (liveYoungIkernel()) return State.RUNNING;  // a boot this app did not start, still starting up
         killAll();  // what is left of a boot that no longer serves the panel
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        new File(home, "ikernel.exit").delete();  // the last boot's death, if any: this boot's watcher writes its own
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
@@ -67,12 +68,59 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            watchProcess(process, home);  // its death, when it comes, leaves a reason
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
             Log.e(TAG, "cannot start ikernel", e);
             return State.FAILED;
         }
+    }
+
+    /**
+     * Watches the ikernel this boot started: when it ends while still this boot's, says
+     * why (logcat and files/ikernel.exit), so a guest that dies without a log line — killed
+     * by the system's low-memory killer, a segfault — still leaves a reason. A process
+     * replaced by a new boot, or ended on purpose by shutdown(), is not reported: by then
+     * `process` is another process, or null. The exit value is the JDK's: a process killed
+     * by a signal reports 128 + the signal.
+     */
+    private static void watchProcess(Process p, File home) {
+        Thread watcher = new Thread(() -> {
+            int exit;
+            try {
+                exit = p.waitFor();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (process != p) return;  // replaced, or ended on purpose
+            String report = "ikernel ended: exit " + exit + " (" + exitMeaning(exit) + ")";
+            Log.w(TAG, report);
+            try {
+                java.nio.file.Files.write(new File(home, "ikernel.exit").toPath(),
+                        (report + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                Log.w(TAG, "cannot write ikernel.exit", e);
+            }
+        }, "ikernel-watch");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    /** What an ikernel exit value means, in plain words. Pure, for the host test. */
+    static String exitMeaning(int exit) {
+        if (exit == 0) return "exited normally";
+        if (exit >= 128) {
+            switch (exit - 128) {
+                case 9: return "killed by signal 9 (SIGKILL) — most likely the system's low-memory killer";
+                case 11: return "killed by signal 11 (SIGSEGV, a segfault)";
+                case 6: return "killed by signal 6 (SIGABRT, an abort)";
+                case 15: return "killed by signal 15 (SIGTERM, ended on purpose)";
+                default: return "killed by signal " + (exit - 128);
+            }
+        }
+        return "exited with code " + exit;
     }
 
     /**

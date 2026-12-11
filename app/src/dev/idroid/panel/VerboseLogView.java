@@ -28,9 +28,10 @@ import java.util.List;
  * the panel while iOS starts (MainActivity), where the setting is on. The logs
  * fall as they come (LogTail), newest at the bottom, the view following them
  * only while the user is already at the bottom — scrolled up, it stays put, so
- * reading is not pulled away. "Copy log" puts the whole of both logs on the
+ * reading is not pulled away. "Copy log" puts the whole of the logs on the
  * clipboard (LogTail.copyText: the files entire, not just what is on the
- * screen); "Share" sends them as the settings' ZIP (LogShare); "Exit" turns
+ * screen — the dead GPU host's log and the ikernel's death note join where
+ * they say anything); "Share" sends them as the settings' ZIP (LogShare); "Exit" turns
  * the verbose log off and goes back to the splash screen.
  */
 final class VerboseLogView extends LinearLayout {
@@ -158,7 +159,7 @@ final class VerboseLogView extends LinearLayout {
         log.setText(R.string.verbose_waiting);
     }
 
-    /** The whole of both logs on the clipboard (the files entire, read off the UI thread). */
+    /** The whole of the logs on the clipboard (the files entire, read off the UI thread). */
     private void copyLog() {
         new Thread(() -> {
             String text;
