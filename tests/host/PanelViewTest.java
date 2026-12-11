@@ -24,6 +24,16 @@ public final class PanelViewTest {
         failures += check("above it is not", PanelView.insideBounds(540, b[1] - 1, b), false);
         failures += check("below it is not", PanelView.insideBounds(540, b[3] + 1, b), false);
         failures += check("no button is not", PanelView.insideBounds(540, 1500, null), false);
+        // The verbose button, at the panel's top right: its right edge is the corner's,
+        // its top the corner's, wider than its label and tall enough to tap.
+        float[] v = PanelView.verboseBounds(1050, 30, 200, 60);
+        failures += check("verbose right edge", v[2], 1050);
+        failures += check("verbose top edge", v[1], 30);
+        failures += check("verbose height", v[3] - v[1], 60);
+        failures += check("verbose wider than the label", v[2] - v[0] > 200, true);
+        failures += check("verbose center is on it", PanelView.insideBounds((v[0] + v[2]) / 2, (v[1] + v[3]) / 2, v), true);
+        failures += check("verbose left of it is not", PanelView.insideBounds(v[0] - 1, (v[1] + v[3]) / 2, v), false);
+        failures += check("verbose above it is not", PanelView.insideBounds((v[0] + v[2]) / 2, v[1] - 1, v), false);
         if (failures > 0) {
             System.out.println("PanelViewTest: " + failures + " failures");
             System.exit(1);
