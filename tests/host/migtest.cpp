@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Host test for the MIG request hardening (brecha #19): mig::parse validates
-// the NDR record and every descriptor against the end of the message, arg()
-// never reads past the inline data parse() located, serve() rejects a message
-// shorter than its routine's minimum with MIG_BAD_ARGUMENTS before dispatch,
-// and the iokit Reader clamps its reads to the inline data. Everything goes
+// every descriptor against the end of the message, arg() never reads past the
+// inline data parse() located, serve() rejects a message shorter than its
+// routine's minimum with MIG_BAD_ARGUMENTS before dispatch, and the iokit
+// Reader clamps its reads to the inline data. A routine with no input
+// arguments sends a bare 24-byte header with no NDR record, and parse()
+// tolerates that (data = end, data_len = 0, as upstream does) instead of
+// rejecting it — so task_restartable_ranges_synchronize (8001), task_suspend
+// (3407) and friends answer KERN_SUCCESS. Everything goes
 // through the public mach_msg entry point to the host kobject port, so the
 // reply is a real MIG reply read back from the guest buffer (RetCode at
 // offset 32: header 24 + NDR 8). Links the real kernel/ipc.cpp +
@@ -136,6 +140,8 @@ static int checks = 0;
 // The MIG routine ids under test (kernel/gen/mig_names.inc).
 static const uint32_t kHostInfo = 200;
 static const uint32_t kHostPageSize = 202;
+static const uint32_t kTaskSuspend = 3407;  // task_suspend: no input arguments
+static const uint32_t kRestartableSync = 8001;  // task_restartable_ranges_synchronize: no input arguments
 static const int32_t kMigBadArguments = -300;
 static const int32_t kMigBadId = -303;
 
@@ -279,15 +285,20 @@ int main() {
     CHECK(retcode(g) == kMigBadArguments,
           "host_info with no inline data should be MIG_BAD_ARGUMENTS, got %d", retcode(g));
   }
-  // 5. A message with no NDR record at all (header only, size 24): parse()
-  // refuses it instead of pointing rq.data past the end.
+  // 5. A message with no NDR record at all (header only, size 24) for a
+  // routine with no input arguments: parse() tolerates the missing NDR
+  // (upstream does the same), so host_page_size answers KERN_SUCCESS with
+  // the page size instead of MIG_BAD_ARGUMENTS. This is the launchd-abort
+  // fix: task_restartable_ranges_synchronize (8001) sends exactly this.
   {
     uint64_t g = guest_mig(kHostPageSize, {});
     uint64_t r = mig_call(g, 24, kBits, kHostPageSize);
     CHECK(r == ipc::MACH_MSG_SUCCESS, "header-only message should send+receive, got %#llx",
           (unsigned long long)r);
-    CHECK(retcode(g) == kMigBadArguments,
-          "header-only message should be MIG_BAD_ARGUMENTS, got %d", retcode(g));
+    CHECK(retcode(g) == 0,
+          "header-only host_page_size should be KERN_SUCCESS, got %d", retcode(g));
+    CHECK(reply_u64(g, 36) == 16384, "header-only host_page_size should be 16384, got %llu",
+          (unsigned long long)reply_u64(g, 36));
   }
   // 6. A COMPLEX message whose descriptor count lies (says 5, room for 1):
   // the old parse() read p[11] past the end; now it is MIG_BAD_ARGUMENTS.
@@ -310,6 +321,37 @@ int main() {
           (unsigned long long)r);
     CHECK(retcode(g) == kMigBadId, "unknown id RetCode should be MIG_BAD_ID (%d), got %d",
           kMigBadId, retcode(g));
+  }
+  // 8. Regression (launchd abort 2026-12-10 21:09): a bare 24-byte header for
+  // task_restartable_ranges_synchronize (8001) — no NDR, no inline data —
+  // must answer KERN_SUCCESS, not MIG_BAD_ARGUMENTS.
+  {
+    uint64_t g = guest_mig(kRestartableSync, {});
+    uint64_t r = mig_call(g, 24, kBits, kRestartableSync);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "bare 8001 should send+receive, got %#llx",
+          (unsigned long long)r);
+    CHECK(retcode(g) == 0, "bare 8001 RetCode should be KERN_SUCCESS, got %d", retcode(g));
+  }
+  // 9. Same for task_suspend (3407), another no-argument routine whose bare
+  // header used to trip the same parse() check.
+  {
+    uint64_t g = guest_mig(kTaskSuspend, {});
+    uint64_t r = mig_call(g, 24, kBits, kTaskSuspend);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "bare 3407 should send+receive, got %#llx",
+          (unsigned long long)r);
+    CHECK(retcode(g) == 0, "bare 3407 RetCode should be KERN_SUCCESS, got %d", retcode(g));
+  }
+  // 10. A no-argument routine WITH its NDR record still works (the normal
+  // form, covered again here explicitly): host_page_size with NDR.
+  {
+    std::vector<uint8_t> body(kNdr, kNdr + 8);
+    uint64_t g = guest_mig(kHostPageSize, body);
+    uint64_t r = mig_call(g, 32, kBits, kHostPageSize);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "host_page_size with NDR should send+receive, got %#llx",
+          (unsigned long long)r);
+    CHECK(retcode(g) == 0, "host_page_size with NDR RetCode should be 0, got %d", retcode(g));
+    CHECK(reply_u64(g, 36) == 16384, "host_page_size with NDR should be 16384, got %llu",
+          (unsigned long long)reply_u64(g, 36));
   }
 
   std::printf("migtest: %d checks, %d failures\n", checks, failures);
