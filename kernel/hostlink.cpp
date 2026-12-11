@@ -48,6 +48,7 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kTakesTilesMagic = 0x4C544449;  // 'IDTL'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -114,6 +115,15 @@ void* touch_main(void* arg) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
       pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kTakesTilesMagic) {
+      // The client takes tile damage ('IDFT') instead of full frames: that is
+      // what the server sends every client already (serve_client), so there is
+      // nothing to record — only to take the packet, not drop the connection
+      // on it. (It used to fall into the `else` below, which closed the
+      // connection on the first packet of every connect; the app reconnected
+      // forever, never counted as connected, and its boot animation never
+      // faded — the GPU layer stayed hidden behind it.)
       continue;
     } else {
       break;

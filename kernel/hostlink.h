@@ -29,6 +29,9 @@
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
+//   tiles instead of full frames: u32 'IDTL', u32 1, then zeros: tile damage ('IDFT')
+//     instead of full frames. The server sends every client tiles already, so
+//     this changes nothing on its end; it only says the client speaks them.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
