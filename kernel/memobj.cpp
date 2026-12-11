@@ -213,6 +213,8 @@ void collect() {
   // its word: one still mapped in an unscanned process would be freed
   // and its slot reused under the live mapping.
   bool complete = n < 1024;
+  static thread_local char chunk[64 << 10];
+  static thread_local char line[1024];
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
     snprintf(p, sizeof p, "/proc/%d/maps", pids[k]);
@@ -1144,7 +1146,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   // (V28): validate the source range before rounding — size + off_in_page
   // can wrap and make len small, so the rounded check below would pass a
   // range the guest believes is fully remapped while only part of it is.
-  if (!range_in_guest(src, size)) return 1;
+  if (!vm::range_in_guest(src, size)) return 1;
   uint64_t off_in_page = src & (vm::kPage - 1);
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
