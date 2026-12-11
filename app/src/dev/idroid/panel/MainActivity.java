@@ -26,6 +26,7 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
+    private CameraLink camera;
     private PanelView panel;
     private HomeReady homeReady;
     private VerboseLogView verboseView;  // the boot log over the splash, where the setting is on
@@ -269,7 +270,10 @@ public final class MainActivity extends Activity {
         sound = new AudioLink();
         sound.start();
         syncVerbose();
+        try { camera = new CameraLink(this); }
+        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
     }
+
 
     /**
      * The boot: the installed cache prepared again where its format is stale, then
@@ -364,8 +368,16 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == CameraLink.REQUEST && camera != null)
+            camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+    }
+
+    @Override
     protected void onStop() {
         if (verboseView != null) verboseView.stop();  // the tail rests while away; onStart starts it again
+        if (camera != null) { camera.close(); camera = null; }
         sound.stop();
         link.stop();
         homeReady.stop();

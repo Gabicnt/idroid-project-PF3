@@ -95,7 +95,7 @@ final class Gpu {
         generation++;
         watchHost(generation);
         Log.i(TAG, "the GPU's host is up");
-        return options(c);
+        return options(c, home);
     }
 
     /**
@@ -400,10 +400,13 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c) {
+    private static List<String> options(Context c, File home) {
         List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET, "--gpu-not", "cameracaptured",
-                "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+        Collections.addAll(o, "--gpu", SOCKET);
+        File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
+        if (!cameraProvider.isFile())
+            Collections.addAll(o, "--gpu-not", "cameracaptured");
+        Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",

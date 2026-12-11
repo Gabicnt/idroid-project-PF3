@@ -10,6 +10,8 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -140,10 +142,52 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
   return path::resolve(gpth, follow, host_out, nullptr, base);
 }
 
+Sys open_camera(int flags, uint8_t stream) {
+  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../camera.sock", path::root()) >=
+      static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
+  int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  ucred peer{};
+  socklen_t peer_len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid()) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
+  if (sent != sizeof(stream)) {
+    const int err = sent < 0 ? errno : EIO;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  // The camera streams are not files: cameracaptured opens them as sockets to
+  // CameraLink (#231). They bypass open_host_path, which returns a raw fd, while
+  // open_camera returns a Sys. (Everything else below — O_TRUNC, narrow, disk,
+  // audio — already lives in open_host_path.)
+  if (!strcmp(host_path, "/dev/idroid-camera-stream"))
+    return open_camera(d::open_flags_to_linux(dflags), 5);
+  if (!strcmp(host_path, "/dev/idroid-camera-front-stream"))
+    return open_camera(d::open_flags_to_linux(dflags), 7);
   // (V38): the disk/stub dispatch lives in open_host_path, shared with
   // the posix_spawn file actions.
   int fd = open_host_path(host_path, dflags, mode);
