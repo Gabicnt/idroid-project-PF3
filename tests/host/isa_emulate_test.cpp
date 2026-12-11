@@ -137,6 +137,14 @@ void check_branch_auth() {
   r.x[3] = 0x3000;
   ok(idroid::isa_emulate_sigill(0xD71F0864, &r, &kMem) && r.pc == 0x3000,
      "braa x3, x4 -> pc = x3");
+  // The fsck_apfs crash (2026-12-11): braa x16, x17 at 0x100057f80 with
+  // the dispatch-table target in x16 (a dyld-cache address). The handler
+  // must jump to x16, not decline.
+  r = fresh(0x100057f80);
+  r.x[16] = 0x18c39d940;
+  r.x[17] = 0x10007cb58;
+  ok(idroid::isa_emulate_sigill(0xD71F0A11, &r, &kMem) && r.pc == 0x18c39d940,
+     "braa x16, x17 (fsck) -> pc = x16");
   r = fresh(0x2000);
   r.x[5] = 0x3000;
   ok(idroid::isa_emulate_sigill(0xD73F08A6, &r, &kMem) && r.pc == 0x3000 && r.x[30] == 0x2004,

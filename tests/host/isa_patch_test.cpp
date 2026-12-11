@@ -411,6 +411,19 @@ void check_patch_site() {
   ok(stub5 != 0, "patch_site fjcvtzs+cmp: site is now a branch");
   memcpy(head, reinterpret_cast<void*>(stub5), sizeof head);
   ok(head[0] == 0x9E780001, "patch_site fjcvtzs+cmp: fast entry (fcvtzs x1, d0)");
+  // Stale-icache retry (fsck_apfs, 2026-12-11): a BRAA site, patched to
+  // BR, remembers its original word so the handler can emulate the
+  // pre-patch word the CPU actually executed (the live BR declines).
+  uint64_t site6 = reinterpret_cast<uint64_t>(code);
+  uint32_t braa = 0xD71F0A11;  // braa x16, x17 (fsck_apfs at 0x100057f80)
+  memcpy(reinterpret_cast<void*>(site6), &braa, 4);
+  ok(idroid::isa_patch_orig(site6) == 0, "patch_orig unpatched site: 0");
+  ok(idroid::isa_patch_site(site6, braa), "patch_site braa -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site6), 4);
+  ok(live == 0xD61F0200, "patch_site braa: site is now br x16");
+  ok(idroid::isa_patch_orig(site6) == braa, "patch_orig patched braa: original word");
+  ok(idroid::isa_patch_orig(site) == pacia2,
+     "patch_orig rewritten site: latest original word");
   munmap(code, 24576);
 }
 

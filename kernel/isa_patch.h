@@ -116,6 +116,15 @@ void isa_patch_count(uint64_t pc, uint32_t insn, bool emulated);
 // failed) — the handler just keeps emulating. Never fails the emulation.
 bool isa_patch_site(uint64_t pc, uint32_t insn);
 
+// The original (pre-patch) instruction word at a patched site, for the
+// SIGILL handler's stale-icache retry (see kernel/signals.cpp): the CPU
+// may execute the pre-patch word still in its icache after the site was
+// patched to a native word, so the handler reads the native word (which
+// the emulator declines) while the CPU actually ran the PAuth word.
+// Returns the original word when the site is patched (state 2), or 0
+// when the site was never patched. Async-signal-safe: only atomic loads.
+uint32_t isa_patch_orig(uint64_t pc);
+
 // Total SIGILL faults seen (emulated or not).
 uint64_t isa_patch_total();
 

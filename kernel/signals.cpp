@@ -605,8 +605,22 @@ bool emulate_sigill(ucontext_t* uc) {
     isa_regs_from_ucontext(uc, &regs);
     static const IsaMem mem{isa_mem_load, isa_mem_store};
     if (!isa_emulate_sigill(insn, &regs, &mem)) {
-      isa_patch_count(pc, insn, false);
-      return false;
+      // Stale-icache retry (fsck_apfs, 2026-12-11): the CPU may still
+      // hold the pre-patch word in its icache after the site was patched
+      // to a native word (BRAA -> BR). The CPU then faults on the stale
+      // PAuth word while the handler reads the live native word, which
+      // the emulator declines (a plain BR is not a PAuth instruction) —
+      // and the process dies on a SIGILL it should have survived. The
+      // patch table remembers the original word, which is what the CPU
+      // actually executed: retry the emulation with it. The site stays
+      // patched (isa_patch_site below is a no-op for it), and the guest
+      // resumes at the emulated target instead of crashing.
+      uint32_t orig = isa_patch_orig(pc);
+      if (orig == 0 || orig == insn || !isa_emulate_sigill(orig, &regs, &mem)) {
+        isa_patch_count(pc, insn, false);
+        return false;
+      }
+      insn = orig;  // count/log/patch the word actually emulated
     }
     isa_regs_to_ucontext(&regs, uc);
   }

@@ -827,6 +827,16 @@ bool isa_patch_site(uint64_t pc, uint32_t insn) {
   return ok;
 }
 
+uint32_t isa_patch_orig(uint64_t pc) {
+  PatchEntry* e = patch_find(pc, false);
+  if (e == nullptr) return 0;
+  // Committed (state 2, release store in isa_patch_site) means orig and
+  // patched were written before the state became visible; the acquire
+  // load pairs with that release, so orig is safe to read.
+  if (e->state.load(std::memory_order_acquire) != 2) return 0;
+  return e->orig;
+}
+
 uint64_t isa_patch_total() { return g_total.load(std::memory_order_relaxed); }
 
 void isa_patch_stats_log(IsaPatchLogFn emit) {
