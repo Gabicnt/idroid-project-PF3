@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -23,8 +24,11 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "proc.h"
 #include "shm.h"
 #include "vm.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::iosurface {
 namespace {
@@ -57,6 +61,9 @@ struct Surface {
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
+  // (V34) when surface_gone was last tried for this dying surface, in
+  // steady-clock nanoseconds; 0 is never, so the reaper tries it at once.
+  uint64_t last_try_ns = 0;
 };
 
 struct Table {
@@ -191,6 +198,43 @@ void detach(uint32_t id) {
   }
 }
 
+uint64_t now_ns() {
+  return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+// The dying surface's part of the surface RAM back to the system, and
+// zeros for the surface that takes the part next (g->lock held for the
+// mark-unused half). Shared by drop_global and the reaper below.
+void release_ram(uint32_t id, uint64_t ram_at, uint64_t ram_len) {
+  int fd = -1;
+  uint64_t ram_size = 0;
+  if (gpu::surface_ram(&fd, &ram_size))
+    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+  shm::Hold h(g->lock);
+  for (auto& s : g->s)
+    if (s.used && s.dying && s.id == id) s.used = false;
+}
+
+// (V34) a dying surface's part of the surface RAM is not given out again
+// until the GPU's host uses it no more, and surface_gone can fail
+// transiently (the host is busy) — a surface left dying then leaked its
+// part forever. Retry each dying in-RAM surface not tried in the last
+// 10 s; surface_gone can block up to 3 s, so it runs outside g->lock.
+void reap_dying() {
+  const uint64_t now = now_ns();
+  std::vector<std::pair<uint32_t, std::pair<uint64_t, uint64_t>>> due;
+  {
+    shm::Hold h(g->lock);
+    for (auto& s : g->s)
+      if (s.used && s.dying && s.in_ram && now - s.last_try_ns >= 10ull * 1000000000ull) {
+        s.last_try_ns = now;
+        due.emplace_back(s.id, std::make_pair(s.ram_at, s.ram_len));
+      }
+  }
+  for (const auto& [id, part] : due)
+    if (gpu::surface_gone(id)) release_ram(id, part.first, part.second);
+}
+
 void drop_global(uint32_t id) {
   bool gone = false, in_ram = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
@@ -200,8 +244,10 @@ void drop_global(uint32_t id) {
     if (s && --s->refs <= 0) {
       gone = true;
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
-      if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
-      else s->used = false;
+      if (in_ram) {
+        s->dying = true;  // its part of the surface RAM stays its own for now
+        s->last_try_ns = now_ns();  // (V34) surface_gone is tried just below
+      } else s->used = false;
     }
   }
   if (!gone) return;
@@ -218,14 +264,7 @@ void drop_global(uint32_t id) {
          id, (unsigned long long)ram_len);
     return;
   }
-  // Its memory back to the system, and zeros for the surface that takes the part next.
-  int fd = -1;
-  uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
-    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
-  shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  release_ram(id, ram_at, ram_len);
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -317,6 +356,11 @@ bool layout(Props& p) {
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
                        pl.bytes_per_row, pl.size)) return false;
       if (!pl.offset && i) pl.offset = align(at, 64);
+      // (V50) an explicit offset must be 64-byte aligned (the limits
+      // reply says so) and must not overlap a previous plane: a client
+      // that hands two planes the same bytes corrupts the other plane's
+      // pixels, and a misaligned one breaks the GPU's host copy.
+      if ((pl.offset & 63) || pl.offset < at) return false;
       if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
       at = std::max(at, pl.offset + pl.size);
     }
@@ -365,8 +409,15 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       if (!props) return kIOReturnBadArgument;
       // WebKit retries with a linear surface if the Apple lossless format
       // cannot be allocated. A successful allocation leaves its tiles blank.
-      if (props->pixel_format == 0x26773372 || props->pixel_format == 0x26623338)  // '&w3r', '&b38'
+      // (V50) the rejection itself is unchanged for now — but log who asks,
+      // so the next boot's log says whether anything but WebKit ever wants
+      // these formats before the rejection is judged safe to keep.
+      if (props->pixel_format == 0x26773372 || props->pixel_format == 0x26623338) {  // '&w3r', '&b38'
+        const char* base = strrchr(g_exe_path, '/');
+        ILOG(kMissing, "IOSurface: pid %d (%s) asked for the Apple lossless format %#x: refused",
+             proc::self_pid(), base ? base + 1 : g_exe_path, props->pixel_format);
         return kIOReturnUnsupported;
+      }
       Props p = *props;
       if (!layout(p)) return kIOReturnBadArgument;
       uint32_t id = 0;
@@ -378,6 +429,17 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+      }
+      if (!in_ram && ram_fd >= 0) {
+        // No room: a dying surface's part may be freeable (V34) — the
+        // GPU's host may be done with it now. Reap, then try again
+        // before falling back to a file of its own.
+        reap_dying();
+        shm::Hold h(g->lock);
+        in_ram = ram_room(ram_len, ram_size, &ram_at);
+      }
+      {
+        shm::Hold h(g->lock);
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
@@ -514,7 +576,15 @@ void unhold(uint32_t id) {
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
   Local l;
-  if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
+  if (!local(id, &l) || !l.in_ram) return false;
+  // (V35) the GPU's host asks for the state page by its exact base, but
+  // other callers ask for a page-aligned offset inside the surface (the
+  // state page is its first page; the pixels follow it). Accept any
+  // page-aligned base inside the surface and hand back the rest of it; a
+  // non-page-aligned base still falls back to the host copy, as before.
+  if (base < l.addr + kStatePage || base >= l.addr + l.len) return false;
+  const uint64_t offset = base - (l.addr + kStatePage);
+  if ((offset & (vm::kPage - 1)) || length > l.len - kStatePage - offset) return false;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
@@ -522,8 +592,8 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
     s->on_gpu = true;
   }
   word(l, kStOnGpu)->store(1);
-  *at = l.ram_at + kStatePage;
-  *pages_length = l.len - kStatePage;
+  *at = l.ram_at + kStatePage + offset;
+  *pages_length = l.len - kStatePage - offset;
   return true;
 }
 
