@@ -278,6 +278,13 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, path_buf, argc, argv, envp, &lo, &hi, th->thread_port);
+  if (!sp) {
+    // (V29): argv/envp do not fit the 8 MiB stack — fail the exec (E2BIG)
+    // instead of pushing below the mapping and SIGSEGVing the ikernel.
+    logf("ikernel: cannot exec %s: argv/envp too big for the stack (E2BIG)", path_buf);
+    on_exit(127 << 8);
+    _exit(127);
+  }
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
 
