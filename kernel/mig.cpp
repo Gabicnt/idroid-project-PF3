@@ -701,6 +701,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, Request& rq, uint8_t* out, uint32_t cap,
     case gen::MIG_mach_vm_read: {
       // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8);
+      // Who reads whom: the 2026-12-11 boot showed 53 mach_vm_read replies
+      // failing before the fix below; the first few calls name the caller
+      // (sender pid) and the target task, so the next boot says which
+      // daemon reads other tasks' memory. Only the first 8: vm_read is
+      // routine traffic (amfid validates every exec) and must not flood.
+      {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1) < 8)
+          logf("ikernel: mach_vm_read pid %u -> task %d addr %#llx size %#llx", rq.sender_pid,
+               static_cast<int>(rq.kobj_data), (unsigned long long)addr, (unsigned long long)size);
+      }
       int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
       if (hp < 0 || !size || size > (64u << 20)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
       static thread_local std::vector<uint8_t> buf;
