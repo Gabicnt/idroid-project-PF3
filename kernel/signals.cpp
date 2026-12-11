@@ -316,7 +316,10 @@ ThreadHost* thread_prepare() {
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
   // with them cannot run the cache with its keys on, which needs Linux 5.13 to turn off.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0) {
+  // (V40): the mask passed here is the set of keys to keep ON — 0xf used to
+  // ENABLE all four address keys, the opposite of what this comment says.
+  // Pass 0: no address key enabled.
+  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0, 0, 0, 0) != 0) {
     if (getauxval(AT_HWCAP) & HWCAP_PACA)
       fatal("the processor has pointer authentication, and its keys cannot be turned off "
             "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later)");
@@ -599,11 +602,15 @@ bool emulate_sigill(ucontext_t* uc) {
   // hardware (tests/guest/isa.c check_conversion requires
   // (fpsr & 0x9f) == flags). If jscvt declines (FPCR AH/FIZ, a trapping
   // FP exception) nothing here may execute the instruction: decline
-  // outright instead of letting the PF3 emulator run it. The site is
-  // still patched below (unless it is in a codeKeep image), so later
-  // executions run the stub natively.
+  // outright instead of letting the PF3 emulator run it. (V42): the
+  // decline used to return without counting the fault, and the comment
+  // above it lied — the site is NOT patched on this path, it returns
+  // before isa_patch_site below. Count it like every other decline.
   if ((insn & 0xFFFFFC00) == 0x1E7E0000) {
-    if (!isa_compat::emulate(uc)) return false;
+    if (!isa_compat::emulate(uc)) {
+      isa_patch_count(pc, insn, false);
+      return false;
+    }
   } else {
     IsaRegs regs;
     isa_regs_from_ucontext(uc, &regs);

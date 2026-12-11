@@ -226,11 +226,13 @@ public final class MainActivity extends Activity {
         }
         long deadline = android.os.SystemClock.uptimeMillis() + 30_000;
         while (FirmwareRecache.status.phase == FirmwareRecache.Phase.IDLE && !DownloadService.recaching()
-                && android.os.SystemClock.uptimeMillis() < deadline) {
+                && !DownloadService.recachePending() && android.os.SystemClock.uptimeMillis() < deadline) {
             try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
         }
-        if (FirmwareRecache.status.phase == FirmwareRecache.Phase.IDLE && !DownloadService.recaching()) return false;
-        while (FirmwareRecache.status.phase == FirmwareRecache.Phase.RUNNING || DownloadService.recaching()) {
+        if (FirmwareRecache.status.phase == FirmwareRecache.Phase.IDLE && !DownloadService.recaching()
+                && !DownloadService.recachePending()) return false;
+        while (FirmwareRecache.status.phase == FirmwareRecache.Phase.RUNNING || DownloadService.recaching()
+                || DownloadService.recachePending()) {
             if (!DownloadService.running() && !DownloadService.recaching()) break;  // service died: retry, don't hang
             panel.setStatus(app.getString(R.string.status_reprepare), SetupActivity.recacheStep(app));
             try { Thread.sleep(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }

@@ -647,7 +647,19 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     return 8;  // ENOEXEC
   }
   uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
-  uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
+  // (V26): sizeofcmds/ncmds come from the file header and are trusted
+  // nowhere else: a huge sizeofcmds used to alloca() a stack overflow
+  // before the pread below could notice the file is short, and the loops
+  // below read commands without bounds. The commands live on the heap
+  // now, and must fit the file (each command is at least 8 bytes).
+  if (st.st_size < 32 || sizeofcmds > (1u << 20) ||
+      sizeofcmds > static_cast<uint64_t>(st.st_size) - 32 ||
+      sizeofcmds < static_cast<uint64_t>(ncmds) * 8) {
+    close(fd);
+    return 8;  // ENOEXEC
+  }
+  std::vector<uint8_t> cmds_buf(sizeofcmds);
+  uint8_t* cmds = cmds_buf.data();
   if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
@@ -656,11 +668,19 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
-      if (rd<uint32_t>(cmds + off) == 0x19) {
-        uint64_t end = rd<uint64_t>(cmds + off + 24) + rd<uint64_t>(cmds + off + 32);
+      // (V26): every command is bounds-checked, as the cache patcher in
+      // this file already does — a short or corrupt header is ENOEXEC,
+      // not a read past the commands buffer.
+      if (off + 8 > sizeofcmds) { close(fd); return 8; }
+      uint32_t len = rd<uint32_t>(cmds + off + 4);
+      if (len < 8 || len > sizeofcmds - off) { close(fd); return 8; }
+      if (rd<uint32_t>(cmds + off) == 0x19 && len >= 72) {
+        uint64_t segaddr = rd<uint64_t>(cmds + off + 24), segsize = rd<uint64_t>(cmds + off + 32);
+        uint64_t end;
+        if (__builtin_add_overflow(segaddr, segsize, &end)) { close(fd); return 8; }
         if (end > total) total = end;
       }
-      off += rd<uint32_t>(cmds + off + 4);
+      off += len;
     }
     uint64_t aligned_total = vm::round_up(total);
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
@@ -668,11 +688,16 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     dyld_tramp = slide + aligned_total;
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+    // (V26): bounds-checked like the loop above; LC_UNIXTHREAD's entry
+    // sits at off+272, so a short command must not be read for it.
+    if (off + 8 > sizeofcmds) { close(fd); return 8; }
     uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
-    if (cmd == 0x5 /* LC_UNIXTHREAD */ && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
+    if (size < 8 || size > sizeofcmds - off) { close(fd); return 8; }
+    if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 280 && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
     }
     if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+      if (size < 72) { close(fd); return 8; }
       const uint8_t* c = cmds + off;
       char name[17] = {};
       memcpy(name, c + 8, 16);
@@ -681,6 +706,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       uint32_t initprot = rd<uint32_t>(c + 60);
       if (vmsize && vmaddr >= vm::kGuestLo) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
+        // (V26): the file range must be inside the file — a truncated
+        // file used to SIGBUS the ikernel in the memset below.
+        if (fileoff > static_cast<uint64_t>(st.st_size) ||
+            filesize > static_cast<uint64_t>(st.st_size) - fileoff) {
+          close(fd);
+          return 8;
+        }
         uint64_t mapped = 0;
         if (filesize) {
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
@@ -788,6 +820,26 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
 
   int nenv = 0;
   while (envp && envp[nenv]) ++nenv;
+
+  // (V29): the strings and the pointer block must fit the 8 MiB stack.
+  // copy_strings caps each string at 128 KiB but not the total, so 4096
+  // large arguments would push below the mapping and SIGSEGV the
+  // ikernel instead of failing the exec. 0 means "too big" (E2BIG).
+  uint64_t strings = 0;
+  for (int i = 0; i < argc; ++i) {
+    strings += strlen(argv[i]) + 1;
+    if (strings > kSize) return 0;
+  }
+  for (int i = 0; i < nenv; ++i) {
+    strings += strlen(envp[i]) + 1;
+    if (strings > kSize) return 0;
+  }
+  for (int i = 0; i < napple; ++i) {
+    strings += strlen(apple[i]) + 1;
+    if (strings > kSize) return 0;
+  }
+  uint64_t ptrs_bytes = static_cast<uint64_t>(argc + nenv + napple + 8) * 8;
+  if (ptrs_bytes > kSize - strings) return 0;
 
   // Strings at the top, then the pointer block below them.
   uint64_t sp = kTop;

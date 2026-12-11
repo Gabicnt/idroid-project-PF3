@@ -1071,7 +1071,11 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         memcpy(&d.guard_ctx, buf + off, 8);
         memcpy(&d.guard_flags, buf + off + 8, 2);
         memcpy(&name, buf + off + 12, 4);
-        copyin(name, buf[off + 10], &d.port, &d.right);
+        // (V47): an invalid name here is MACH_SEND_INVALID_RIGHT, as for
+        // a plain port descriptor — not a silent null port at the receiver.
+        if (!copyin(name, buf[off + 10], &d.port, &d.right)) {
+          return fail(i, MACH_SEND_INVALID_RIGHT);
+        }
         if (d.right == R_NONE) d.right = result_type(buf[off + 10]);
         off += 16;
       } else if (d.type == 1 || d.type == 3) {
@@ -1141,7 +1145,15 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
             return fail(i, MACH_SEND_INVALID_DATA);
           }
           for (uint32_t k = 0; k < cnt; ++k) {
-            copyin(names[k], buf[off + 10], &d.ports[k], &d.rights[k]);
+            // (V47): an invalid name in an OOL-ports descriptor is
+            // MACH_SEND_INVALID_RIGHT, as for a plain port descriptor —
+            // not a silent MACH_PORT_NULL at the receiver. Rights already
+            // taken for earlier names go back first (fail() only frees
+            // the arrays, it does not release the rights in them).
+            if (!copyin(names[k], buf[off + 10], &d.ports[k], &d.rights[k])) {
+              for (uint32_t j = 0; j < k; ++j) release_right(d.ports[j], d.rights[j]);
+              return fail(i, MACH_SEND_INVALID_RIGHT);
+            }
             if (d.rights[k] == R_NONE) d.rights[k] = result_type(buf[off + 10]);
           }
         }
@@ -1379,6 +1391,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
+    uint32_t wait_id = 0, wait_gen = 0;  // (V43) the slot waited on, and its generation
     Msg* got = nullptr;
     CopyoutMeta meta{};
     {
@@ -1423,6 +1436,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
         waitp_ptr = &waitp;
         seq = waitp.seq.load(std::memory_order_relaxed);
+        wait_id = e->port;
+        wait_gen = waitp.gen;
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
     }
@@ -1436,13 +1451,19 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       clock_gettime(CLOCK_MONOTONIC, &now);
       left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
       if (left <= 0) {
-        waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+        // (V43): the port may have died and its slot been recycled
+        // between the hold and here — only balance the count when the
+        // slot is still the one waited on, or the new port's count
+        // underflows to UINT32_MAX and wakes spuriously forever.
+        if (g->ports[wait_id].gen == wait_gen) waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
         return MACH_RCV_TIMED_OUT;
       }
     }
     shm::wait(&waitp_ptr->seq, seq, left);
     waited = true;
-    waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+    // (V43): same guard as above — a wait that outlived its port must
+    // not decrement the recycled slot's waiters.
+    if (g->ports[wait_id].gen == wait_gen) waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -1914,6 +1935,7 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
   while (true) {
     Port* p;
     uint32_t seq;
+    uint32_t wait_id = 0, wait_gen = 0;  // (V43) the slot waited on, and its generation
     int64_t left = -1;
     {
       IpcHold h;
@@ -1930,10 +1952,15 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
         waited = true;
       }
       seq = p->seq.load(std::memory_order_relaxed);
+      wait_id = static_cast<uint32_t>(p - g->ports);
+      wait_gen = p->gen;
       p->waiters.fetch_add(1, std::memory_order_relaxed);
     }
     shm::wait(&p->seq, seq, left);
-    p->waiters.fetch_sub(1, std::memory_order_relaxed);
+    // (V43): the semaphore's port may have died and its slot been
+    // recycled during the wait — only balance the count when the slot
+    // is still the one waited on.
+    if (g->ports[wait_id].gen == wait_gen) p->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 

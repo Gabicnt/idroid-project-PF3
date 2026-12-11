@@ -21,6 +21,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #ifdef __aarch64__
@@ -29,6 +30,7 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "log.h"
@@ -621,29 +623,69 @@ void* shm_listen_main(void*) {
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 
-// What the guest's driver writes to `in` (one record per write), out to the socket's
-// client. Ends when the guest has closed the device.
-void* audio_main(void* arg) {
-  const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+// One audio hub per process (V49): a single thread serves every open of
+// /dev/idroid-audio and the one listener, instead of a thread per open.
+// Threads used to pile up when the guest opened without closing, and a
+// fd inherited across fork kept its thread alive after the opener died.
+// An input's first record is its format; the first format any input
+// sends is the one the client hears first. The hub lives while the
+// process lives; an input leaves when the guest closes its end.
+struct AudioInput {
+  int in;                    // the socketpair end the guest writes to
+  uint32_t format[4] = {};   // format[0] == 0: not seen yet
+  size_t may_lag = 0;        // bytes the client may lag this input by (200 ms)
+};
+std::mutex g_audio_lock;
+std::vector<AudioInput> g_audio_inputs;  // g_audio_lock
+int g_audio_wake = -1;                   // eventfd: audio_open pokes the hub
+bool g_audio_started = false;            // g_audio_lock
+
+void audio_hub_wake() {
+  if (g_audio_wake >= 0) {
+    uint64_t one = 1;
+    ssize_t w = write(g_audio_wake, &one, sizeof one);
+    (void)w;
+  }
+}
+
+void audio_hub_drop_input(int in) {
+  std::lock_guard<std::mutex> hold(g_audio_lock);
+  for (size_t k = 0; k < g_audio_inputs.size(); ++k)
+    if (g_audio_inputs[k].in == in) {
+      g_audio_inputs.erase(g_audio_inputs.begin() + static_cast<long>(k));
+      return;
+    }
+}
+
+// The hub: what the guests' drivers write (one record per write), out to
+// the socket's client.
+void* audio_hub(void*) {
   int ls = -1;
   if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: audio link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 1, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
+    // (V36): a restarted audiomxd whose old thread still holds the port
+    // used to leave the audio thread listener-less forever. Retry the
+    // bind with backoff instead of failing once.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (ls < 0) {
+      ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (ls >= 0) {
+        int one = 1;
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0 && listen(ls, 1) == 0) break;
+        close(ls);
+        ls = -1;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
+    if (ls < 0) logf("ikernel: audio link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 1, errno);
+    else logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
   }
-  uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
-  size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
+  uint32_t format[4] = {};  // the first format any input sent; format[0] == 0: none yet
   int client = -1;
   bool client_has_format = false;
   // What the client's socket has not taken yet: a fixed ring buffer (#11).
@@ -658,6 +700,10 @@ void* audio_main(void* arg) {
   std::unique_ptr<audio_ring::Ring<1 << 20>> out =
       std::make_unique<audio_ring::Ring<1 << 20>>();
   std::vector<uint8_t> record(1 << 16);
+  // This hub's per-input state, by fd: only this thread reads and writes
+  // it, so it lives here, not in the shared list (which only says which
+  // fds are registered).
+  std::vector<AudioInput> states;
   auto drop_client = [&] {
     if (client >= 0) close(client);
     client = -1;
@@ -684,20 +730,37 @@ void* audio_main(void* arg) {
         break;
       }
     }
-    pollfd fds[3] = {{in, POLLIN, 0},
-                     {ls, POLLIN, 0},
-                     {client, static_cast<short>(POLLIN | (out->empty() ? 0 : POLLOUT)), 0}};
-    if (poll(fds, 3, -1) < 0) {
+    // The inputs, the wake event, the listener and the client.
+    std::vector<AudioInput> inputs;
+    {
+      std::lock_guard<std::mutex> hold(g_audio_lock);
+      inputs = g_audio_inputs;
+    }
+    std::vector<pollfd> fds;
+    fds.reserve(inputs.size() + 3);
+    for (const auto& in : inputs) fds.push_back({in.in, POLLIN, 0});
+    const size_t wake_at = fds.size();
+    fds.push_back({g_audio_wake, POLLIN, 0});
+    const size_t ls_at = fds.size();
+    fds.push_back({ls, POLLIN, 0});
+    const size_t client_at = fds.size();
+    fds.push_back({client, static_cast<short>(POLLIN | (out->empty() ? 0 : POLLOUT)), 0});
+    if (poll(fds.data(), static_cast<nfds_t>(fds.size()), -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
-    if (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (fds[wake_at].revents & (POLLIN | POLLHUP | POLLERR)) {
+      uint64_t v = 0;
+      ssize_t r = read(g_audio_wake, &v, sizeof v);
+      (void)r;
+    }
+    if (fds[client_at].revents & (POLLIN | POLLHUP | POLLERR)) {
       // A client sends nothing: this is its end of the connection closing.
       uint8_t byte;
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
-    if (fds[1].revents & POLLIN) {
+    if (fds[ls_at].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {  // the newcomer is the client
         drop_client();
@@ -707,24 +770,54 @@ void* audio_main(void* arg) {
         client_has_format = false;
       }
     }
-    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+      int in = inputs[i].in;
       ssize_t r = recv(in, record.data(), record.size(), MSG_DONTWAIT);
-      if (r == 0) break;  // closed by the guest
-      if (r < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-        break;
+      if (r <= 0 && (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))) {
+        // Closed (or broken) by the guest: leave the hub (V49).
+        for (size_t k = 0; k < states.size(); ++k)
+          if (states[k].in == in) {
+            states.erase(states.begin() + static_cast<long>(k));
+            break;
+          }
+        audio_hub_drop_input(in);
+        close(in);
+        continue;
       }
-      if (!format[0]) {
+      if (r < 0) continue;  // EAGAIN/EWOULDBLOCK/EINTR: nothing to read
+      AudioInput* state = nullptr;
+      for (auto& s : states)
+        if (s.in == in) { state = &s; break; }
+      if (!state) {
+        states.push_back({in, {}, 0});
+        state = &states.back();
+      }
+      if (!state->format[0]) {
         uint32_t f[4] = {};
         if (r == sizeof f) memcpy(f, record.data(), sizeof f);
-        if (f[0] != kAudioMagic || !f[1] || !f[2] || !f[3]) {
+        // (V48): the format comes from the guest — validate its ranges
+        // before trusting it: bits=7 made f[3]/8 zero and dropped every
+        // record after the first, and extreme rate/channels overflowed
+        // the may_lag product.
+        if (f[0] != kAudioMagic || f[1] < 8000 || f[1] > 192000 || f[2] < 1 || f[2] > 8 ||
+            (f[3] != 8 && f[3] != 16 && f[3] != 24 && f[3] != 32)) {
           logf("ikernel: audio link: the device's first write is not a format");
-          break;
+          for (size_t k = 0; k < states.size(); ++k)
+            if (states[k].in == in) {
+              states.erase(states.begin() + static_cast<long>(k));
+              break;
+            }
+          audio_hub_drop_input(in);
+          close(in);
+          continue;
         }
-        memcpy(format, f, sizeof f);
-        may_lag = static_cast<size_t>(f[1]) * f[2] * (f[3] / 8) / 5;
+        memcpy(state->format, f, sizeof f);
+        uint64_t lag = static_cast<uint64_t>(f[1]) * f[2] * (f[3] / 8) / 5;
+        state->may_lag = lag > (1u << 20) ? (1u << 20) : static_cast<size_t>(lag);
+        if (!format[0]) memcpy(format, f, sizeof f);
         logf("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-      } else if (client >= 0 && client_has_format && out->size() <= may_lag) {
+      } else if (client >= 0 && client_has_format && out->size() <= state->may_lag) {
         // A failed append (ring full) drops the record: the may_lag
         // semantics, a client too far behind loses cycles (#11).
         out->append(record.data(), static_cast<size_t>(r));
@@ -733,7 +826,6 @@ void* audio_main(void* arg) {
   }
   drop_client();
   if (ls >= 0) close(ls);
-  close(in);
   return nullptr;
 }
 
@@ -745,23 +837,66 @@ int audio_open(bool cloexec) {
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
   fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
   if (!cloexec) fcntl(pair[1], F_SETFD, 0);
-  pthread_t t;
-  pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-  // The audio thread needs only a small stack now that the 1 MiB ring lives
-  // on the heap; say so explicitly, so a host with a small default stack
-  // (bionic: ~1 MiB) behaves the same as the build host (glibc: 8 MiB).
-  pthread_attr_setstacksize(&attr, 256 * 1024);
-  int e = create_host_thread(&t, &attr, audio_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
-  pthread_attr_destroy(&attr);
-  if (e != 0) {
-    close(pair[0]);
-    close(pair[1]);
-    errno = e;
-    return -1;
+  // (V49): one hub per process — start it on the first open, then only
+  // register this input with it.
+  bool start = false;
+  {
+    std::lock_guard<std::mutex> hold(g_audio_lock);
+    if (!g_audio_started) {
+      g_audio_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+      if (g_audio_wake < 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return -1;
+      }
+      g_audio_started = true;
+      start = true;
+    }
+    g_audio_inputs.push_back({pair[0], {}, 0});
+  }
+  if (start) {
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    // The audio thread needs only a small stack now that the 1 MiB ring lives
+    // on the heap; say so explicitly, so a host with a small default stack
+    // (bionic: ~1 MiB) behaves the same as the build host (glibc: 8 MiB).
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    int e = create_host_thread(&t, &attr, audio_hub, nullptr);
+    pthread_attr_destroy(&attr);
+    if (e != 0) {
+      // No hub thread: forget the start, or the next open would register
+      // an input nobody serves.
+      {
+        std::lock_guard<std::mutex> hold(g_audio_lock);
+        g_audio_started = false;
+        if (g_audio_wake >= 0) close(g_audio_wake);
+        g_audio_wake = -1;
+      }
+      audio_hub_drop_input(pair[0]);
+      close(pair[0]);
+      close(pair[1]);
+      errno = e;
+      return -1;
+    }
+  } else {
+    audio_hub_wake();
   }
   return pair[1];
+}
+
+void reset_after_fork() {
+  // The hub thread did not survive the fork: the child starts its own on
+  // the next open (V49). Inputs the parent's hub still serves stay out of
+  // this list — the child's copy of it is dropped, not the fds (closing
+  // one here would take it from the parent's hub too). The parent's wake
+  // eventfd is closed in the child only: the parent keeps its reference.
+  std::lock_guard<std::mutex> hold(g_audio_lock);
+  g_audio_inputs.clear();
+  g_audio_started = false;
+  if (g_audio_wake >= 0) close(g_audio_wake);
+  g_audio_wake = -1;
 }
 
 // ---- /dev/fsevents: a deaf stub of the FSEvents device ----

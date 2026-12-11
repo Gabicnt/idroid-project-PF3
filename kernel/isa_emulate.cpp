@@ -100,9 +100,13 @@ bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
   }
   // LDRAA/LDRAB: signed 10-bit immediate in bit 22 and bits 20:12, scaled
   // by 8; pre-index/writeback is bit 11. With the keys off the loaded value
-  // is the plain pointer: a 64-bit load.
+  // is the plain pointer: a 64-bit load. Canonical LDRAA (V41): an SP
+  // base that is not 16-byte aligned faults on hardware, so decline it
+  // here too, and load-then-writeback when Rt == Rn (writeback wins) —
+  // the same rule the patcher uses for its 1:1 rewrite and LDRAA stub.
   if ((insn & 0xFF200400) == 0xF8200400) {
     unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
+    if (rn == 31 && (r->sp & 15)) return false;
     int32_t imm10 = static_cast<int32_t>(((insn >> 22) & 0x1) << 9) | static_cast<int32_t>((insn >> 12) & 0x1FF);
     if (imm10 & 0x200) imm10 -= 0x400;
     uint64_t addr = reg_sp(r, rn) + static_cast<uint64_t>(static_cast<int64_t>(imm10) * 8);
@@ -119,12 +123,15 @@ bool isa_emulate_sigill(uint32_t insn, IsaRegs* r, const IsaMem* mem) {
     return true;
   }
   // LDAPR -> LDAR (64- and 32-bit). Present on the Kryo 585, so this should
-  // never fault there; emulated anyway for hosts without RCpc.
+  // never fault there; emulated anyway for hosts without RCpc. An unaligned
+  // address faults on hardware (V41), so decline it here as well.
   if ((insn & 0xFFFFFC00) == 0xF8BFC000 || (insn & 0xFFFFFC00) == 0xB8BFC000) {
     unsigned rt = insn & 0x1F, rn = (insn >> 5) & 0x1F;
     unsigned size = (insn & 0x40000000) ? 8 : 4;
+    uint64_t addr = reg_sp(r, rn);
+    if (addr & (size - 1)) return false;
     uint64_t value = 0;
-    if (!mem || !mem->load || !mem->load(reg_sp(r, rn), size, &value)) return false;
+    if (!mem || !mem->load || !mem->load(addr, size, &value)) return false;
     if (rt != 31) r->x[rt] = size == 8 ? value : value & 0xFFFFFFFFULL;
     r->pc += 4;
     return true;

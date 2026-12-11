@@ -208,9 +208,13 @@ void collect() {
   memset(mapped, 0, sizeof mapped);
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
+  // (V46): host_pids() caps at 1024 — a full buffer means processes went
+  // unscanned, so the sweep is incomplete and no entry may be freed on
+  // its word: one still mapped in an unscanned process would be freed
+  // and its slot reused under the live mapping.
+  bool complete = n < 1024;
   static thread_local char chunk[64 << 10];
   static thread_local char line[1024];
-  bool complete = true;
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
     snprintf(p, sizeof p, "/proc/%d/maps", pids[k]);
@@ -1052,14 +1056,20 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   if (!len) return 4;
 
   const bool use_private = copy || e.immutable;
-  const bool need_grow = offset + len > e.size;
+  // (V44): offset + len can wrap with a huge guest offset, growing the
+  // backing file for a bogus range. Compare by subtraction, never by
+  // adding offset + len.
+  const bool need_grow = offset > e.size || len > e.size - offset;
   int fd = fd_for(static_cast<int>(index), /*rdonly=*/use_private && !need_grow);
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
   // the file so those pages read as zeros instead of raising SIGBUS.
   if (need_grow) {
     struct stat st;
-    if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
+    // The sum itself is guarded: a wrapped offset + len must not grow
+    // the file either (V44).
+    if (offset <= UINT64_MAX - len && fstat(fd, &st) == 0 &&
+        static_cast<uint64_t>(st.st_size) < offset + len)
       (void)ftruncate(fd, static_cast<off_t>(offset + len));
   }
   uint64_t addr = *addr_io;
@@ -1133,6 +1143,10 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
 
 int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
           int* cur, int* max) {
+  // (V28): validate the source range before rounding — size + off_in_page
+  // can wrap and make len small, so the rounded check below would pass a
+  // range the guest believes is fully remapped while only part of it is.
+  if (!vm::range_in_guest(src, size)) return 1;
   uint64_t off_in_page = src & (vm::kPage - 1);
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);

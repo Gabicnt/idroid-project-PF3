@@ -17,6 +17,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The downloaded firmware made into the root iOS boots: libfwprep.so (tools/fwprep, a
@@ -117,6 +118,26 @@ final class FirmwareInstall {
             process = b.start();
             if (stopped) process.destroyForcibly();
             if (fd != null && !stopped) sendFirmwareFd(socketPath, fd);
+            // (V16) the stdout read loop below blocks on readLine(): a plain
+            // waitFor(timeout) after the loop cannot fire while fwprep is
+            // silent. A watchdog waits 120 minutes for the process and
+            // kills it, so a hung install ends instead of blocking the
+            // panel thread forever; the timedOut flag is checked after
+            // the loop, where the failure is reported.
+            final Process proc = process;
+            final boolean[] timedOut = {false};
+            Thread watchdog = new Thread(() -> {
+                try {
+                    if (!proc.waitFor(120, TimeUnit.MINUTES)) {
+                        timedOut[0] = true;
+                        proc.destroyForcibly();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "fwprep-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
             long base = 0, sampleAt = System.nanoTime(), sampleDone = 0;
             boolean finished = false;
             try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
@@ -150,6 +171,7 @@ final class FirmwareInstall {
                 status.phase = Phase.IDLE;
                 return false;
             }
+            if (timedOut[0]) throw new IOException("fwprep install timed out after 120 minutes");
             if (exit != 0 || !finished) throw new IOException(lastError != null ? lastError : "fwprep exited with " + exit);
             RootSwap.swap(root, staging); // two renames, never delete-then-rename
             status.done = total();
@@ -171,8 +193,12 @@ final class FirmwareInstall {
             if (socketPath != null) socketPath.delete();
             if (local != null) {
                 new File(FirmwareDownload.dir(context), "DeviceTree.d27ap.im4p.local").delete();
-                if (status.phase != Phase.DONE) RootSwap.deleteTree(staging);
             }
+            // (V18) the staging tree used to be deleted only for a local
+            // IPSW: a failed download install left its staging behind,
+            // and the next install found it. Delete it on any failure,
+            // whichever way the firmware came.
+            if (status.phase != Phase.DONE) RootSwap.deleteTree(staging);
         }
     }
 

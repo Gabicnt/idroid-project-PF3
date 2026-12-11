@@ -230,15 +230,25 @@ func TestPrepareCacheTargetLRCPCKeepsLDAPR(t *testing.T) {
 	// the target runs it natively — undoing the LDAPR-kept optimization.
 	for _, lrcpc := range []bool{true, false} {
 		img, m := pauthImage("/usr/lib/libobjc.A.dylib")
-		b := make([]byte, m.foff+m.size)
+		// A second mapping for QuartzCore, so the code patches have
+		// somewhere to land (V15): a main cache file without them is
+		// not a cache a real prepare would see, and prepareCache now
+		// errors when a patch applies nowhere in a whole cache.
+		const qcAddr, qcFoff, qcSize = 0x184300000, 0x7000, 0x400000
+		b := make([]byte, qcFoff+qcSize)
 		copy(b, "dyld_v1 ")
 		binary.LittleEndian.PutUint32(b[0x10:], 0x200) // plain mappings offset
-		binary.LittleEndian.PutUint32(b[0x14:], 1)     // mapping count
+		binary.LittleEndian.PutUint32(b[0x14:], 2)     // mapping count
 		binary.LittleEndian.PutUint64(b[0x200:], m.addr)
 		binary.LittleEndian.PutUint64(b[0x208:], m.size)
 		binary.LittleEndian.PutUint64(b[0x210:], m.foff)
 		binary.LittleEndian.PutUint32(b[0x21C:], m.initp)
+		binary.LittleEndian.PutUint64(b[0x220:], qcAddr)
+		binary.LittleEndian.PutUint64(b[0x228:], qcSize)
+		binary.LittleEndian.PutUint64(b[0x230:], qcFoff)
+		binary.LittleEndian.PutUint32(b[0x23C:], 5) // r-x
 		copy(b[m.foff:], img[m.foff:])
+		binary.LittleEndian.PutUint32(b[qcFoff+0x1BB4:], 0xD503237F) // the first patch's expected word
 		// LDAPR in __text (replacing the pacia).
 		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0,[x1]
 		dir := t.TempDir()

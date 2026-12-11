@@ -131,6 +131,9 @@ void changed(bool shown_by_host = false);
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
 inline constexpr char kAudioDevice[] = "/dev/idroid-audio";
 int audio_open(bool cloexec);
+// The audio hub thread did not survive a fork: the child forgets it and
+// starts its own on the next open (V49).
+void reset_after_fork();
 
 // /dev/fsevents: a deaf stub of the FSEvents device (CarbonCore's file watcher).
 // open returns a valid descriptor; the FSEVENTS_CLONE ioctl (0x80187301) hands

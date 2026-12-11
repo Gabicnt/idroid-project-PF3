@@ -116,8 +116,12 @@ class Reply {
       memcpy(d + 12, &sp.ool_len, 4);
       put(d, 16);
     }
+    // The NDR record is always present in a complex reply, even with no
+    // inline payload (V24): a future OOL-only reply would otherwise be
+    // malformed and the client would answer MIG_REPLY_MISMATCH. Every
+    // caller today attaches a payload, so this changes no live reply.
+    put_ndr();
     if (!sp.payload.empty()) {
-      put_ndr();
       put(sp.payload.data(), static_cast<uint32_t>(sp.payload.size()));
     }
     return finish();
@@ -215,8 +219,9 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 3: {  // HOST_SCHED_INFO: min_timeout, min_quantum (ms)
       int32_t v[2] = {1, 1};
-      memcpy(out, v, 8);
-      return 2;
+      uint32_t n = cap < 2 ? cap : 2;  // (V45): never more words than asked for
+      memcpy(out, v, n * 4);
+      return n;
     }
     case 5: {  // HOST_PRIORITY_INFO
       int32_t v[8] = {31, 47, 31, 0, 4, 63, 80, 127};
@@ -225,13 +230,15 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 11: {  // HOST_CAN_HAS_DEBUGGER
+      if (!cap) return 0;  // (V45): no room, no word
       out[0] = 0;
       return 1;
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
-      out[0] = 0x0100000C;
-      out[1] = 2;
-      return 2;
+      uint32_t n = cap < 2 ? cap : 2;  // (V45): never more words than asked for
+      if (n > 0) out[0] = 0x0100000C;
+      if (n > 1) out[1] = 2;
+      return n;
     }
     default: {
       // Statistics flavors: zeroes of the requested size.
@@ -252,16 +259,18 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
       int32_t v[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
                       static_cast<int32_t>(cr.rgid), pid, pid, 1};
-      memcpy(out, v, 32);
-      return 8;
+      uint32_t n = cap < 8 ? cap : 8;  // (V45): never more words than asked for
+      memcpy(out, v, n * 4);
+      return n;
     }
     case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
       return cap < 5 ? cap : 5;
     case 20: {  // MACH_TASK_BASIC_INFO
       uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
-      memcpy(out, v, 40);
-      out[10] = 1;  // policy
-      return cap < 12 ? cap : 12;
+      uint32_t n = cap < 12 ? cap : 12;  // (V45): never more words than asked for
+      memcpy(out, v, (n < 10 ? n : 10) * 4);
+      if (n > 10) out[10] = 1;  // policy
+      return n;
     }
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
@@ -354,6 +363,7 @@ uint32_t min_inline(uint32_t id) {
     case MIG_mach_vm_copy: return 24;
     case MIG_mach_port_extract_right: return 8;
     case MIG_mach_vm_read: return 16;
+    case MIG_mach_port_get_refs: return 8;  // (name, right): two uint32_t (V27)
     case MIG_mach_port_get_context_from_user: return 4;
     case MIG_mach_port_set_context: return 12;
     case MIG_thread_get_state_to_user: return 8;
