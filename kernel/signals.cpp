@@ -491,7 +491,13 @@ bool probe_hit(ucontext_t* uc) {
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
-  if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
+  // The crash lines first, the kqueue dump last: on the 2026-12-11 boot an
+  // audiomxd crash printed a kq dump and then died without ever printing
+  // its signal/pc/registers — the dump ran first and the process died
+  // mid-dump (a second thread crashing at the same time cut it off).
+  // Whatever happens in the dump, the signal and registers are already
+  // in the log. Only the first crashing thread dumps: concurrent crashes
+  // used to interleave (and truncate) each other's dumps.
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
@@ -502,6 +508,10 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
   log_crash_messages();
+  if (sig == SIGTRAP || sig == SIGSEGV) {
+    static std::atomic<bool> dumped{false};
+    if (!dumped.exchange(true, std::memory_order_relaxed)) kevent::dump_recent();
+  }
 }
 
 // Apple implementation-defined system registers some cache code touches; emulated
@@ -709,10 +719,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
          (unsigned long long)uc->uc_mcontext.regs[30],
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
     // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
+    // Read guarded: a corrupt fp used to fault inside the handler (bare
+    // memcpy), re-entering it until the altstack ran out and the process
+    // died with no crash lines at all. A bad frame just ends the walk.
     uint64_t fp = uc->uc_mcontext.regs[29];
     for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {
       uint64_t f[2];
-      memcpy(f, reinterpret_cast<void*>(fp), 16);
+      if (!guestmem::detail::copy_guarded(f, reinterpret_cast<void*>(fp), 16)) break;
       logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
       if (f[0] <= fp) break;
       fp = f[0];

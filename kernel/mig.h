@@ -25,6 +25,7 @@ struct Request {
   // 0 when the message carries no NDR — a bare header for a routine with no
   // input arguments); arg() never reads past it (#19).
   uint64_t kobj_data = 0;  // the destination kernel object's data (task index, ...)
+  uint32_t sender_pid = 0;  // filled by mach_msg: the guest pid that sent the request
   const uint8_t* data = nullptr;
   uint32_t data_len = 0;
   uint32_t nports = 0;

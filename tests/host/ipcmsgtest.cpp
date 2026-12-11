@@ -4,8 +4,12 @@
 // validates every descriptor against the end of the message, validates OOL
 // addresses and sizes against the guest range with caps, and fails the send
 // with MACH_SEND_NO_BUFFER when the arena is exhausted instead of killing
-// the iOS. Everything goes through the public mach_msg entry point (Msg
-// and copyin_msg are internal to ipc.cpp); a valid send is checked end to
+// the iOS. A kernel-built message is the exception: kernel_send passes
+// from_host, so an OOL descriptor pointing at kernel memory (a MIG/IOKit
+// reply) copies from the host instead of failing the #18 range check —
+// before that fix every mach_vm_read reply failed on the device with
+// MACH_SEND_INVALID_DATA (2026-12-11 boot). Everything goes through the
+// public mach_msg entry point (Msg and copyin_msg are internal to ipc.cpp); a valid send is checked end to
 // end with receive_into. Links the real kernel/ipc.cpp + kernel/shm.cpp;
 // the rest of the kernel is stubs below. Runs under qemu-aarch64-static
 // (ipc.cpp has an aarch64 asm in the timer path), so a fault on an unmapped
@@ -339,6 +343,111 @@ int main() {
     char back[8192] = {};
     guest_test::get(back, r_ool_addr, 8192);
     CHECK(memcmp(back, pattern.data(), 8192) == 0, "large OOL payload should round-trip");
+  }
+  // 13. A kernel-built message (kernel_send) with an OOL descriptor pointing
+  // at HOST memory: this is what a MIG/IOKit reply looks like (Reply::spec
+  // writes a host pointer into the descriptor). Before the 2026-12-11 fix
+  // it failed with MACH_SEND_INVALID_DATA — the #18 range check refused
+  // every host address — so every mach_vm_read (4804) reply failed on the
+  // device. kernel_send copies the payload from host memory; the receiver
+  // gets it back intact.
+  {
+    static const char kHostOol[] = "kernel ool";
+    // Header (24) + count (4) + OOL descriptor (16), no inline body.
+    std::vector<uint8_t> m(24 + 4 + 16, 0);
+    uint32_t bits = kComplex | 20u, size = static_cast<uint32_t>(m.size());
+    memcpy(m.data(), &bits, 4);
+    memcpy(m.data() + 4, &size, 4);
+    uint32_t id = 99;
+    memcpy(m.data() + 20, &id, 4);
+    uint32_t one = 1;
+    memcpy(m.data() + 24, &one, 4);
+    uint64_t addr = reinterpret_cast<uint64_t>(kHostOol);
+    memcpy(m.data() + 28, &addr, 8);
+    m[28 + 9] = 0;   // physical copy
+    m[28 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+    uint32_t sz = 10;
+    memcpy(m.data() + 28 + 12, &sz, 4);
+    uint64_t r = ipc::kernel_send(g_dest, 20, m.data(), size);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "kernel_send with a host OOL should succeed, got %#llx",
+          (unsigned long long)r);
+    uint64_t g_rcv = guest_test::alloc(4096);
+    uint32_t out_size = 0;
+    r = ipc::receive_into(g_dest, 2, g_rcv, 4096, &out_size);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "receiving the kernel OOL message should succeed, got %#llx",
+          (unsigned long long)r);
+    CHECK(out_size == size, "received kernel message size should be %u, got %u", size, out_size);
+    uint8_t rcv[4096] = {};
+    if (r != ipc::MACH_MSG_SUCCESS || out_size != size) return 1;
+    guest_test::get(rcv, g_rcv, out_size);
+    uint64_t r_ool_addr = 0;
+    uint32_t r_ool_size = 0;
+    memcpy(&r_ool_addr, rcv + 28, 8);
+    memcpy(&r_ool_size, rcv + 28 + 12, 4);
+    CHECK(rcv[28 + 11] == 1, "received descriptor should be OOL");
+    CHECK(r_ool_size == 10, "received OOL size should be 10, got %u", r_ool_size);
+    char back[10] = {};
+    guest_test::get(back, r_ool_addr, 10);
+    CHECK(memcmp(back, kHostOol, 10) == 0, "kernel OOL payload should round-trip");
+  }
+  // 14. Same for OOL-ports: the port-name array of a kernel-built message
+  // lives in host memory too (Reply::ool_ports).
+  {
+    static uint32_t kHostNames[2] = {0, 0};
+    std::vector<uint8_t> m(24 + 4 + 16, 0);
+    uint32_t bits = kComplex | 20u, size = static_cast<uint32_t>(m.size());
+    memcpy(m.data(), &bits, 4);
+    memcpy(m.data() + 4, &size, 4);
+    uint32_t id = 98;
+    memcpy(m.data() + 20, &id, 4);
+    uint32_t one = 1;
+    memcpy(m.data() + 24, &one, 4);
+    uint64_t addr = reinterpret_cast<uint64_t>(kHostNames);
+    memcpy(m.data() + 28, &addr, 8);
+    m[28 + 10] = 17;  // MOVE_SEND, only read for OOL-ports
+    m[28 + 11] = 2;   // MACH_MSG_OOL_PORTS_DESCRIPTOR
+    uint32_t cnt = 2;
+    memcpy(m.data() + 28 + 12, &cnt, 4);
+    uint64_t r = ipc::kernel_send(g_dest, 20, m.data(), size);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "kernel_send with host OOL-ports should succeed, got %#llx",
+          (unsigned long long)r);
+    uint64_t g_rcv = guest_test::alloc(4096);
+    uint32_t out_size = 0;
+    r = ipc::receive_into(g_dest, 2, g_rcv, 4096, &out_size);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "receiving the kernel OOL-ports message should succeed, got %#llx",
+          (unsigned long long)r);
+    CHECK(out_size == size, "received kernel message size should be %u, got %u", size, out_size);
+  }
+  // 15. A kernel OOL descriptor with dealloc=1 must not deallocate: the
+  // memory is the kernel's own, never a guest range to hand back. (A guest
+  // OOL with dealloc=1 still hands its range back — test 12.)
+  {
+    static const char kHostOol2[] = "dealloc?";
+    std::vector<uint8_t> m(24 + 4 + 16, 0);
+    uint32_t bits = kComplex | 20u, size = static_cast<uint32_t>(m.size());
+    memcpy(m.data(), &bits, 4);
+    memcpy(m.data() + 4, &size, 4);
+    uint32_t id = 97;
+    memcpy(m.data() + 20, &id, 4);
+    uint32_t one = 1;
+    memcpy(m.data() + 24, &one, 4);
+    uint64_t addr = reinterpret_cast<uint64_t>(kHostOol2);
+    memcpy(m.data() + 28, &addr, 8);
+    m[28 + 8] = 1;   // dealloc
+    m[28 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+    uint32_t sz = 8;
+    memcpy(m.data() + 28 + 12, &sz, 4);
+    vm::g_dealloc_addr = vm::g_dealloc_size = 0;
+    uint64_t r = ipc::kernel_send(g_dest, 20, m.data(), size);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "kernel_send with a host OOL should succeed, got %#llx",
+          (unsigned long long)r);
+    CHECK(vm::g_dealloc_addr == 0 && vm::g_dealloc_size == 0,
+          "kernel OOL dealloc must not hand a host address back (got %#llx/%llu)",
+          (unsigned long long)vm::g_dealloc_addr, (unsigned long long)vm::g_dealloc_size);
+    uint64_t g_rcv = guest_test::alloc(4096);
+    uint32_t out_size = 0;
+    r = ipc::receive_into(g_dest, 2, g_rcv, 4096, &out_size);
+    CHECK(r == ipc::MACH_MSG_SUCCESS, "draining the kernel OOL message should succeed");
   }
 
   std::printf("ipcmsgtest: %d checks, %d failures\n", checks, failures);

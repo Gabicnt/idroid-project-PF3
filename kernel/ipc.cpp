@@ -982,8 +982,20 @@ struct DeallocList {
 // descriptor): those are copied with guestmem::copyin, which range-checks
 // and faults safe, so a bad address is MACH_SEND_INVALID_DATA, never a
 // read of host memory and never a dead iOS.
+//
+// `from_host` is only for kernel_send: a kernel-built reply (MIG, IOKit)
+// carries its OOL payload in kernel memory (Reply::spec writes a host
+// pointer into the descriptor), so the payload is memcpy'd, not copied
+// from the guest — the #18 range check would refuse every host address,
+// and every mach_vm_read (4804) and OOL IOKit reply failed with
+// MACH_SEND_INVALID_DATA (0x10000002) on the 2026-12-11 boot. A guest
+// send must never pass from_host: its OOL addresses are guest addresses,
+// and a host address there stays INVALID_DATA (ipcmsgtest test 7). In
+// host mode a descriptor's dealloc bit is ignored: the memory is the
+// kernel's own (a thread-local buffer, g_ool), never a guest range to
+// hand back.
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
-                    Msg** out, DeallocList* deallocs = nullptr) {
+                    Msg** out, DeallocList* deallocs = nullptr, bool from_host = false) {
   Msg* m = static_cast<Msg*>(shm::try_alloc(sizeof(Msg)));
   if (!m) return MACH_SEND_NO_BUFFER;
   m->bits = bits & 0x80000000u;
@@ -1090,10 +1102,16 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
           if (!d.data) return fail(i, MACH_SEND_NO_BUFFER);
           // The payload lives in the guest: range-check it and copy it
           // guarded. A bad address is INVALID_DATA, not a read of host
-          // memory (the old code did a bare memcpy from `addr`).
-          if (!guestmem::copyin(d.data, addr, sz)) return fail(i, MACH_SEND_INVALID_DATA);
+          // memory (the old code did a bare memcpy from `addr`). A
+          // kernel-built reply is the exception (from_host): its OOL
+          // pointer is kernel memory, copied straight across.
+          if (from_host) {
+            memcpy(d.data, reinterpret_cast<const void*>(addr), sz);
+          } else if (!guestmem::copyin(d.data, addr, sz)) {
+            return fail(i, MACH_SEND_INVALID_DATA);
+          }
           ool_total += sz;
-          if (d.dealloc) {
+          if (d.dealloc && !from_host) {
             if (deallocs) deallocs->add(addr, sz);
             else vm::deallocate(addr, sz);
           }
@@ -1113,10 +1131,13 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         if (!d.ports || !d.rights) return fail(i, MACH_SEND_NO_BUFFER);
         // The port names live in the guest: copy the array in as one block
         // (range-checked, guarded) instead of reading nm[k] straight from
-        // the guest address, as the old code did.
+        // the guest address, as the old code did. A kernel-built reply
+        // (from_host) carries the array in kernel memory instead.
         if (cnt) {
           std::vector<uint32_t> names(cnt);
-          if (!guestmem::copyin(names.data(), addr, cnt * 4ull)) {
+          if (from_host) {
+            memcpy(names.data(), reinterpret_cast<const void*>(addr), cnt * 4ull);
+          } else if (!guestmem::copyin(names.data(), addr, cnt * 4ull)) {
             return fail(i, MACH_SEND_INVALID_DATA);
           }
           for (uint32_t k = 0; k < cnt; ++k) {
@@ -1124,7 +1145,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
             if (d.rights[k] == R_NONE) d.rights[k] = result_type(buf[off + 10]);
           }
         }
-        if (d.dealloc && cnt) {
+        if (d.dealloc && cnt && !from_host) {
           if (deallocs) deallocs->add(addr, cnt * 4ull);
           else vm::deallocate(addr, cnt * 4ull);
         }
@@ -2319,7 +2340,10 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead)
     return MACH_SEND_INVALID_DEST;
   Msg* m;
-  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
+  // from_host: this message is kernel-built (a MIG/IOKit reply, a
+  // notification), so an OOL descriptor in it points at kernel memory,
+  // not at the guest. A guest send keeps the #18 guest range check.
+  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m, nullptr, /*from_host=*/true);
   if (r) return r;
   m->sender_pid = 0;
   m->sender_uid = m->sender_gid = 0;
@@ -2381,6 +2405,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
+      rq.sender_pid = static_cast<uint32_t>(g->tasks[g_task].pid);
       rq.kobj_data = kdata;
       // serve() parses the request (bounds + per-routine minimum) and answers
       // MIG_BAD_ARGUMENTS for a malformed one; the buffer is the kernel copy
