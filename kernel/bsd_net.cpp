@@ -7,6 +7,7 @@
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -15,7 +16,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "darwin.h"
@@ -24,6 +27,7 @@
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
+#include "path.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -63,6 +67,53 @@ bool is_inert_ctl(int fd) {
          (g_inert_ctl[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63))) != 0;
 }
 
+// AF_UNIX (V5): the guest's Unix sockets live on the host under the boot's
+// shared directory (path::shm_dir(), emptied at boot, where the guest
+// cannot list or clean them — same reason as the shm files), one file per
+// guest path, named by a hash of the resolved guest path. The socket file
+// itself never enters the guest fs: the guest root persists across boots,
+// so a stale socket file there would make the next boot's bind fail with
+// EADDRINUSE; the guest only ever sees the path it asked for. The name is
+// a hash, so the host path stays short (a Linux sun_path is 108 bytes)
+// whatever the guest root is. A per-process table maps the host name back
+// to the guest path for getsockname/getpeername; a peer bound by another
+// process is not in this table, and then the address comes back with the
+// family but an empty path. Socket files are not unlinked on close: the
+// fd may be dup'd or forked, and the boot empties the directory anyway;
+// bind unlinks a stale name first.
+uint64_t unix_hash(const std::string& s) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a 64
+  for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+  return h;
+}
+
+std::unordered_map<std::string, std::string> g_unix_paths;  // host path -> guest path
+
+// Translates a guest Unix socket path to its host path (and the resolved
+// guest path, for the reverse map). Returns 0 or a Darwin errno.
+int unix_host_path(const char* guest_path, std::string* host_out, std::string* guest_out) {
+  if (!path::shm_dir()[0]) return d::EINVAL_;
+  char host_tmp[path::kMax], resolved[path::kMax];
+  if (int e = path::resolve(guest_path, false, host_tmp, resolved)) return e;
+  // The parent directory must exist in the guest, as on a real system: a
+  // bind under a missing directory is ENOENT, not a socket that no peer
+  // can ever find by its guest path.
+  char* slash = strrchr(host_tmp, '/');
+  if (slash && slash != host_tmp) {
+    *slash = '\0';
+    struct stat st;
+    if (stat(host_tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return d::ENOENT_;
+  }
+  char host[path::kMax];
+  int n = snprintf(host, sizeof host, "%s/unix-%016llx.sock", path::shm_dir(),
+                   (unsigned long long)unix_hash(resolved));
+  if (n < 0 || static_cast<size_t>(n) >= sizeof host) return d::ENAMETOOLONG_;
+  if (strlen(host) >= sizeof(sockaddr_un::sun_path)) return d::ENAMETOOLONG_;
+  *host_out = host;
+  if (guest_out) *guest_out = resolved;
+  return 0;
+}
+
 bool fill_random(uint8_t* dst, size_t n) {
   uint8_t tmp[16];
   if (n > sizeof tmp) return false;
@@ -84,6 +135,10 @@ struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
   uint8_t darwin_family = 0;  // the length-prefixed family byte the guest sent
+  // AF_UNIX (V5): the translated host path and the guest path it stands for.
+  bool is_unix = false;
+  std::string unix_host;
+  std::string unix_guest;
 
   sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
 
@@ -93,6 +148,28 @@ struct Address {
     uint8_t hdr[2];
     if (!guestmem::copyin(hdr, addr, 2)) return d::EFAULT_;
     darwin_family = hdr[1];
+    if (hdr[1] == 1) {
+      // Darwin sockaddr_un: sun_len, sun_family, sun_path[104]. The path
+      // length is sun_len - 2 (or the socklen - 2 when sun_len lies).
+      uint32_t path_len = hdr[0] >= 2 ? hdr[0] - 2 : 0;
+      if (path_len > size - 2) path_len = size - 2;
+      if (path_len > 104) path_len = 104;
+      char path[105] = {};
+      if (path_len && !guestmem::copyin(path, addr + 2, path_len)) return d::EFAULT_;
+      if (path_len == 0 || path[0] == '\0') return d::EINVAL_;  // unnamed: no such socket here
+      std::string host, guest;
+      if (int e = unix_host_path(path, &host, &guest)) return e;
+      auto* un = reinterpret_cast<sockaddr_un*>(&storage);
+      memset(&storage, 0, sizeof storage);
+      un->sun_family = AF_UNIX;
+      memcpy(un->sun_path, host.data(), host.size());
+      len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
+      storage.ss_family = AF_UNIX;
+      is_unix = true;
+      unix_host = host;
+      unix_guest = guest;
+      return 0;
+    }
     int family = hdr[1] == 2 ? AF_INET : hdr[1] == 30 ? AF_INET6 : AF_UNSPEC;
     if (!family) return d::EAFNOSUPPORT_;
     len = family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
@@ -107,6 +184,27 @@ struct Address {
   bool write(uint64_t dst, uint64_t size_addr) {
     uint32_t size = 0;
     if (!guestmem::copyin(&size, size_addr, 4)) return false;
+    if (storage.ss_family == AF_UNIX) {
+      // The host path back to the guest path it was bound as (V5). A peer
+      // bound by another process is not in this process's table, and then
+      // the address comes back with the family but an empty path.
+      std::string guest;
+      const auto* un = reinterpret_cast<const sockaddr_un*>(&storage);
+      auto it = g_unix_paths.find(
+          std::string(un->sun_path, strnlen(un->sun_path, sizeof un->sun_path)));
+      if (it != g_unix_paths.end()) guest = it->second;
+      // Darwin sockaddr_un: sun_len, sun_family, sun_path[104].
+      uint8_t out[106] = {};
+      size_t plen = guest.size() + 1;  // including the NUL
+      if (plen > 104) plen = 104;
+      out[0] = static_cast<uint8_t>(2 + plen);
+      out[1] = 1;
+      if (plen > 1) memcpy(out + 2, guest.data(), plen - 1);
+      uint32_t total = static_cast<uint32_t>(2 + plen);
+      uint32_t n = std::min(size, total);
+      if (n && !guestmem::copyout(dst, out, n)) return false;
+      return guestmem::copyout(size_addr, total);
+    }
     if (storage.ss_family != AF_INET && storage.ss_family != AF_INET6) {
       uint32_t zero = 0;
       return guestmem::copyout(size_addr, zero);
@@ -206,6 +304,18 @@ Sys open_socket(int domain, int type, int protocol) {
         (protocol && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP))
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
+    if (fd >= 0) set_inert_ctl(fd, false);
+    return host(fd);
+  }
+  // AF_UNIX (V5): launchd's system logger socket and the Listeners of
+  // mDNSResponder/racoon are Unix sockets; without this branch they all
+  // failed with EAFNOSUPPORT (47). A host AF_UNIX socket; the path
+  // translation happens in Address::read at bind/connect time.
+  if (domain == 1) {
+    if (protocol != 0) return Sys::fail(d::EPROTONOSUPPORT_);
+    if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET)
+      return Sys::fail(d::EPROTONOSUPPORT_);
+    int fd = socket(AF_UNIX, type | SOCK_CLOEXEC, 0);
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
@@ -595,6 +705,20 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (e == d::EAFNOSUPPORT_ && n != B_bind && addr.darwin_family == 32)
         *out = Sys::ok();  // PF_SYSTEM control socket
       else if (e) *out = Sys::fail(e);
+      else if (addr.is_unix && n == B_bind) {
+        // The shared directory may not exist yet (nothing bound a Unix
+        // socket in this boot); create it best-effort, then unlink a stale
+        // name from an earlier bind in this boot so a re-bind succeeds.
+        mkdir(path::shm_dir(), 0777);
+        ::unlink(addr.unix_host.c_str());
+        *out = host(bind(fd, addr.ptr(), addr.len));
+        if (!out->err) g_unix_paths[addr.unix_host] = addr.unix_guest;
+      } else if (addr.is_unix) {
+        *out = connect_socket(fd, addr);
+        // The peer's bound path is now known to this process too, so its
+        // getpeername can answer the guest path (see Address::write).
+        if (!out->err) g_unix_paths[addr.unix_host] = addr.unix_guest;
+      }
       else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : connect_socket(fd, addr);
       return true;
     }
