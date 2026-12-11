@@ -1181,7 +1181,13 @@ class Host {
     if (closer) close_context(*c);
     std::lock_guard<std::mutex> hold(lock_);
     if (--c->connections == 0) {
-      VERBOSE("client %llu gone (%s)", (unsigned long long)c->id, c->name.c_str());
+      // A plain line, not VERBOSE: the guest's end is the record of its death
+      // when the app and its watcher die with it, and this log outlives them
+      // (gpu-host.log.prev). It says only that the peer went away, not why:
+      // a clean shutdown ends the guest first too, so the line's place is the
+      // tell — before a SIGTERM that follows at once, the boot ended it; a
+      // disconnect with no SIGTERM after it, the guest died on its own.
+      say("guest client %llu disconnected (%s)", (unsigned long long)c->id, c->name.c_str());
       clients_.erase(c->id);
     }
   }
