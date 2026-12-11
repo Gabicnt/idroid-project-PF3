@@ -680,6 +680,7 @@ trap::Sys fork() {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
+  hostlink::reset_after_fork();  // the audio hub thread did not survive (V49)
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
