@@ -413,12 +413,14 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // WebKit retries with a linear surface if the Apple lossless format
-      // cannot be allocated. A successful allocation leaves its tiles blank.
-      // (V50) the rejection itself is unchanged for now — but log who asks,
-      // so the next boot's log says whether anything but WebKit ever wants
+      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
+      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
+      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
+      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
+      // float RGBA surface that SBRendererService asks for, is the same family.
+      // (V50) log who asks, so the next boot's log says whether anything but WebKit ever wants
       // these formats before the rejection is judged safe to keep.
-      if (props->pixel_format == 0x26773372 || props->pixel_format == 0x26623338) {  // '&w3r', '&b38'
+      if ((props->pixel_format >> 24) == '&') {
         const char* base = strrchr(g_exe_path, '/');
         ILOG(kMissing, "IOSurface: pid %d (%s) asked for the Apple lossless format %#x: refused",
              proc::self_pid(), base ? base + 1 : g_exe_path, props->pixel_format);
