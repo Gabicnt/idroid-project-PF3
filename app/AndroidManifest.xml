@@ -34,10 +34,14 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
         <!-- The settings, in a task of their own: opening them from the launcher's shortcut
-             (which clears the task it starts in) leaves iOS's task as it is. -->
+             (which clears the task it starts in) leaves iOS's task as it is. Exported: the
+             launcher (another app) starts it through the shortcut, and a target that is
+             not exported cannot be started from outside the app — the launch fails and
+             the launcher falls back to the main activity, which looks like the app
+             restarting (pf3.8.6: opening Settings restarted the app every time). -->
         <activity
             android:name=".SettingsActivity"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/settings_title"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:taskAffinity="dev.idroid.panel.settings"
