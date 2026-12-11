@@ -254,6 +254,54 @@ void check_fjcv_gate() {
   ok(idroid::isa_patch_nzcv_setter(setter), "gate: cmp is a setter");
   ok(idroid::isa_patch_nzcv_setter(0xD51B4200), "gate: msr nzcv is a setter");
   ok(!idroid::isa_patch_nzcv_setter(other), "gate: ldr is not a setter");
+  // V31 (a): FCCMP/FCCMPE and FCSEL read NZCV through their condition.
+  // Words are assembler-verified (see the comment in
+  // isa_patch_nzcv_consumer).
+  uint32_t fccmp_d = 0x1E610400;   // fccmp d0, d1, #0, eq
+  uint32_t fccmpe_s = 0x1E210410;  // fccmpe s0, s1, #0, eq
+  uint32_t fccmp_h = 0x1EE10400;   // fccmp h0, h1, #0, eq
+  uint32_t fcsel_d = 0x1E620C20;   // fcsel d0, d1, d2, eq
+  uint32_t fcsel_s = 0x1E220C20;   // fcsel s0, s1, s2, eq
+  uint32_t fcsel_h = 0x1EE20C20;   // fcsel h0, h1, h2, eq
+  ok(idroid::isa_patch_nzcv_consumer(fccmp_d), "gate: fccmp d is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fccmpe_s), "gate: fccmpe s is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fccmp_h), "gate: fccmp h is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fcsel_d), "gate: fcsel d is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fcsel_s), "gate: fcsel s is a consumer");
+  ok(idroid::isa_patch_nzcv_consumer(fcsel_h), "gate: fcsel h is a consumer");
+  ok(!isa_patch_fjcv_fast_ok(&fccmp_d, 1), "gate: fccmp next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&fcsel_d, 1), "gate: fcsel next -> no fast entry");
+  uint32_t seq_f[] = {other, fccmp_d};
+  ok(!isa_patch_fjcv_fast_ok(seq_f, 2), "gate: fccmp at +2 -> no fast entry");
+  // The same top byte must NOT veto plain FP ops: FMOV/FADD/FCMP share
+  // bits 28:21 with FCCMP/FCSEL but have bits 11:10 == 00 or 10.
+  uint32_t fmov = 0x1E604020;  // fmov d0, d1
+  uint32_t fadd = 0x1E622820;  // fadd d0, d1, d2
+  uint32_t fcmp = 0x1E612000;  // fcmp d0, d1
+  ok(!idroid::isa_patch_nzcv_consumer(fmov), "gate: fmov is not a consumer");
+  ok(!idroid::isa_patch_nzcv_consumer(fadd), "gate: fadd is not a consumer");
+  ok(!idroid::isa_patch_nzcv_consumer(fcmp), "gate: fcmp is not a consumer");
+  uint32_t seq_fp[] = {fadd, setter};
+  ok(isa_patch_fjcv_fast_ok(seq_fp, 2), "gate: fadd then setter -> fast entry ok");
+  // V31 (b): CBZ/CBNZ/TBZ/TBNZ are neither consumers nor setters nor
+  // end-of-flow: a setter after them does not kill the flags on the taken
+  // path, so the gate must refuse the fast entry.
+  uint32_t cbz = 0xB40000C0;   // cbz x0, +24
+  uint32_t cbnz = 0xB50000A0;  // cbnz x0, +20
+  uint32_t tbz = 0x36180080;   // tbz w0, #3, +16
+  uint32_t tbnz = 0x37180060;  // tbnz w0, #3, +12
+  uint32_t cbzw = 0x34000040;  // cbz w0, +8
+  ok(!isa_patch_fjcv_fast_ok(&cbz, 1), "gate: cbz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&cbnz, 1), "gate: cbnz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&tbz, 1), "gate: tbz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&tbnz, 1), "gate: tbnz next -> no fast entry");
+  ok(!isa_patch_fjcv_fast_ok(&cbzw, 1), "gate: cbz w next -> no fast entry");
+  uint32_t seq_cbz[] = {cbz, setter};
+  ok(!isa_patch_fjcv_fast_ok(seq_cbz, 2), "gate: cbz then setter -> no fast entry");
+  uint32_t seq_cbz2[] = {other, cbnz, setter};
+  ok(!isa_patch_fjcv_fast_ok(seq_cbz2, 3), "gate: cbnz at +2 then setter -> no fast entry");
+  uint32_t seq_cbz3[] = {setter, cbz};
+  ok(isa_patch_fjcv_fast_ok(seq_cbz3, 2), "gate: setter before cbz -> fast entry ok");
 }
 
 void check_fjcv_stubs() {
@@ -341,7 +389,7 @@ void check_patch_site() {
              PROT_READ | PROT_WRITE | PROT_EXEC);
   };
   uint8_t* code = static_cast<uint8_t*>(
-      mmap(nullptr, 24576, PROT_READ | PROT_WRITE | PROT_EXEC,
+      mmap(nullptr, 32768, PROT_READ | PROT_WRITE | PROT_EXEC,
            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (code == MAP_FAILED) {
     ok(false, "patch_site: mmap code");
@@ -424,7 +472,30 @@ void check_patch_site() {
   ok(idroid::isa_patch_orig(site6) == braa, "patch_orig patched braa: original word");
   ok(idroid::isa_patch_orig(site) == pacia2,
      "patch_orig rewritten site: latest original word");
-  munmap(code, 24576);
+  // V31: fjcvtzs followed by an FCCMP takes the plain stub (correct NZCV),
+  // and fjcvtzs followed by a CBZ takes the plain stub too (the branch
+  // target could consume the fast entry's wrong flags).
+  uint64_t site7 = reinterpret_cast<uint64_t>(code) + 0x6000;
+  uint32_t fccmp = 0x1E610400;  // fccmp d0, d1, #0, eq
+  memcpy(reinterpret_cast<void*>(site7), &fjcv, 4);
+  memcpy(reinterpret_cast<void*>(site7 + 4), &fccmp, 4);
+  ok(idroid::isa_patch_site(site7, fjcv), "patch_site fjcvtzs+fccmp -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site7), 4);
+  uint64_t stub7 = branch_target(site7, live);
+  ok(stub7 != 0, "patch_site fjcvtzs+fccmp: site is now a branch");
+  memcpy(head, reinterpret_cast<void*>(stub7), sizeof head);
+  ok(head[0] == 0xA9BF47F0, "patch_site fjcvtzs+fccmp: plain stub (no fast entry)");
+  uint64_t site8 = reinterpret_cast<uint64_t>(code) + 0x7000;
+  uint32_t cbz = 0xB40000C0;  // cbz x0, +24
+  memcpy(reinterpret_cast<void*>(site8), &fjcv, 4);
+  memcpy(reinterpret_cast<void*>(site8 + 4), &cbz, 4);
+  ok(idroid::isa_patch_site(site8, fjcv), "patch_site fjcvtzs+cbz -> patched");
+  memcpy(&live, reinterpret_cast<void*>(site8), 4);
+  uint64_t stub8 = branch_target(site8, live);
+  ok(stub8 != 0, "patch_site fjcvtzs+cbz: site is now a branch");
+  memcpy(head, reinterpret_cast<void*>(stub8), sizeof head);
+  ok(head[0] == 0xA9BF47F0, "patch_site fjcvtzs+cbz: plain stub (no fast entry)");
+  munmap(code, 32768);
 }
 
 void check_counters() {

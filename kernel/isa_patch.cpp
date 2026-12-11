@@ -322,6 +322,19 @@ bool isa_patch_nzcv_consumer(uint32_t w) {
   if (((w >> 21) & 0xFF) == 0xD4) return true;  // CSEL family
   if (((w >> 21) & 0xFF) == 0xD0) return true;      // ADC/SBC/ADCS/SBCS (read C)
   if (((w >> 21) & 0xFF) == 0xD2) return true;      // CCMP/CCMN
+  // FCCMP/FCCMPE and FCSEL (V31): they read NZCV through their condition,
+  // but bits 28:21 are 0xF1 (S) / 0xF3 (D) / 0xF7 (H), not 0xD4/0xD0/0xD2.
+  // Bits 28:21 alone also match FMOV/FADD/FCMP/... (the whole scalar FP
+  // group), so the op2 field (bits 11:10) is what singles them out: 01 is
+  // the conditional compare, 11 the conditional select — no other
+  // instruction in this bucket has either (verified with the assembler:
+  // fccmp d0, d1, #0, eq = 0x1E610400, fccmpe s0, s1, #0, eq = 0x1E210410,
+  // fccmp h0, h1, #0, eq = 0x1EE10400, fcsel d0, d1, d2, eq = 0x1E620C20,
+  // while fmov/fadd/fcmp/fcvt all have bits 11:10 == 00 or 10).
+  unsigned fp = (w >> 21) & 0xFF;
+  if ((fp == 0xF1 || fp == 0xF3 || fp == 0xF7) &&
+      (((w >> 10) & 0x3) == 0x1 || ((w >> 10) & 0x3) == 0x3))
+    return true;
   if ((w & 0xFFFFFFE0) == 0xD53B4200) return true;   // MRS NZCV
   return false;
 }
@@ -345,6 +358,13 @@ bool isa_patch_fjcv_fast_ok(const uint32_t* after, int nwords) {
     uint32_t w = after[i];
     if (isa_patch_nzcv_consumer(w)) return false;
     if (isa_patch_nzcv_setter(w)) return true;
+    // CBZ/CBNZ/TBZ/TBNZ (V31): conditional branches that do not read NZCV
+    // — but the fall-through is not the only path, so a setter after them
+    // does not kill the flags on the taken path, and a consumer at the
+    // branch target would read the fast entry's wrong flags. Unknown:
+    // no fast entry (the plain stub is always correct).
+    if ((w & 0x7E000000) == 0x34000000) return false;  // CBZ/CBNZ
+    if ((w & 0x7E000000) == 0x36000000) return false;  // TBZ/TBNZ
     // Unconditional control transfer: straight-line flow ends here, the
     // flags are not consumed on this path. B/BL share bits 30:26, so the
     // mask must include bit 31 to tell them apart.
