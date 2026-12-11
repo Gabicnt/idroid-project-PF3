@@ -35,7 +35,7 @@ fi
 # them up with no further edit. Runs before the locktest dispatch below (and
 # before its `exec` in local mode), so a PF3 failure stops the script and
 # the CI `^done$` grep fails with it.
-for runner in test-mig-local.sh test-surface-local.sh test-isa-patch.sh \
+for runner in test-mig-local.sh test-net-local.sh test-surface-local.sh test-isa-patch.sh \
     test-ring-local.sh test-batch-local.sh test-isa-rewrite.sh; do
   if [ -x "scripts/$runner" ]; then
     "scripts/$runner"
