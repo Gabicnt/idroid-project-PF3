@@ -18,6 +18,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 
+import java.io.File;
+
 /**
  * The firmware's download (FirmwareDownload) and then its install (FirmwareInstall), in the
  * foreground with a notification, so that they go on while the user is elsewhere and the
@@ -34,6 +36,10 @@ public final class DownloadService extends Service {
     private static volatile FirmwareRecache recaching;
     private static volatile boolean localRun;
     private static volatile boolean cancelled;
+    // (V22) a RECACHE intent that arrived while the service was busy: the
+    // worker runs it after the current work, instead of dropping it.
+    private static volatile boolean recachePending;
+    static boolean recachePending() { return recachePending; }
     static boolean localRunning() { return localRun; }
     static void startLocal(Context c, Uri uri) {
         c.startForegroundService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
@@ -71,6 +77,7 @@ public final class DownloadService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (PAUSE.equals(action)) {
+            recachePending = false;  // (V22) a pause cancels queued work too
             if (localRun) { cancelled = true; if (installing != null) installing.stop(); return START_NOT_STICKY; }
             if (installing != null) return START_NOT_STICKY;  // it would start over: it goes on
             if (recaching != null) { recaching.stop(); return START_NOT_STICKY; }
@@ -79,7 +86,14 @@ public final class DownloadService extends Service {
             return START_NOT_STICKY;
         }
         startForeground(NOTIFICATION, notification());
-        if (running != null) return START_NOT_STICKY;
+        if (running != null) {
+            // (V22) a RECACHE intent that arrives while a download or
+            // install runs is queued, not dropped: the worker runs it
+            // after the current work, instead of the boot waiting 30 s
+            // for a pickup that never comes.
+            if (RECACHE.equals(action)) recachePending = true;
+            return START_NOT_STICKY;
+        }
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;
         final Uri local = intent == null ? null : intent.getData();
@@ -104,6 +118,13 @@ public final class DownloadService extends Service {
                         installing = new FirmwareInstall(this);
                         installing.run();
                     }
+                }
+                // (V22) a RECACHE that arrived while this work ran: run
+                // it now, before the service stops. A loop, not a single
+                // check — another RECACHE may arrive while this one runs.
+                while (recachePending) {
+                    recachePending = false;
+                    runRecache();
                 }
             } finally {
                 main.post(() -> {
@@ -150,6 +171,16 @@ public final class DownloadService extends Service {
             FirmwareRecache.status.phase = FirmwareRecache.Phase.DONE;
             return;
         }
+        // (V17) the re-prepare rewrites the cache in place: it needs about
+        // twice the cache's size free (the new files beside the old ones).
+        // Check before starting, so a full disk fails here with a clear
+        // message instead of half way through the rewrite.
+        long need = dirSize(new File(Kernel.home(this), CacheFormat.CACHE_REL)) * 2;
+        long free = Setup.freeStorage(this);
+        if (free < need) {
+            failRecache(getString(R.string.reprepare_no_space, Setup.bytes(need), Setup.bytes(free)));
+            return;
+        }
         boolean hadCryptex = FirmwareDownload.hasCryptex(this);
         if (!hadCryptex) {
             if (noNetwork()) {
@@ -179,6 +210,18 @@ public final class DownloadService extends Service {
     private void failRecache(String error) {
         FirmwareRecache.status.error = error;
         FirmwareRecache.status.phase = FirmwareRecache.Phase.FAILED;
+    }
+
+    /** The bytes a directory tree holds (its files, not the directory entries). (V17) */
+    private static long dirSize(File dir) {
+        long size = 0;
+        File[] children = dir.listFiles();
+        if (children == null) return 0;
+        for (File child : children) {
+            if (child.isDirectory()) size += dirSize(child);
+            else size += child.length();
+        }
+        return size;
     }
 
     private boolean noNetwork() {
