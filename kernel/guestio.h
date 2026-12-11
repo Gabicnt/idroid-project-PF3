@@ -182,6 +182,25 @@ inline bool copy_strings(uint64_t arr, char*** out, const char* const* extra = n
   return true;
 }
 
+// Positioned vectored writes (pwritev): each segment goes out with pwrite at the
+// running offset, so a partial write advances where the next segment lands.
+inline ssize_t guest_pwritev(int fd, uint64_t iov_addr, int cnt, off_t off) {
+  if (cnt < 0 || cnt > 1024) { errno = EINVAL; return -1; }
+  std::vector<iovec> v(static_cast<size_t>(cnt));
+  if (cnt > 0 && !guestmem::copyin(v.data(), iov_addr, static_cast<size_t>(cnt) * sizeof(iovec))) {
+    errno = EFAULT; return -1;
+  }
+  size_t done = 0;
+  for (int i = 0; i < cnt; ++i) {
+    ssize_t r = guest_pwrite(fd, reinterpret_cast<uint64_t>(v[i].iov_base), v[i].iov_len,
+                             off + static_cast<off_t>(done));
+    if (r < 0) return errno == EFAULT ? -1 : (done ? static_cast<ssize_t>(done) : -1);
+    done += static_cast<size_t>(r);
+    if (static_cast<size_t>(r) < v[i].iov_len) break;
+  }
+  return static_cast<ssize_t>(done);
+}
+
 inline ssize_t guest_writev(int fd, uint64_t iov_addr, int cnt) {
   if (cnt < 0 || cnt > 1024) { errno = EINVAL; return -1; }
   std::vector<iovec> v(static_cast<size_t>(cnt));

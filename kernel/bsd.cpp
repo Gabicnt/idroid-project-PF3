@@ -1061,8 +1061,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
-        if (guestmem::copyin(t, a[1], m)) {
-          for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
+        if (guestmem::copyin(t, a[1], m)) {          for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';
           t[m] = 0;
           logf("  write fd %d: %s", static_cast<int>(a[0]), t);
         }
@@ -1086,6 +1085,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(guest_pread(static_cast<int>(a[0]), a[1], a[2], static_cast<off_t>(a[3])));
     case B_pwrite: case B_pwrite_nocancel:
       return host(guest_pwrite(static_cast<int>(a[0]), a[1], a[2], static_cast<off_t>(a[3])));
+    case B_pwritev: case B_pwritev_nocancel:
+      return host(guest_pwritev(static_cast<int>(a[0]), a[1], static_cast<int>(a[2]), static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_write_np: return host(guest_write(static_cast<int>(a[0]), a[2], a[3]));
     case B_guarded_pwrite_np: return host(guest_pwrite(static_cast<int>(a[0]), a[2], a[3], static_cast<off_t>(a[4])));
