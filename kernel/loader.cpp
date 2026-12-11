@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "codekeep.h"
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
@@ -55,6 +56,17 @@ vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
 bool g_cache_overflow = false;
+
+// [lo, hi) ranges of the codeKeep images (kernel/codekeep.h), computed once
+// per map_shared_cache() from the image list and inherited across fork().
+// The cache layout is fixed for the life of the process, so the ranges never
+// change after the map; reset_and_map_shared_cache() either reuses the same
+// cache (ranges still valid) or re-maps (recomputed). Empty (count 0) when
+// the cache was not mapped yet or the image list was not sane — then every
+// PC is treated as patchable, as before.
+constexpr int kMaxCodeKeep = 4;
+uint64_t g_codekeep[kMaxCodeKeep][2];
+int g_ncodekeep = 0;
 
 template <typename T>
 T rd(const uint8_t* p) {
@@ -445,6 +457,7 @@ void map_shared_cache(const char* guest_dir) {
   g_nwr_files = 0;
   g_nwr_maps = 0;
   g_nro_ranges = 0;
+  g_ncodekeep = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
@@ -504,6 +517,24 @@ void map_shared_cache(const char* guest_dir) {
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
        g_nro_ranges, g_nwr_maps, g_nwr_files);
+  // The codeKeep ranges (kernel/codekeep.h): the images whose __TEXT the
+  // run-time patcher must never rewrite. The image list lives in the first
+  // mapping, so it is readable here; the ranges are inherited across fork().
+  g_ncodekeep = codekeep_ranges(reinterpret_cast<void*>(g_cache.base), g_cache.base,
+                                g_codekeep, kMaxCodeKeep);
+  for (int i = 0; i < g_ncodekeep; ++i)
+    ILOG(kLoad, "codeKeep range [%#llx, %#llx)", (unsigned long long)g_codekeep[i][0],
+         (unsigned long long)g_codekeep[i][1]);
+}
+
+// Whether pc is inside a codeKeep image (kernel/codekeep.h). The ranges are
+// computed once per map_shared_cache(); before the cache is mapped (or when
+// the image list was not sane) the answer is false, and every PC is treated
+// as patchable, as before.
+bool in_codekeep_image(uint64_t pc) {
+  for (int i = 0; i < g_ncodekeep; ++i)
+    if (pc >= g_codekeep[i][0] && pc < g_codekeep[i][1]) return true;
+  return false;
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {

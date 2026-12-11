@@ -451,6 +451,8 @@ func plainPauth(w uint32) uint32 {
 
 // Images whose code checks itself: corecrypto's FIPS self-test at start-up hashes its own
 // __TEXT and fails on any change to it (launchd then stops the boot).
+// The run-time half lives in kernel/codekeep.h (kCodeKeepPaths): patch-on-first-trap
+// must never rewrite a site inside one of these either — keep the two lists in sync.
 var codeKeep = map[string]bool{"/usr/lib/system/libcorecrypto.dylib": true}
 
 // rewriteStubs rewrites the stubs of an executable mapping that holds no image. A call

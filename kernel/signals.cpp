@@ -578,7 +578,8 @@ bool emulate_sigill(ucontext_t* uc) {
   // (fpsr & 0x9f) == flags). If jscvt declines (FPCR AH/FIZ, a trapping
   // FP exception) nothing here may execute the instruction: decline
   // outright instead of letting the PF3 emulator run it. The site is
-  // still patched below, so later executions run the stub natively.
+  // still patched below (unless it is in a codeKeep image), so later
+  // executions run the stub natively.
   if ((insn & 0xFFFFFC00) == 0x1E7E0000) {
     if (!isa_compat::emulate(uc)) return false;
   } else {
@@ -600,7 +601,14 @@ bool emulate_sigill(ucontext_t* uc) {
          (unsigned long long)pc);
   }
   // Patch-on-first-trap (issue #5): best-effort, never fails the emulation.
-  if (isa_patch_site(pc, insn)) {
+  // Never patch a codeKeep image (kernel/codekeep.h): libcorecrypto's FIPS
+  // self-test hashes its own __TEXT at start-up, and the first RETAB/PAC in
+  // it to execute would rewrite a word of __TEXT in memory and fail the
+  // HMAC — the 21:48 boot died exactly there ("FIPS_POST failed!").
+  // Emulation stays (it changes no guest memory), so the site just keeps
+  // trapping instead of running patched (~2-4 us per trap; the hot JIT and
+  // JavaScriptCore paths are not in libcorecrypto).
+  if (!loader::in_codekeep_image(pc) && isa_patch_site(pc, insn)) {
     // A runtime patch modified guest code: keep the RO-cache dirty flag
     // accurate (see vm.cpp: the prepared cache is known to have changed).
     vm::note_ro_cache_write(pc, 4);

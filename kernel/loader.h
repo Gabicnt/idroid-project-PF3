@@ -22,6 +22,12 @@ extern SharedCache g_cache;
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path);
 const char* known_path(uint64_t dev, uint64_t ino);
 
+// Whether pc is inside a codeKeep image (kernel/codekeep.h): libcorecrypto
+// and any image whose __TEXT is self-checked at run time. The ranges are
+// computed once per map_shared_cache(); before the cache is mapped the
+// answer is false.
+bool in_codekeep_image(uint64_t pc);
+
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
 void map_shared_cache(const char* guest_dir);
