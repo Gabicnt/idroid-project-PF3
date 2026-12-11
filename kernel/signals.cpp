@@ -808,7 +808,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (th) call_leave(th, uc);
       return;
     }
-    case SIGILL:
+    case SIGILL: {
       // Fused dispatch: the PF3 patch-on-first-trap first (it emulates
       // and patches the site, so later executions run natively); the
       // upstream emulator only as a fallback for what the patcher
@@ -816,10 +816,27 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       // emulator last. The ILL_ILLOPC gate applies only to the
       // fallback, not to the PF3 path.
       if (emulate_sigill(uc)) return;
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
+      bool compat_tried = si->si_code == ILL_ILLOPC;
+      if (compat_tried && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
+      // Diagnostic: the faulting word was not in the log, so a decline
+      // said nothing about what actually killed the process (the
+      // idroid-dns / securityd SIGILLs died with the file word
+      // 0xd71f0a11 at the site, which every emulator accepts — the live
+      // word had to be different). Log the live word at pc, when it can
+      // be read, plus which emulators declined.
+      uint32_t word = 0;
+      bool have_word = vm::range_in_guest(pc, 4);
+      if (have_word) memcpy(&word, reinterpret_cast<void*>(pc), 4);
+      if (have_word)
+        logf("ikernel: SIGILL declined word %#x at %#llx (emulate_sigill=no isa_compat=%s sysreg=no si_code=%d)",
+             word, (unsigned long long)pc, compat_tried ? "no" : "skipped", si->si_code);
+      else
+        logf("ikernel: SIGILL declined (word unreadable at %#llx) (emulate_sigill=no isa_compat=%s sysreg=no si_code=%d)",
+             (unsigned long long)pc, compat_tried ? "no" : "skipped", si->si_code);
       crash_report(sig, si, uc, "illegal instruction");
       break;
+    }
     case SIGTRAP:
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
