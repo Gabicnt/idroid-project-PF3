@@ -11,6 +11,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "guestmem.h"
 #include "mig.h"
 #include "iokit.h"
 #include "ipc.h"
@@ -41,17 +42,22 @@ uint32_t new_port_name() { return ipc::port_allocate(1); }
 namespace idroid::trap {
 namespace {
 
+// Guest pointers are read/written through copyin/copyout (V10): a bare
+// memcpy on an unmapped guest page faults the process. Both return false
+// on failure (range outside the guest, or a page in it unmapped), and the
+// callers answer KERN_INVALID_ARGUMENT.
 template <typename T>
-void put(uint64_t addr, T v) { memcpy(reinterpret_cast<void*>(addr), &v, sizeof v); }
+bool put(uint64_t addr, T v) { return guestmem::copyout(addr, &v, sizeof v); }
 template <typename T>
-T get(uint64_t addr) { T v; memcpy(&v, reinterpret_cast<void*>(addr), sizeof v); return v; }
+bool get(uint64_t addr, T* out) { return guestmem::copyin(out, addr, sizeof(T)); }
 
 int host_prot(uint64_t p) { return static_cast<int>(p & 7); }
 
 uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t mask, int prot) {
-  uint64_t addr = get<uint64_t>(addr_ptr);
+  uint64_t addr = 0;
+  if (!get(addr_ptr, &addr)) return KERN_INVALID_ARGUMENT;
   int kr = vm::map_anon(&addr, size, mask, static_cast<uint32_t>(flags), prot);
-  if (kr == 0) put<uint64_t>(addr_ptr, addr);
+  if (kr == 0 && !put(addr_ptr, addr)) return KERN_INVALID_ARGUMENT;
   return static_cast<uint64_t>(kr);
 }
 
@@ -65,13 +71,13 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
     uint32_t nsend = static_cast<uint32_t>(a[2] >> 32), nrcv = static_cast<uint32_t>(a[6]);
     uint32_t n = nsend > nrcv ? nsend : nrcv;
     uint64_t v0[3];
-    memcpy(v0, reinterpret_cast<void*>(a[0]), 24);
+    if (!guestmem::copyin(v0, a[0], 24)) return KERN_INVALID_ARGUMENT;
     m.buf = v0[0];
     m.send_size = static_cast<uint32_t>(v0[2]);
     m.rcv_size = static_cast<uint32_t>(v0[2] >> 32);
     if (n > 1) {
       uint64_t v1[3];
-      memcpy(v1, reinterpret_cast<void*>(a[0] + 24), 24);
+      if (!guestmem::copyin(v1, a[0] + 24, 24)) return KERN_INVALID_ARGUMENT;
       aux_rcv = v1[1] ? v1[1] : v1[0];
       if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
     }
@@ -91,7 +97,7 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
       m.options = options & ~1ull;
       m.buf = v0[1];
       m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
-      if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);
+      if (aux_rcv) guestmem::guest_zero(aux_rcv, 8);  // best-effort: no auxiliary data
       return (options & 2) ? ipc::mach_msg(c, m) : 0;
     }
   } else {
@@ -107,7 +113,7 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   m.id = static_cast<uint32_t>(a[4] >> 32);
   m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
   m.timeout_ms = a[7];
-  if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);  // no auxiliary data
+  if (aux_rcv) guestmem::guest_zero(aux_rcv, 8);  // no auxiliary data
   return ipc::mach_msg(c, m);
 }
 
@@ -137,11 +143,11 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M__kernelrpc_mach_port_allocate_trap: {
       uint32_t n = ipc::port_allocate(static_cast<uint32_t>(a[1]));
       if (!n) return KERN_INVALID_ARGUMENT;
-      put<uint32_t>(a[2], n);
+      if (!put(a[2], n)) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     }
     case M__kernelrpc_mach_port_construct_trap:  // (task, options*, context, name*)
-      put<uint32_t>(a[3], ipc::port_construct(a[1], a[2]));
+      if (!put(a[3], ipc::port_construct(a[1], a[2]))) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
       return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
@@ -167,13 +173,13 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       uint64_t kr = static_cast<uint64_t>(ipc::port_request_notification(
           static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), static_cast<uint32_t>(a[3]),
           static_cast<uint32_t>(a[4]), static_cast<uint32_t>(a[5]), &prev));
-      if (a[6]) put<uint32_t>(a[6], prev);
+      if (a[6] && !put(a[6], prev)) return KERN_INVALID_ARGUMENT;
       return kr;
     }
     case M__kernelrpc_mach_port_type_trap: {
       uint32_t t = 0;
       uint64_t kr = static_cast<uint64_t>(ipc::port_type(static_cast<uint32_t>(a[1]), &t));
-      if (!kr) put<uint32_t>(a[2], t);
+      if (!kr && !put(a[2], t)) return KERN_INVALID_ARGUMENT;
       return kr;
     }
     case M__kernelrpc_mach_port_get_attributes_trap:  // (task, name, flavor, info, count*)
@@ -186,7 +192,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_mk_timer_cancel_trap: {
       uint64_t t = 0;
       uint64_t kr = static_cast<uint64_t>(ipc::mk_timer_cancel(static_cast<uint32_t>(a[0]), &t));
-      if (a[1]) put<uint64_t>(a[1], t);
+      if (a[1] && !put(a[1], t)) return KERN_INVALID_ARGUMENT;
       return kr;
     }
 
@@ -201,7 +207,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       if (a[3]) return KERN_SUCCESS;  // set_maximum: no maximum protections kept
       return static_cast<uint64_t>(vm::protect(a[1], a[2], host_prot(a[4])));
     case M__kernelrpc_mach_vm_purgable_control_trap:
-      if (a[3]) put<int32_t>(a[3], 0);
+      if (a[3] && !put(a[3], static_cast<int32_t>(0))) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
 
     case M_mach_msg2_trap: return mach_msg2(c, a);
@@ -209,12 +215,13 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
       ipc::MsgArgs m{};
       m.options = static_cast<uint32_t>(a[1]);
-      m.bits = get<uint32_t>(a[0]);
+      // The header is guest memory: read it field by field through
+      // copyin (V10). A bad header is MACH_SEND_INVALID_HEADER, the
+      // same answer the message itself would get.
+      if (!get(a[0], &m.bits) || !get(a[0] + 8, &m.remote) || !get(a[0] + 12, &m.local) ||
+          !get(a[0] + 16, &m.voucher) || !get(a[0] + 20, &m.id))
+        return ipc::MACH_SEND_INVALID_HEADER;
       m.send_size = static_cast<uint32_t>(a[2]);
-      m.remote = get<uint32_t>(a[0] + 8);
-      m.local = get<uint32_t>(a[0] + 12);
-      m.voucher = get<uint32_t>(a[0] + 16);
-      m.id = get<uint32_t>(a[0] + 20);
       m.buf = a[0];
       m.rcv_size = static_cast<uint32_t>(a[3]);
       m.rcv_name = static_cast<uint32_t>(a[4]);
@@ -225,13 +232,18 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_mach_timebase_info_trap: {
       uint32_t tb[2] = {static_cast<uint32_t>(commpage::g_timebase_numer),
                         static_cast<uint32_t>(commpage::g_timebase_denom)};
-      memcpy(reinterpret_cast<void*>(a[0]), tb, 8);
+      if (!guestmem::copyout(a[0], tb, 8)) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     }
     case M_mach_wait_until_trap: {
       uint64_t now;
       asm volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
-      now += get<uint64_t>(vm::kCommpage + 0x88);
+      // The commpage read is out of V10's scope (the commpage is always
+      // mapped); only its shape changes with the new get(). A failure
+      // leaves now as the raw counter.
+      uint64_t commpage_now = 0;
+      get(vm::kCommpage + 0x88, &commpage_now);
+      now += commpage_now;
       if (a[0] > now) {
         uint64_t ns = (a[0] - now) * commpage::g_timebase_numer / commpage::g_timebase_denom;
         struct timespec ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
@@ -259,13 +271,13 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // (task, int* pid)
       uint64_t t = 0;
       if (static_cast<uint32_t>(a[0]) == ipc::kTaskName) {
-        put<int32_t>(a[1], proc::self_pid());
+        if (!put(a[1], proc::self_pid())) return KERN_INVALID_ARGUMENT;
         return KERN_SUCCESS;
       }
       if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &t) != mig::Kobj::kTask) return KERN_FAILURE;
       int32_t pid = ipc::pid_of_task(static_cast<int>(t));
       if (pid < 0) return KERN_FAILURE;
-      put<int32_t>(a[1], pid);
+      if (!put(a[1], pid)) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     }
     case M_task_for_pid:
@@ -274,12 +286,12 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       int32_t pid = static_cast<int32_t>(a[1]);
       int t = proc::task_of_pid(pid);
       uint32_t name = t >= 0 ? ipc::task_port_name(t) : 0;
-      put<uint32_t>(a[2], name);
+      if (!put(a[2], name)) return KERN_INVALID_ARGUMENT;
       return name ? KERN_SUCCESS : KERN_FAILURE;
     }
     case M_mach_generate_activity_id: {
       static std::atomic<uint64_t> next{1};
-      put<uint64_t>(a[2], next.fetch_add(a[1] ? a[1] : 1));
+      if (!put(a[2], next.fetch_add(a[1] ? a[1] : 1))) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     }
     case M_host_create_mach_voucher_trap: {
@@ -296,7 +308,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       if (a[2] > 5120) return KERN_INVALID_ARGUMENT;
       for (uint64_t off = 0; off + 16 <= a[2];) {
         uint32_t r[4];
-        memcpy(r, reinterpret_cast<void*>(a[1] + off), 16);
+        if (!guestmem::copyin(r, a[1] + off, 16)) return KERN_INVALID_ARGUMENT;
         if (r[3] > a[2] - off - 16) return KERN_INVALID_ARGUMENT;
         bool bank = r[0] == kKeyBank;
         if ((r[0] == kKeyAll && r[1] == kCopy) || (bank && (r[1] == kCopy || r[1] == kRedeem))) {
@@ -317,7 +329,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         } else if (bank && r[1] == kModifyPersona && r[3] >= 4) {
           // struct persona_modify_info { persona_id; unique_pid }. (XNU asks for the
           // persona-management entitlement; entitlements are not enforced here.)
-          memcpy(&persona, reinterpret_cast<void*>(a[1] + off + 16), 4);
+          if (!guestmem::copyin(&persona, a[1] + off + 16, 4)) return KERN_INVALID_ARGUMENT;
           have = true;
         } else if ((bank || r[0] == kKeyAll) && r[1] == kRemove) {
           have = false;
@@ -326,11 +338,12 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         }
         off += 16 + r[3];
       }
-      put<uint32_t>(a[3], have ? ipc::kobject_port(mig::Kobj::kVoucher, persona) : 0);
+      if (!put(a[3], have ? ipc::kobject_port(mig::Kobj::kVoucher, persona) : 0))
+        return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     }
     case M_task_dyld_process_info_notify_get_trap:
-      if (a[1]) put<uint32_t>(a[1], 0);
+      if (a[1] && !put(a[1], static_cast<uint32_t>(0))) return KERN_INVALID_ARGUMENT;
       return KERN_SUCCESS;
     case M_iokit_user_client_trap: return iokit::user_client_trap(a);
     default:

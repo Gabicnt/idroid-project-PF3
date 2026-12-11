@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gpu.h"
+#include "guestmem.h"
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
@@ -457,7 +458,9 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // is given, and what a CPU writes under it the GPU reads at its next use.
       if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
       uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
-      if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
+      // The seed goes back to the guest (V10): copyout, not a bare memcpy
+      // on a guest pointer that may be unmapped.
+      if (p[2] && !guestmem::copyout(p[2], &seed, 4)) return static_cast<uint32_t>(kIOReturnBadArgument);
       return 0;
     }
     case 4: {
