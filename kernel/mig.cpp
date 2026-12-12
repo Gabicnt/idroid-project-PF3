@@ -386,10 +386,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // shorter than its routine's minimum is MIG_BAD_ARGUMENTS, not a handler
   // reading past the buffer. (A missing NDR is not malformed: a routine with
   // no input arguments sends a bare header, and parse() gives it empty
-  // inline data.)
-  // parse() already ran in the caller (mach_msg); a message shorter than
-  // its routine's minimum is MIG_BAD_ARGUMENTS, not a handler reading past
-  // the buffer (see the serve() comment in mig.h).
+  // inline data.) parse() already ran in the caller (mach_msg).
   if (rq.data_size < min_inline(rq.id)) {
     n = r.simple(MIG_BAD_ARGUMENTS);
     return 0;
