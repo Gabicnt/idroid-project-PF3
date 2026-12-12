@@ -166,6 +166,8 @@ build_adrenotools() {
         cp "$OUT/build/$lib" "$OUT/" 2>/dev/null || cp "$OUT/build/src/hook/$lib" "$OUT/"
     done
     echo "built $OUT (libadrenotools.so, libhook_impl.so, libmain_hook.so)"
+}
+
 # Runs a command with its output in a log of its own, and that log's end on the terminal where it
 # fails: a CI run shows why, the log keeps the rest.
 logged() {
