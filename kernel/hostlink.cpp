@@ -158,6 +158,36 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
+// IEEE 754 binary16 -> float, portable: hostlink.cpp also compiles for the
+// x86_64 host tests, where __fp16 does not exist.
+float half_to_float(uint16_t h) {
+  uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x3ffu;
+  uint32_t f;
+  if (exp == 0) {
+    if (mant == 0) {
+      f = sign;
+    } else {
+      // Subnormal: normalize.
+      exp = 1;
+      while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        exp--;
+      }
+      mant &= 0x3ffu;
+      f = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    f = sign | 0x7f800000u | (mant << 13);  // inf / NaN
+  } else {
+    f = sign | ((exp + 112) << 23) | (mant << 13);
+  }
+  float v;
+  memcpy(&v, &f, sizeof v);
+  return v;
+}
+
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 // When `tile_prev` is given, the tile hashes of exactly this picture are seeded
 // into it, so the next scan_tiles() only reports changes from the frame sent here
@@ -192,10 +222,10 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height,
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
-        __fp16 ch[4];
+        uint16_t ch[4];
         memcpy(ch, s, sizeof ch);
         for (int c = 0; c < 3; ++c) {
-          float v = ch[c];
+          float v = half_to_float(ch[c]);
           d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
         }
         d[3] = 0xff;
