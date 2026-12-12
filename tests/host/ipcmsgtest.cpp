@@ -83,6 +83,11 @@ int protect(uint64_t, uint64_t, int) { return 0; }
 }  // namespace vm
 namespace proc {
 int task_suspend_resume(int, bool) { return 0; }
+int32_t host_pid_of(int32_t) { return -1; }
+bool cred_of_pid(int32_t, Cred* out) {
+  if (out) *out = cred();
+  return true;
+}
 Cred& cred() {
   static Cred c{501, 501, 501, 501, 501, 501};
   return c;
@@ -99,6 +104,8 @@ void port_gone(uint64_t) {}
 int make_entry(uint64_t*, uint64_t, uint32_t, uint32_t, uint32_t*) { return 4; }
 int vm_copy(uint64_t, uint64_t, uint64_t) { return 4; }
 int logical_prot(uint64_t, int) { return 0; }
+int map_entry(uint64_t, uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int) { return 4; }
+int remap(uint64_t*, uint64_t, uint64_t, uint32_t, uint64_t, bool, int*, int*) { return 4; }
 }  // namespace memobj
 namespace iosurface {
 // v0.3: ipc.cpp drops the surface when its port dies; the test never opens
@@ -109,8 +116,10 @@ namespace iokit {
 // mig.cpp routes IOKit routines here; the test never sends one.
 bool serve(mig::Kobj, const mig::Request&, mig::ReplySpec&) { return false; }
 }  // namespace iokit
-// mig.cpp resumes threads by port; the test never suspends one.
+// mig.cpp resumes/suspends threads by port; the test never suspends one.
 int thread_resume_port(uint32_t) { return 0; }
+int thread_suspend_port(uint32_t) { return 0; }
+int thread_get_state_port(uint32_t, uint32_t, uint32_t*, uint32_t*) { return 0; }
 // set_ready_hook / mk_timer_arm spawn a watcher thread in the real kernel;
 // the test never arms a hook or a timer, but the symbol must link.
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {

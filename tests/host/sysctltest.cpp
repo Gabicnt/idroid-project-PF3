@@ -15,6 +15,8 @@
 #include <cstring>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/ipc.h"
+#include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
 #include "guest_setup.h"
@@ -30,6 +32,14 @@ Sys resolve4(const uint64_t*) { return Sys::fail(idroid::darwin::ENOENT_); }
 namespace idroid::proc {
 // bsd_sysctl.cpp reports KERN_PROC_PID; the test never asks for it.
 bool info_of_pid(int32_t, Info*) { return false; }
+}  // namespace idroid::proc
+namespace idroid::ipc {
+// bsd_sysctl.cpp maps kernel-object ports; the test never asks for one.
+mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
+uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+}  // namespace idroid::ipc
+namespace idroid::proc {
+int host_pids(int32_t*, int) { return 0; }
 }  // namespace idroid::proc
 
 using namespace idroid::trap;
