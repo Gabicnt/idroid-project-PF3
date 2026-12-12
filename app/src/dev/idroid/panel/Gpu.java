@@ -184,6 +184,7 @@ final class Gpu {
         if (!hostFile.exists() || new File(home, "no-gpu").exists()) return null;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
+        new File(dir, "mesa_shader_cache").mkdirs();
         try {
             int installed = installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             if (installed == 0) {
@@ -211,6 +212,13 @@ final class Gpu {
             // The library keeps its caches (compiled pipelines) under HOME.
             b.environment().put("HOME", dir.getPath());
             b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+            // The Turnip driver's own shader cache: Mesa writes its compiled
+            // shaders here, so the next boot reuses them instead of compiling
+            // cold. Left to Mesa's default the cache never appears on the
+            // device (no mesa_shader_cache under files/gpu/.cache) and every
+            // boot recompiles every shader from scratch.
+            b.environment().put("MESA_SHADER_CACHE_DIR",
+                    new File(dir, "mesa_shader_cache").getPath());
             if (icd != null) {
                 // The Turnip driver bundled with the app (team GPU): the Vulkan
                 // loader takes it instead of the system's driver, in this
@@ -244,6 +252,7 @@ final class Gpu {
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
+        new File(dir, "mesa_shader_cache").mkdirs();
         log.delete();
         Process p = null;
         try {
@@ -254,6 +263,10 @@ final class Gpu {
                     .redirectOutput(log);
             b.environment().put("HOME", dir.getPath());
             b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+            // As in startHost(): the Turnip driver's shader cache, pinned so
+            // the probe's host and the real host share one persistent cache.
+            b.environment().put("MESA_SHADER_CACHE_DIR",
+                    new File(dir, "mesa_shader_cache").getPath());
             if (icd != null) {
                 // As in start(): the bundled Turnip driver, in this process only.
                 b.environment().put("VK_ICD_FILENAMES", icd.getPath());
