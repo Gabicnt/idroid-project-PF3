@@ -69,18 +69,20 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              device.cmd_pipeline_barrier2(
                  command,
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index a4b510afd6e73bde83b9c8b1375d338b150075ef..72fd8f66dfc77855861703e8145d4f3f121cb2d6 100644
+index a4b510afd6e73bde83b9c8b1375d338b150075ef..548445ef8ce3bbff7adba9ddff58355c58af653b 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
-@@ -21,16 +21,21 @@
+@@ -21,16 +21,23 @@
  //!
  //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
  //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
 -//! creation: at most once a quiet period, and only where the size the driver gives at least
 -//! doubled since the last write, so a run that makes nothing new writes nothing. The reaper's end,
-+//! creation: at most once a quiet period, and only where the size the driver gives grew by at
-+//! least a quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing
-+//! new writes nothing. The reaper's end,
++//! creation, or once the cache went [`FLUSH_MOST_NANOS`] unwritten, at the next gap between
++//! creations, so a burst that never goes quiet still leaves a blob behind: at most once a quiet
++//! period, and only where the size the driver gives grew by at least a quarter
++//! ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing new writes
++//! nothing. The reaper's end,
  //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
  //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
  //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
@@ -100,7 +102,7 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..72fd8f66dfc77855861703e8145d4f3f
  //! write.
  //!
  //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
-@@ -163,10 +168,15 @@ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
+@@ -163,10 +170,29 @@ pub(crate) const DEFAULT_CAP: u64 = 128 << 20;
  /// for about as many; and past the 62.6 MB KosmicKrisp (the Mac host's driver) writes for a long
  /// recorded session's 448 pipelines, against 1.5-11.1 MB on NVIDIA's, RADV's and ANV's drivers for
  /// those.
@@ -113,31 +115,202 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..72fd8f66dfc77855861703e8145d4f3f
 +/// look writes it again: 1, a quarter. Doubling (4) kept writes fewest, but a host that is killed
 +/// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
 +/// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
++/// How long the pipeline cache goes unwritten, once it grew, before the reaper looks at it even
++/// while creation runs on: 5 s, in nanoseconds of [`host_time`]. Creation that never goes quiet
++/// for [`QUIET_NANOS`] — a boot's burst, one pipeline after another — otherwise writes nothing
++/// until it ends, and a host killed mid-burst (a boot that dies, or the system's low-memory
++/// killer) then loses all of it: the next boot recompiles every pipeline cold, a first-use wait
++/// of hundreds of milliseconds a frame. A look at this deadline takes [`Caches::creations`] by
++/// a try, as any look does, so it never waits for a creation; where one holds it, the look is
++/// skipped and tried again after [`LOOK_RETRY_NANOS`], at the next gap between creations.
++const FLUSH_MOST_NANOS: u64 = 5_000_000_000;
++/// How long the reaper waits after a look skipped for a creation holding [`Caches::creations`],
++/// before it looks again: 50 ms, in nanoseconds of [`host_time`]. Short enough that the write
++/// lands at the next gap between creations, long enough that a burst that never gaps does not
++/// spin the reaper on tries.
++const LOOK_RETRY_NANOS: u64 = 50_000_000;
 +const WRITE_GROWTH_QUARTERS: u64 = 1;
  /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
  /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
  /// write's file lives only for that write. A younger one, of a write another process may still
-@@ -1763,7 +1773,7 @@ impl Caches {
+@@ -1063,6 +1089,13 @@ pub(crate) struct Caches {
+     created: AtomicU64,
+     /// Set by a creation's end, cleared by the reaper's look at the cache.
+     grown: AtomicBool,
++    /// When the blob was last written, in nanoseconds of [`host_time`]: the device's making
++    /// where it never was, so a run's first look after it grew comes at most
++    /// [`FLUSH_MOST_NANOS`] past it.
++    written_at: AtomicU64,
++    /// When the reaper's last look was skipped for a creation holding [`Caches::creations`], in
++    /// nanoseconds of [`host_time`]: 0 where none was.
++    last_skipped: AtomicU64,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+@@ -1385,6 +1418,8 @@ impl Caches {
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
++            written_at: AtomicU64::new(host_time()),
++            last_skipped: AtomicU64::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1717,6 +1752,8 @@ impl Caches {
+         pipelines.written = written;
+         pipelines.seeding = false;
+         drop(pipelines);
++        // The blob's content is the cache's now: a later write only owes what grew past it.
++        self.written_at.store(host_time(), Relaxed);
+         counters.set(Gauge::PipelineCacheBytes, written);
+         // SAFETY: the caller's contract.
+         unsafe { self.reap(device) };
+@@ -1724,16 +1761,40 @@ impl Caches {
  
-     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
-     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+     /// When the reaper is to look at the cache ([`Caches::look`]), at `now` in nanoseconds of
+     /// [`host_time`]: none where no creation ended since its last look; else once creation has
+-    /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
++    /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has —
++    /// or once the cache went [`FLUSH_MOST_NANOS`] unwritten, whichever comes first, so a burst
++    /// that never goes quiet still gets a look at its first gap between creations. Where the
++    /// last look was skipped for a creation holding [`Caches::creations`], no sooner than
++    /// [`LOOK_RETRY_NANOS`] past it.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+         if !self.grown.load(SeqCst) {
+             return None;
+         }
+-        if self.creating.load(SeqCst) > 0 {
+-            return Some(Duration::from_nanos(QUIET_NANOS));
+-        }
+-        let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
+-        Some(Duration::from_nanos(quiet.saturating_sub(now)))
++        let quiet = if self.creating.load(SeqCst) > 0 {
++            Duration::from_nanos(QUIET_NANOS)
++        } else {
++            Duration::from_nanos(
++                self.created
++                    .load(Relaxed)
++                    .saturating_add(QUIET_NANOS)
++                    .saturating_sub(now),
++            )
++        };
++        let flush = Duration::from_nanos(
++            self.written_at
++                .load(Relaxed)
++                .saturating_add(FLUSH_MOST_NANOS)
++                .saturating_sub(now),
++        );
++        let mut due = quiet.min(flush);
++        let retry = Duration::from_nanos(
++            self.last_skipped
++                .load(Relaxed)
++                .saturating_add(LOOK_RETRY_NANOS)
++                .saturating_sub(now),
++        );
++        due = due.max(retry);
++        Some(due)
+     }
+ 
+     /// [`Caches::creations`] held shared, for a creation: at once where no look holds it, else
+@@ -1761,13 +1822,13 @@ impl Caches {
+         }
+     }
+ 
+-    /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+-    /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
 -    /// reads its data where it at least doubled since the last write; then lets
-+    /// reads its data where it grew by [`WRITE_GROWTH_QUARTERS`] since the last write; then lets
-     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
-     /// a creation began since creation was quiet, the look is skipped and counted
-     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
-@@ -1832,7 +1842,10 @@ impl Caches {
+-    /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
+-    /// a creation began since creation was quiet, the look is skipped and counted
+-    /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
+-    /// again.
++    /// On the reaper, creation quiet, or the cache [`FLUSH_MOST_NANOS`] unwritten: where no
++    /// creation began since, holds [`Caches::creations`] exclusive while it reads the cache's
++    /// size, and past the bound starts a fresh cache, else reads its data where it grew by
++    /// [`WRITE_GROWTH_QUARTERS`] since the last write; then lets creations go on, writes the
++    /// blob, and destroys each replaced cache no creation holds. Where a creation holds the lock,
++    /// the look is skipped and counted (`Metrics::pipeline_cache_looks_skipped`), and the reaper
++    /// looks again after [`LOOK_RETRY_NANOS`], at the next gap between creations.
+     ///
+     /// # Safety
+     ///
+@@ -1776,6 +1837,7 @@ impl Caches {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.look_hold.pass();
+         let Some(alone) = self.alone() else {
++            self.last_skipped.store(host_time(), Relaxed);
+             counters.pipeline_cache_look_skipped();
+             return;
+         };
+@@ -1830,9 +1892,9 @@ impl Caches {
+             return None;
+         }
          let written = lock(&self.pipelines).written;
-         let path = self
-             .blob_to_write()
+-        let path = self
+-            .blob_to_write()
 -            .filter(|_| size > written && size >= written.saturating_mul(2))?;
-+            .filter(|_| {
-+                size > written
-+                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
-+            })?;
++        let path = self.blob_to_write().filter(|_| {
++            size > written && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
++        })?;
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
+@@ -1878,6 +1940,7 @@ impl Caches {
+         if write_whole(path, &[&frame(data), data]).is_ok() {
+             counters.cache_written(24 + len);
+             lock(&self.pipelines).written = size;
++            self.written_at.store(host_time(), Relaxed);
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             self.writes
+                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+@@ -1991,3 +2054,48 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::Ordering::SeqCst;
++
++    fn grown_caches(now: u64) -> Caches {
++        let counters = Counters::new();
++        let caches = Caches::new(None, PIPELINE_CACHE_BOUND, &counters);
++        caches.grown.store(true, SeqCst);
++        caches.created.store(now, Relaxed);
++        caches.written_at.store(now, Relaxed);
++        caches
++    }
++
++    #[test]
++    fn a_burst_that_never_goes_quiet_still_gets_a_look_at_the_flush_deadline() {
++        let now = 10_000_000_000_000;
++        let caches = grown_caches(now);
++        // Creation running, the blob written just now: the look waits for quiet.
++        caches.creating.store(1, SeqCst);
++        assert_eq!(caches.look_in(now), Some(Duration::from_nanos(QUIET_NANOS)));
++        // The blob unwritten for longer than the flush bound: the look is due at once,
++        // even while creation runs on.
++        caches
++            .written_at
++            .store(now.saturating_sub(FLUSH_MOST_NANOS + 1), Relaxed);
++        assert_eq!(caches.look_in(now), Some(Duration::ZERO));
++        // A look skipped for a creation holding the lock waits for the retry, not a spin.
++        caches.last_skipped.store(now, Relaxed);
++        assert_eq!(
++            caches.look_in(now),
++            Some(Duration::from_nanos(LOOK_RETRY_NANOS))
++        );
++    }
++
++    #[test]
++    fn no_growth_means_no_look_even_past_the_flush_deadline() {
++        let now = 10_000_000_000_000;
++        let counters = Counters::new();
++        let caches = Caches::new(None, PIPELINE_CACHE_BOUND, &counters);
++        caches.written_at.store(0, Relaxed);
++        assert_eq!(caches.look_in(now), None);
++    }
++}
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
 index 638cbd9eeb0cd19b3c9f8e8156009d7247fe6a54..ca897bf8436f319f4ebee3853440ec35a86c1e05 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
@@ -2568,3 +2741,4 @@ index 484a82d2ea00e964b619bb7758c33682fc7ecc19..c2ca3f34fcd95ef990d235e90046cea1
  /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
  /// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds on every committed profile
  /// with the attachment feedback loop: the function pushes the attachment's set-2 element
+
