@@ -257,6 +257,8 @@ void dircount_invalidate_parent(const char* parent_host_path) {
   if (stat(parent_host_path, &pst) != 0) return;
   std::lock_guard<std::mutex> lk(g_dircount_mu);
   g_dircount.invalidate(static_cast<uint64_t>(pst.st_dev), static_cast<uint64_t>(pst.st_ino));
+}
+
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 // ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
 constexpr size_t kDarwinPathMax = 1024;
