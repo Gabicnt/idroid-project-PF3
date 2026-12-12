@@ -67,7 +67,7 @@ func recache(args []string) error {
 			}
 			defer source.Close()
 		}
-		archive, err := openLocalIPSW(source)
+		archive, err := openLocalIPSW(source, firmwares[phoneDevice])
 		if err != nil {
 			return err
 		}
