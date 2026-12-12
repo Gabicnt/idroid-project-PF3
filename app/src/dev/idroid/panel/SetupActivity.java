@@ -486,7 +486,7 @@ public final class SetupActivity extends Activity {
                 });
             } else {
                 text(body, getString(R.string.device_storage_low, Setup.bytes(freeBytes),
-                        Setup.bytes(Setup.PF3_ADAPTED ? Setup.storageFloor(this) : Setup.storageNeededWhole(this)), 15, RED);
+                        Setup.bytes(Setup.PF3_ADAPTED ? Setup.storageFloor(this) : Setup.storageNeededWhole(this))), 15, RED);
             }            button(body, getString(R.string.retry), v -> render());
         } else {
             boolean started = FirmwareDownload.have(this) > 0;
