@@ -80,7 +80,7 @@ void fill_pic(uint32_t seed) {
   }
 }
 bool pic_lock(idroid::hostlink::Picture* p) {
-  p->bgra = g_pic.data();
+  p->pixels = g_pic.data();
   p->width = kW;
   p->height = kH;
   p->bytes_per_row = kW * 4;

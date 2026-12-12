@@ -19,7 +19,7 @@ mkdir -p build/host
 if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -Ikernel tests/host/nettest.cpp kernel/bsd_net.cpp kernel/bsd_fs.cpp kernel/path.cpp \
-    kernel/darwin.cpp -o build/host/nettest
+    kernel/darwin.cpp kernel/bsd_sysctl.cpp -o build/host/nettest
 elif [ -x build/host/nettest ]; then
   # The CI's arm64 runner has no NDK (it has none for arm64 Linux): the
   # build job compiles nettest and carries it in the android-arm64

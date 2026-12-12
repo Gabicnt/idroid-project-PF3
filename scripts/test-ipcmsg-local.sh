@@ -13,7 +13,7 @@ NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/clang++"
 mkdir -p build/host
 "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-  -Ikernel tests/host/ipcmsgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/ipcmsgtest
+  -Ikernel tests/host/ipcmsgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/mig.cpp -o build/host/ipcmsgtest
 if command -v qemu-aarch64-static >/dev/null 2>&1; then
   qemu-aarch64-static build/host/ipcmsgtest
 else

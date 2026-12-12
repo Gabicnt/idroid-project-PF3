@@ -11,13 +11,13 @@ set -e
 cd "$(dirname "$0")/.."
 mkdir -p build/host
 g++ -std=gnu++20 -O2 -Wall -Wextra -Ikernel tests/host/fseventstest.cpp \
-  kernel/hostlink.cpp kernel/log.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/fseventstest -lpthread
+  kernel/hostlink.cpp kernel/log.cpp kernel/path.cpp kernel/darwin.cpp tests/host/battery_stub.cpp -o build/host/fseventstest -lpthread
 ./build/host/fseventstest
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/clang++"
 "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
   -Ikernel tests/host/fseventstest.cpp \
-  kernel/hostlink.cpp kernel/log.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/fseventstest-aarch64
+  kernel/hostlink.cpp kernel/log.cpp kernel/path.cpp kernel/darwin.cpp tests/host/battery_stub.cpp -o build/host/fseventstest-aarch64
 if command -v qemu-aarch64-static >/dev/null 2>&1; then
   qemu-aarch64-static build/host/fseventstest-aarch64
 else

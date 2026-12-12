@@ -636,7 +636,7 @@ int main() {
       trap::Ctx c{};
       // serve() takes a request parse() already located (v0.4: the caller
       // parses; the reply's notifier right comes back here).
-      if (!mig::parse(rq)) return 1;
+      if (!mig::parse(rq)) return uint64_t{1};
       uint64_t reply_notifier = 0;
       return mig::serve(c, mig::Kobj::kIoConnect, rq, out, cap, n, &reply_notifier);
     };

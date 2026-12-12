@@ -100,7 +100,7 @@ int main() {
     // end of layout()): 4736*2532 = 11991552 -> 11993088.
     CHECK(p.alloc_size == 11993088, "alloc_size should be stride*height rounded up to a page, got %llu",
           (unsigned long long)p.alloc_size);
-    CHECK(hostlink::span_fits(1170, 2532, p.bytes_per_row, p.alloc_size),
+    CHECK(hostlink::span_fits(1170, 2532, p.bytes_per_row, p.alloc_size, 4),
           "the derived picture should fit its allocation");
   }
   // 2. The Ravi example: 1170x2532 with IOSurfacePlaneBytesPerRow = 4.
@@ -192,13 +192,13 @@ int main() {
   // 8. span_fits(), the net scan()/scan_tiles() use: exact fit passes, one
   // byte short fails, a small stride fails, and an overflowing span fails.
   {
-    CHECK(hostlink::span_fits(640, 480, 2560, 1228800), "exact fit should pass");
-    CHECK(!hostlink::span_fits(640, 480, 2560, 1228799), "one byte short should fail");
-    CHECK(!hostlink::span_fits(1170, 2532, 4, 10000), "small stride should fail");
-    CHECK(hostlink::span_fits(640, 1, 2560, 2560), "one row should fit in one row");
-    CHECK(!hostlink::span_fits(640, 1, 2560, 2559), "one row one byte short should fail");
-    CHECK(!hostlink::span_fits(10, 100, UINT64_MAX, UINT64_MAX), "overflowing span should fail");
-    CHECK(hostlink::span_fits(10, 100, 40, 4000), "small picture should fit");
+    CHECK(hostlink::span_fits(640, 480, 2560, 1228800, 4), "exact fit should pass");
+    CHECK(!hostlink::span_fits(640, 480, 2560, 1228799, 4), "one byte short should fail");
+    CHECK(!hostlink::span_fits(1170, 2532, 4, 10000, 4), "small stride should fail");
+    CHECK(hostlink::span_fits(640, 1, 2560, 2560, 4), "one row should fit in one row");
+    CHECK(!hostlink::span_fits(640, 1, 2560, 2559, 4), "one row one byte short should fail");
+    CHECK(!hostlink::span_fits(10, 100, UINT64_MAX, UINT64_MAX, 4), "overflowing span should fail");
+    CHECK(hostlink::span_fits(10, 100, 40, 4000, 4), "small picture should fit");
   }
 
   // 9. The surface RAM's budget (gpu/host/gpu-host.cpp's default, 256 MiB, and

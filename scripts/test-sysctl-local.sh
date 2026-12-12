@@ -12,7 +12,8 @@ NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/clang++"
 mkdir -p build/host
 "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-  tests/host/sysctltest.cpp kernel/bsd_sysctl.cpp kernel/log.cpp -o build/host/sysctltest
+  tests/host/sysctltest.cpp kernel/bsd_sysctl.cpp kernel/log.cpp kernel/memobj.cpp \
+  kernel/identity.cpp kernel/proc.cpp -o build/host/sysctltest
 if command -v qemu-aarch64-static >/dev/null 2>&1; then
   qemu-aarch64-static build/host/sysctltest
 else
