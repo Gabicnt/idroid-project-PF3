@@ -150,7 +150,9 @@ else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
 # The licenses of Turnip and libadrenotools, where the package carries them (above).
-if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+# Only when the driver was built from Mesa (build-gpu.sh driver), which writes
+# LICENSES.txt; a prebuilt Turnip (build/gpu/turnip) carries no such file.
+if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ] && [ -f build/gpu/driver/LICENSES.txt ]; then
   mkdir -p "$O/assets"
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
