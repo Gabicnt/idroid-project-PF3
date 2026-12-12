@@ -522,6 +522,7 @@ class Host {
   void serve(int fd) {
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
+    std::vector<uint8_t> answer;
     std::vector<uint8_t> struct_out;
     for (;;) {
       ssize_t n;
@@ -2885,7 +2886,7 @@ class Host {
     // The session is down: the present was never posted, so there is no
     // answer to wait for; recording seqno 0 would let a stranger's answer
     // mark this surface refused.
-    if (post(std::move(bytes), 0, nullptr, &seqno, [] { return false; }) != kIOReturnSuccess) return;
+    if (post(std::move(bytes), 0, nullptr, &seqno, [] { return false; }) != kIOReturnSuccess) return 0;
     presents_[seqno] = surface;
     shown_surface_ = surface;
     return seqno;
@@ -2918,6 +2919,31 @@ class Host {
     memcpy(&chunk, message, sizeof chunk);
     const uint64_t end = chunk.chunk_offset + chunk.byte_length;
     return end < chunk.chunk_offset || end >= chunk.total_length;
+  }
+
+  // The batch path's send: one raw byte vector (the header plus every
+  // sub-reply), where the single-reply path below sends a Reply plus its
+  // struct output. Restored from the base: the v0.4 rebase kept the batch
+  // caller but dropped this overload.
+  static bool send_packet(int fd, const std::vector<uint8_t>& bytes, int pass_fd) {
+    iovec iov = {const_cast<uint8_t*>(bytes.data()), bytes.size()};
+    msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    if (pass_fd >= 0) {
+      msg.msg_control = control;
+      msg.msg_controllen = sizeof control;
+      cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+      cm->cmsg_level = SOL_SOCKET;
+      cm->cmsg_type = SCM_RIGHTS;
+      cm->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+    }
+    ssize_t n;
+    do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    return n == static_cast<ssize_t>(bytes.size());
   }
 
   static bool send_packet(int fd, const gpulink::Reply& rp, const std::vector<uint8_t>& struct_out, int pass_fd) {
@@ -3032,7 +3058,8 @@ class Host {
   // already waits up to a second for the swap's events (kSwapWaitMs), so
   // 250 ms is well inside its budget. A GPU that is truly stuck still
   // shows up: the "no picture" line below reports the wait, now 250 ms.
-  static constexpr int kPresentDrawnMs = 250;  // how long a present waits for its picture  std::atomic<uint64_t> presents_not_drawn_{0};
+  static constexpr int kPresentDrawnMs = 250;  // how long a present waits for its picture
+  std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   std::condition_variable copy_changed_;
   std::map<uint64_t, bool> copies_;  // one entry per caller waiting for its own draw
