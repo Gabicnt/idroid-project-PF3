@@ -30,7 +30,7 @@ public final class GpuTest {
         zip(noBundle, new String[][]{{"assets/other.txt", "other"}});
         File to = new File(tmp, "reims-graphics.bundle");
         try (ZipFile apk = new ZipFile(noBundle)) {
-            failures += check("no bundle: count", Gpu.installBundle(apk, to), 0);
+            failures += check("no bundle: count", Gpu.installBundle(apk, "assets/gpu/reims-graphics.bundle/", to), 0);
         }
         failures += check("no bundle: nothing installed", to.exists(), false);
 
@@ -42,20 +42,20 @@ public final class GpuTest {
                 {"assets/gpu/reims-graphics.bundle/", ""},
         });
         try (ZipFile apk = new ZipFile(withBundle)) {
-            failures += check("with bundle: count", Gpu.installBundle(apk, to), 2);
+            failures += check("with bundle: count", Gpu.installBundle(apk, "assets/gpu/reims-graphics.bundle/", to), 2);
         }
         failures += check("with bundle: Info.plist", read(new File(to, "Info.plist")), "plist");
         failures += check("with bundle: nested driver", read(new File(to, "Metal.bundle/driver")), "driver");
 
         // Installing again over identical files still counts them as in place.
         try (ZipFile apk = new ZipFile(withBundle)) {
-            failures += check("reinstall: count", Gpu.installBundle(apk, to), 2);
+            failures += check("reinstall: count", Gpu.installBundle(apk, "assets/gpu/reims-graphics.bundle/", to), 2);
         }
 
         // A changed file is rewritten.
         write(new File(to, "Info.plist"), "old");
         try (ZipFile apk = new ZipFile(withBundle)) {
-            failures += check("changed file: count", Gpu.installBundle(apk, to), 2);
+            failures += check("changed file: count", Gpu.installBundle(apk, "assets/gpu/reims-graphics.bundle/", to), 2);
         }
         failures += check("changed file: rewritten", read(new File(to, "Info.plist")), "plist");
 
@@ -64,7 +64,7 @@ public final class GpuTest {
         zip(traversal, new String[][]{{"assets/gpu/reims-graphics.bundle/../../evil.txt", "evil"}});
         File to2 = new File(tmp, "bundle2");
         try (ZipFile apk = new ZipFile(traversal)) {
-            failures += check("traversal: count", Gpu.installBundle(apk, to2), 0);
+            failures += check("traversal: count", Gpu.installBundle(apk, "assets/gpu/reims-graphics.bundle/", to2), 0);
         }
         failures += check("traversal: nothing escapes", new File(tmp, "evil.txt").exists(), false);
 

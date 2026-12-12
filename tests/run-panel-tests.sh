@@ -4,9 +4,12 @@
 # Host tests for the panel's tiles and shared memory (no Android, no device):
 # compiles the panel link's classes against android.jar and runs the tests.
 # Exits 0 only when every check in every test passes.
-# Not here: FirmwareDownload/FirmwareRecache/DownloadService (they need Setup and the
-# generated R, which this compile has not); they are covered by compiling the whole app
-# (scripts/build-apk.sh's javac step, with aapt2's R).
+# Not here: FirmwareRecache/DownloadService and the activities (they need the
+# generated R and the rest of the app); they are covered by compiling the whole
+# app (scripts/build-apk.sh's javac step, with aapt2's R). FirmwareDownload and
+# Setup come in because the tested classes now need them (GuestFiles reads the
+# firmware directory, the download checks free storage): only the strings Setup
+# formats, covered by the test-only R in tests/host/R.java.
 set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
@@ -26,6 +29,13 @@ javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" \
   app/src/dev/idroid/panel/GuestFiles.java \
   app/src/dev/idroid/panel/CacheFormat.java \
   app/src/dev/idroid/panel/LogTail.java \
+  app/src/dev/idroid/panel/Device.java \
+  app/src/dev/idroid/panel/BatteryLink.java \
+  app/src/dev/idroid/panel/CameraLink.java \
+  app/src/dev/idroid/panel/FirmwareDownload.java \
+  app/src/dev/idroid/panel/FirmwareInstall.java \
+  app/src/dev/idroid/panel/Setup.java \
+  tests/host/R.java \
   tests/host/PanelLinkTest.java tests/host/PanelShmTest.java tests/host/KernelTest.java \
   tests/host/PanelViewTest.java tests/host/RootSwapTest.java tests/host/GpuTest.java \
   tests/host/LogTailTest.java tests/host/ShortcutTest.java

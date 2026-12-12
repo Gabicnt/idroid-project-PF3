@@ -52,8 +52,6 @@ final class Setup {
         return Device.current(c).storageNeeded;
     }
 
-    /** From an IPSW already on the phone: the same, less the download, which is read in place. */
-    static final long STORAGE_NEEDED_LOCAL = STORAGE_NEEDED - FirmwareDownload.TOTAL;
     /**
      * The least free storage the guide lets the install start with: the whole
      * firmware download, plus the room the download keeps while writing it
@@ -255,7 +253,7 @@ final class Setup {
         return STORAGE_MINIMUM;
     }
 
-    /** Whether the user accepted going on with less than STORAGE_NEEDED free. */
+    /** Whether the user accepted going on with less than storageNeededWhole free. */
     static boolean storageAccepted(Context c) {
         return prefs(c).getBoolean(STORAGE_ACCEPTED, false);
     }
@@ -264,7 +262,7 @@ final class Setup {
         prefs(c).edit().putBoolean(STORAGE_ACCEPTED, true).apply();
     }
 
-    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. `needed` is the free storage still needed (storageNeeded: STORAGE_NEEDED less what is already downloaded). */
+    /** Whether the install may start: firmware in place, room, the ignore file, or an accepted low room. `needed` is the free storage still needed (storageNeeded: storageNeededWhole less what is already downloaded). */
     static boolean storageOk(long free, long floor, boolean hasFirmware, boolean ignoreSpace, boolean accepted, long needed) {
         if (hasFirmware || ignoreSpace) return true;
         if (free >= needed) return true;

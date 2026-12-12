@@ -247,7 +247,7 @@ public final class SetupActivity extends Activity {
             item(R.string.device_storage, getString(R.string.device_storage_low_min, free, Setup.bytes(floor)), RED);
         else
             item(R.string.device_storage,
-                    getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED_LOCAL)), RED);
+                    getString(R.string.device_storage_low, free, Setup.bytes(Setup.storageNeededLocal(this))), RED);
 
         if (!ok) {
             boolean onlySpace = missing == null && kernel;
@@ -478,7 +478,7 @@ public final class SetupActivity extends Activity {
             long freeBytes = Setup.freeStorage(this);
             if (Setup.PF3_ADAPTED && freeBytes >= Setup.storageFloor(this)) {
                 text(body, getString(R.string.device_storage_low_pf3, Setup.bytes(freeBytes),
-                        Setup.bytes(Setup.STORAGE_NEEDED), Setup.bytes(Setup.storageFloor(this)),
+                        Setup.bytes(Setup.storageNeededWhole(this)), Setup.bytes(Setup.storageFloor(this)),
                         Setup.bytes(Setup.storageInstallPeak())), 15, AMBER);
                 button(body, getString(R.string.device_storage_accept, Setup.bytes(freeBytes)), v -> {
                     Setup.acceptLowStorage(this);
@@ -486,7 +486,7 @@ public final class SetupActivity extends Activity {
                 });
             } else {
                 text(body, getString(R.string.device_storage_low, Setup.bytes(freeBytes),
-                        Setup.bytes(Setup.PF3_ADAPTED ? Setup.storageFloor(this) : Setup.STORAGE_NEEDED)), 15, RED);
+                        Setup.bytes(Setup.PF3_ADAPTED ? Setup.storageFloor(this) : Setup.storageNeededWhole(this)), 15, RED);
             }            button(body, getString(R.string.retry), v -> render());
         } else {
             boolean started = FirmwareDownload.have(this) > 0;
