@@ -198,6 +198,7 @@ final class Gpu {
         if (!hostFile.exists() || new File(home, "no-gpu").exists()) return null;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
+        new File(dir, "mesa_shader_cache").mkdirs();
         try {
             int installed = installBundle(c, Device.current(c) == Device.WATCH ? WATCH_BUNDLE : BUNDLE,
                     new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
@@ -257,6 +258,7 @@ final class Gpu {
         File home = Kernel.home(c);
         File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
+        new File(dir, "mesa_shader_cache").mkdirs();
         log.delete();
         try {
             for (boolean turnip : drivers(c, null)) {
@@ -360,6 +362,14 @@ final class Gpu {
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         b.environment().put("HOME", dir.getPath());
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+        // The Turnip driver's own shader cache: Mesa writes its compiled
+        // shaders here, so the next boot reuses them instead of compiling
+        // cold. Left to Mesa's default the cache never appears on the
+        // device (no mesa_shader_cache under files/gpu/.cache) and every
+        // boot recompiles every shader from scratch. The probe's host and
+        // the real host share this one persistent cache.
+        b.environment().put("MESA_SHADER_CACHE_DIR",
+                new File(dir, "mesa_shader_cache").getPath());
         return b.start();
     }
 
