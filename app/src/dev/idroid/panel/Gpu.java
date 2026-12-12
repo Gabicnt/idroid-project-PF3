@@ -174,16 +174,18 @@ final class Gpu {
     }
 
     /**
-     * Starts the host once and waits until it listens, or null where there is no host
+     * Starts the host and waits until it listens, or null where there is no host
      * to start or it does not listen in time. The last host's log is kept beside it as
      * gpu-host.log.prev, so a restart does not throw away what the dead host last said.
+     * A debug file's bad flags must not cost the GPU: where the host does not start
+     * on them, it is tried again on the defaults, and the bad line stays visible in
+     * gpu-host.log.prev. The watcher restarts through here too, so a bad file cannot
+     * burn its restarts either.
      */
     private static Process startHost(Context c, File home) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File hostFile = new File(libs, HOST);
         if (!hostFile.exists() || new File(home, "no-gpu").exists()) return null;
-        File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
-        new File(dir, "tmp").mkdirs();
         try {
             int installed = installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             if (installed == 0) {
@@ -193,6 +195,37 @@ final class Gpu {
                 Log.e(TAG, "the package has no Metal bundle (assets/gpu/reims-graphics.bundle/): drawing on the CPU");
                 return null;
             }
+        } catch (IOException e) {
+            Log.w(TAG, "no GPU's host: drawing on the CPU", e);
+            return null;
+        }
+        List<String> fileFlags = Kernel.lines(new File(home, "gpu-host.args"));
+        Process p = tryStartHost(c, home, hostFile, fileFlags);
+        if (p == null && retryOnDefaults(fileFlags)) {
+            Log.w(TAG, "the GPU's host did not start on gpu-host.args: starting it on the defaults");
+            p = tryStartHost(c, home, hostFile, Collections.emptyList());
+        }
+        if (p == null) Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
+        return p;
+    }
+
+    /**
+     * Whether a start that failed on the debug file's `fileFlags` is worth one
+     * retry on the defaults: yes where the file gave flags (they may be the
+     * reason it failed), no where there was no file (the defaults already
+     * failed, and a second try on them would only waste the wait). Pure, for
+     * the host test.
+     */
+    static boolean retryOnDefaults(List<String> fileFlags) {
+        return !fileFlags.isEmpty();
+    }
+
+    /** One start attempt on `flags`: the process where it listens, null otherwise. */
+    private static Process tryStartHost(Context c, File home, File hostFile, List<String> flags) {
+        String libs = c.getApplicationInfo().nativeLibraryDir;
+        File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
+        new File(dir, "tmp").mkdirs();
+        try {
             File prev = new File(home, "gpu-host.log.prev");
             if (!log.renameTo(prev)) log.delete();
             File icd = turnipIcd(c, home);
@@ -202,7 +235,7 @@ final class Gpu {
             // host's options in place of -v (--trace: a line for each command buffer).
             List<String> cmd = new ArrayList<>();
             cmd.add(hostFile.getPath());
-            cmd.addAll(hostArgs(Kernel.lines(new File(home, "gpu-host.args"))));
+            cmd.addAll(hostArgs(flags));
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
@@ -225,9 +258,9 @@ final class Gpu {
                 Thread.sleep(100);
             }
             p.destroy();
-            Log.w(TAG, "the GPU's host did not start (files/gpu-host.log): drawing on the CPU");
+            Log.w(TAG, "the GPU's host did not start (files/gpu-host.log)");
         } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "no GPU's host: drawing on the CPU", e);
+            Log.w(TAG, "no GPU's host", e);
         }
         return null;
     }

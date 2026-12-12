@@ -103,6 +103,16 @@ public final class GpuTest {
         failures += check("args: no second --surface-ram",
                 own.indexOf("--surface-ram") == own.lastIndexOf("--surface-ram"), true);
 
+        // The fallback: a start that failed on the debug file's flags is retried
+        // on the defaults; a start that failed on the defaults (no file) is not
+        // retried on them again. A bad gpu-host.args must not cost the GPU.
+        failures += check("fallback: file flags retry",
+                Gpu.retryOnDefaults(Arrays.asList("-v", "--env", "MESA_SHADER_CACHE_SHOW_STATS=true")), true);
+        failures += check("fallback: one flag retries",
+                Gpu.retryOnDefaults(Arrays.asList("--trace")), true);
+        failures += check("fallback: no file does not retry",
+                Gpu.retryOnDefaults(new ArrayList<>()), false);
+
         if (failures > 0) {
             System.out.println("GpuTest: " + failures + " failures");
             System.exit(1);
