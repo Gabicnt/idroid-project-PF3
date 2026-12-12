@@ -79,28 +79,38 @@ int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
 uint64_t allocate(uint64_t, uint64_t, uint64_t) { return 0; }
 bool share_at(uint64_t, uint64_t, uint64_t) { return false; }
 bool note_arena_mapping(uint64_t, uint64_t, void*) { return false; }
+int protect(uint64_t, uint64_t, int) { return 0; }
 }  // namespace vm
 namespace proc {
+int task_suspend_resume(int, bool) { return 0; }
 Cred& cred() {
   static Cred c{501, 501, 501, 501, 501, 501};
   return c;
 }
 }  // namespace proc
 namespace mig {
-bool parse(Request&) { return true; }
-uint64_t serve(trap::Ctx&, Kobj, Request&, uint8_t*, uint32_t, uint32_t*) { return 0; }
+// (The real parse()/serve() come from kernel/mig.cpp now.)
 }  // namespace mig
 namespace gpu {
 void event_port_gone(uint64_t) {}
 }  // namespace gpu
 namespace memobj {
 void port_gone(uint64_t) {}
+int make_entry(uint64_t*, uint64_t, uint32_t, uint32_t, uint32_t*) { return 4; }
+int vm_copy(uint64_t, uint64_t, uint64_t) { return 4; }
+int logical_prot(uint64_t, int) { return 0; }
 }  // namespace memobj
 namespace iosurface {
 // v0.3: ipc.cpp drops the surface when its port dies; the test never opens
 // one, but the symbol must link.
 void port_gone(uint32_t) {}
 }  // namespace iosurface
+namespace iokit {
+// mig.cpp routes IOKit routines here; the test never sends one.
+bool serve(mig::Kobj, const mig::Request&, mig::ReplySpec&) { return false; }
+}  // namespace iokit
+// mig.cpp resumes threads by port; the test never suspends one.
+int thread_resume_port(uint32_t) { return 0; }
 // set_ready_hook / mk_timer_arm spawn a watcher thread in the real kernel;
 // the test never arms a hook or a timer, but the symbol must link.
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) {

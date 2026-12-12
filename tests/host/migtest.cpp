@@ -31,9 +31,11 @@
 
 #include "guest_setup.h"
 #include "../../kernel/commpage.h"
+#include "../../kernel/battery.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/guestmem.h"
 #include "../../kernel/hostlink.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
@@ -99,6 +101,19 @@ bool cred_of_pid(int32_t, Cred* out) {
 int32_t host_pid_of(int32_t) { return -1; }
 int task_suspend_resume(int, bool) { return 0; }
 }  // namespace proc
+namespace battery {
+// mig.cpp reports the battery and registers its interest; this test never
+// boots, so the stubs only satisfy the link.
+uint64_t add_interest(uint32_t, const uint64_t*, uint64_t) { return 0; }
+bool current(Report*, int64_t*) { return false; }
+}  // namespace battery
+namespace identity {
+// mig.cpp reads the identity for the framebuffer; the phone's defaults.
+const Identity& get() {
+  static Identity id;
+  return id;
+}
+}  // namespace identity
 namespace threads {
 uint32_t semaphore_create(int32_t) { return 0; }
 uint64_t semaphore_destroy(uint32_t) { return 0; }
@@ -411,7 +426,7 @@ static mig::ReplySpec iokit_call(mig::Kobj kind, uint32_t id, uint64_t kobj_data
   rq.id = id;
   rq.kobj_data = kobj_data;
   rq.data = inline_data.data();
-  rq.data_len = static_cast<uint32_t>(inline_data.size());
+  rq.data_size = static_cast<uint32_t>(inline_data.size());
   mig::ReplySpec sp;
   *served = idroid::iokit::serve(kind, rq, sp);
   return sp;

@@ -2619,13 +2619,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       // parse() validates the request (bounds + per-routine minimum in
       // serve(); a missing NDR is not malformed — #19) and the buffer is
       // the kernel copy mach_msg made above (#18), so parse() cannot read
-      // past it.
+      // past it. A parse failure is NOT a send error: serve() answers it
+      // with a MIG_BAD_ARGUMENTS reply (the pre-v0.4 behavior — the message
+      // was delivered, the MIG server rejects it).
+      mig::parse(rq);
       // 8192 bytes: the largest reply a routine can build is io_connect_method
       // with inband_out=4096 + scalar_out=16 (4276 bytes, V3) — a 4096-byte
       // buffer dropped that payload silently and let kernel_send over-read
       // this stack array. Reply still fails loud with MIG_BAD_ARGUMENTS past
       // the buffer, so the rsize check below is only a last resort.
-      if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
       uint8_t reply[8192];  // PF3's V3 size already covers the 4096-byte inband reply (4608) upstream raised this for
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;

@@ -210,7 +210,7 @@ IsaPatchClass isa_patch_classify(uint32_t) { return IsaPatchClass::kOther; }
 uint32_t isa_patch_orig(uint64_t) { return 0; }
 void isa_patch_stats_log(IsaPatchLogFn) {}
 }  // namespace idroid
-extern "C" void idroid_signal_entry(int, siginfo_t*, void*) {}
+// (idroid_signal_entry comes from kernel/entry.S now; it used to be stubbed here.)
 extern "C" void idroid_signal_dispatch(int, siginfo_t*, void*);
 
 int main() {

@@ -386,8 +386,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   // shorter than its routine's minimum is MIG_BAD_ARGUMENTS, not a handler
   // reading past the buffer. (A missing NDR is not malformed: a routine with
   // no input arguments sends a bare header, and parse() gives it empty
-  // inline data.) parse() already ran in the caller (mach_msg).
-  if (rq.data_size < min_inline(rq.id)) {
+  // inline data.) parse() already ran in the caller (mach_msg); when it
+  // failed it leaves data null, and that is a MIG-level rejection — the
+  // message was delivered, so the answer is a MIG_BAD_ARGUMENTS reply, not
+  // a MACH_SEND_INVALID_DATA send error (the pre-v0.4 behavior, kept by
+  // migtest's lying-descriptor case).
+  if (rq.data == nullptr || rq.data_size < min_inline(rq.id)) {
     n = r.simple(MIG_BAD_ARGUMENTS);
     return 0;
   }

@@ -32,6 +32,8 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/guestmem.h"
+#include "../../kernel/identity.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
@@ -97,7 +99,15 @@ bool cred_of_pid(int32_t pid, Cred* out) {
   *out = cred();
   return true;
 }
+bool info_of_pid(int32_t, Info*) { return false; }
 }  // namespace proc
+namespace identity {
+// bsd_sysctl.cpp reads the identity; the phone's defaults.
+const Identity& get() {
+  static Identity id;
+  return id;
+}
+}  // namespace identity
 namespace shm {
 // bsd_fs.cpp wakes/waits on futex words on paths this test never takes.
 void wake_all(std::atomic<uint32_t>*) {}

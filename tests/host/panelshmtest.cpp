@@ -84,6 +84,8 @@ bool pic_lock(idroid::hostlink::Picture* p) {
   p->width = kW;
   p->height = kH;
   p->bytes_per_row = kW * 4;
+  p->alloc_size = g_pic.size();
+  p->rgba16f = false;
   return true;
 }
 void pic_unlock() {}

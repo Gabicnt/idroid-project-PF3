@@ -15,7 +15,7 @@ NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
 "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
   -I kernel tests/host/crashframes_test.cpp kernel/signals.cpp kernel/isa_compat.cpp \
-  kernel/isa_emulate.cpp kernel/log.cpp -o "$T/crashframestest"
+  kernel/isa_emulate.cpp kernel/log.cpp kernel/entry.S -o "$T/crashframestest"
 if command -v qemu-aarch64-static >/dev/null 2>&1; then
   qemu-aarch64-static -cpu cortex-a53 "$T/crashframestest"
 else

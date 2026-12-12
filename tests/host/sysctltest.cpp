@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "../../kernel/darwin.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/trap.h"
 #include "guest_setup.h"
 
@@ -26,6 +27,10 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 // asks for it, but the symbol must link.
 Sys resolve4(const uint64_t*) { return Sys::fail(idroid::darwin::ENOENT_); }
 }  // namespace idroid::trap
+namespace idroid::proc {
+// bsd_sysctl.cpp reports KERN_PROC_PID; the test never asks for it.
+bool info_of_pid(int32_t, Info*) { return false; }
+}  // namespace idroid::proc
 
 using namespace idroid::trap;
 

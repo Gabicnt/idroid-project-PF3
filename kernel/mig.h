@@ -70,7 +70,9 @@ struct ReplySpec {
 // the MACH_MSG return code for the receive side (0 on success) and the reply size.
 // Answers a request parse() already located (the caller runs parse() first).
 // A request shorter than its routine's minimum inline size gets a
-// MIG_BAD_ARGUMENTS reply, not a handler reading past the buffer.
+// MIG_BAD_ARGUMENTS reply, not a handler reading past the buffer — and so does
+// one parse() rejected (data null): the message was delivered, so the MIG
+// server answers the rejection instead of failing the send.
 // reply_notifier receives the initial notifier right for the reply's first
 // port descriptor (0 when the reply carries none).
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
