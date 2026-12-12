@@ -902,7 +902,7 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
 diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
-index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c50318a35 100644
+index 533176a3e81c79c492aae1baf44d66deb1f80309..334c458260c70f0d6690ca58b35b093d15650f83 100644
 --- a/crates/reims-vgpu-vulkan/src/answer.rs
 +++ b/crates/reims-vgpu-vulkan/src/answer.rs
 @@ -120,7 +120,7 @@ static OUT_OF_HOST_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
@@ -914,6 +914,26 @@ index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c
  pub(crate) fn out_of_host_memory(call: &'static str, detail: impl FnOnce() -> String) {
      use std::sync::atomic::Ordering;
      if strict() {
+@@ -466,12 +466,15 @@ pub fn write_counts() {
+ pub const COUNTS_REWRITE: std::time::Duration = std::time::Duration::from_secs(60);
+ 
+ /// Writes the counts line ([`counts_line`]), rt's metrics folded in first, where it changed
+-/// since it was last written, and nothing else: the repeats' line and rt's diagnostic lines,
+-/// which a reset, the exit and an ask write with it ([`write_counts`]), each say what came since
+-/// the last of them, and stay theirs. What `reims-vgpu`'s thread of the counts writes every
+-/// [`COUNTS_REWRITE`].
++/// since it was last written, and rt's diagnostic lines ([`diag::write`]) with it, so a boot's
++/// log holds them every [`COUNTS_REWRITE`] and not only at a reset, the exit or an ask: two
++/// prints of them differenced say what came in that window (pipelines created and finished,
++/// first-use waits by site, the cache's reads and writes, the attachment reads' copies), which
++/// is what a wait for completions that lasts seconds is read from. What `reims-vgpu`'s thread
++/// of the counts writes every [`COUNTS_REWRITE`].
+ pub fn write_changed_counts() {
+     crate::rt_platform::device::fold_metrics();
++    crate::rt_platform::diag::write();
+     write_counts_line();
+ }
+ 
 diff --git a/crates/reims-vgpu-vulkan/src/core/host/types.rs b/crates/reims-vgpu-vulkan/src/core/host/types.rs
 index b0bc39fd0988df5ea253009b68446ca3565034a8..394cc17b1f97016c4bf42ddf1bacef554a15d120 100644
 --- a/crates/reims-vgpu-vulkan/src/core/host/types.rs
